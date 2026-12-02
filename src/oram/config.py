@@ -61,8 +61,8 @@ class OramConfig:
     session_dir: Path = field(default_factory=lambda: Path("./oram_sessions"))
     session_name: str | None = None
 
-    stt_backend: str = "mock"
-    generator_backend: str = "mock"  # safe default: no cloud calls
+    stt_backend: str = "off"
+    generator_backend: str = "local"  # safe default: no cloud calls
     llm_backend: str = "none"  # safe default: no cloud calls
 
     mock_audio: bool = False
@@ -151,7 +151,7 @@ class OramConfig:
         if v := os.environ.get("ORAM_STABLE_AUDIO_SERVICE_URL"):
             cfg.stable_audio_service_url = v
         elif not os.environ.get("PYTEST_CURRENT_TEST"):
-            cfg.stable_audio_service_url = "http://127.0.0.1:8765"
+            cfg.stable_audio_service_url = "embedded"
         if v := os.environ.get("ORAM_STABLE_AUDIO_API_URL"):
             cfg.stable_audio_api_url = v
         if v := os.environ.get("ORAM_STABLE_AUDIO_LOCAL_PROVIDER"):

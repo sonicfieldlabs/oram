@@ -438,3 +438,50 @@ class TestWaveformEndpoint:
         text = str(data)
         assert "ELEVENLABS" not in text
         assert "api_key" not in text.lower()
+
+
+def test_closing_one_socket_preserves_other_clients_take(client):
+    import oram.web.server as srv
+
+    layer = srv._layer_manager.layers[0]
+    srv._layer_manager.assign_buffer(layer, np.full((1024, 2), 0.25, dtype=np.float32))
+    with client.websocket_connect("/ws") as first:
+        first.receive_json()
+        with client.websocket_connect("/ws") as second:
+            second.receive_json()
+        assert client.get("/api/state").json()["layers"][0]["duration"] > 0
+        np.testing.assert_array_equal(layer.buffer, 0.25)
+    srv._layer_manager.clear(layer)
+
+
+def test_slow_socket_does_not_block_other_state_updates(monkeypatch):
+    import asyncio
+
+    import oram.web.server as srv
+
+    async def exercise():
+        release = asyncio.Event()
+
+        class Socket:
+            def __init__(self, slow):
+                self.frames = 0
+                self.slow = slow
+
+            async def send_text(self, _):
+                if self.slow:
+                    await release.wait()
+                self.frames += 1
+
+        fast, slow = Socket(False), Socket(True)
+        monkeypatch.setattr(srv, "_connections", [fast, slow])
+        monkeypatch.setattr(srv, "_state_sends", {})
+        monkeypatch.setattr(srv, "_get_state_snapshot", lambda: {"version": 1})
+        for _ in range(2):
+            await srv._broadcast_state()
+            await srv._state_sends[fast]
+        assert fast.frames == 2 and slow.frames == 0
+        release.set()
+        await srv._state_sends[slow]
+        assert slow.frames == 1
+
+    asyncio.run(exercise())

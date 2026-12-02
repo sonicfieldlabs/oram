@@ -229,7 +229,9 @@ class TestRouting:
         req = GenerationRequest(prompt="test", intent=SonicIntent.SOUND_EFFECT)
         decision = router.route(req)
         assert decision.engine_id == "stable-audio-3-local"
-        assert "local-mock" in decision.alternatives
+        assert "local-mock" not in decision.alternatives
+        reg.allow_automatic_mock = True
+        assert "local-mock" in router.route(req).alternatives
 
     def test_analysis_aware_routing(self):
         """analysis data should influence routing — speech content boosts TTS."""

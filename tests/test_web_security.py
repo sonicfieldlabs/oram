@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,7 +18,7 @@ def _no_token(monkeypatch):
 @pytest.fixture
 def _with_token(monkeypatch):
     """set a known token."""
-    monkeypatch.setenv("ORAM_DASHBOARD_TOKEN", "test-secret-42")
+    monkeypatch.setenv("ORAM_DASHBOARD_TOKEN", secrets.token_urlsafe(24))
 
 
 def _make_client():
@@ -31,11 +32,10 @@ def _make_client():
 class TestTokenAuth:
     """mutation endpoints should require token when ORAM_DASHBOARD_TOKEN is set."""
 
-    def test_state_always_open(self, _with_token):
+    def test_state_requires_auth(self, _with_token):
         client = _make_client()
         resp = client.get("/api/state")
-        # GET endpoints are always open
-        assert resp.status_code == 200
+        assert resp.status_code == 401
 
     def test_mutation_rejected_without_token(self, _with_token):
         client = _make_client()
@@ -47,7 +47,7 @@ class TestTokenAuth:
         client = _make_client()
         resp = client.post(
             "/api/auto-listen",
-            headers={"Authorization": "Bearer test-secret-42"},
+            headers={"Authorization": f"Bearer {os.environ['ORAM_DASHBOARD_TOKEN']}"},
         )
         assert resp.status_code == 200
 
@@ -56,13 +56,14 @@ class TestTokenAuth:
         resp = client.post("/api/auto-listen")
         assert resp.status_code == 200
 
-    def test_dashboard_escapes_token_before_html_injection(self, monkeypatch):
-        token = '\"><script>alert(1)</script>'
-        monkeypatch.setenv("ORAM_DASHBOARD_TOKEN", token)
+    def test_authenticated_bootstrap_uses_private_cookie(self, _with_token):
         client = _make_client()
-        body = client.get("/").text
-        assert token not in body
-        assert "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in body
+        token = os.environ["ORAM_DASHBOARD_TOKEN"]
+        assert client.get("/").status_code == 401
+        response = client.get("/", params={"token": token})
+        assert response.status_code == 200
+        assert token not in response.text
+        assert client.get("/api/state").status_code == 200
 
 
 class TestStateSecrets:
@@ -116,6 +117,6 @@ class TestWebSocketOrigin:
 
     def test_ws_token_accepted(self, _with_token):
         client = _make_client()
-        with client.websocket_connect("/ws?token=test-secret-42") as ws:
+        with client.websocket_connect(f"/ws?token={os.environ['ORAM_DASHBOARD_TOKEN']}") as ws:
             data = ws.receive_json()
             assert "version" in data or "error" in data

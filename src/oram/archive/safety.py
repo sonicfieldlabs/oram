@@ -20,7 +20,7 @@ def safe_segment(name: str, fallback: str = "untitled") -> str:
     otherwise returns the fallback.
     """
     name = name.strip()
-    return name if _SAFE.match(name) else fallback
+    return name if name not in {".", ".."} and _SAFE.fullmatch(name) else fallback
 
 
 def validate_export_path(path: Path, session_dir: Path | None = None) -> Path:

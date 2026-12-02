@@ -73,13 +73,7 @@ def _build_gateway(config: OramConfig) -> dict | None:
 
 def run(config: OramConfig) -> None:
     """start the oram instrument."""
-    from oram.engines.sa3_launcher import start_sa3_server, stop_sa3_server
-
-    # Start Stable Audio 3 server automatically
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        sa3_url = start_sa3_server()
-        if sa3_url:
-            config.stable_audio_service_url = sa3_url
+    from oram.engines.sa3_launcher import stop_sa3_server
 
     console = Console(theme=ORAM_THEME)
 
@@ -105,6 +99,7 @@ def run(config: OramConfig) -> None:
         engine = MockAudioEngine(
             session=session,
             layer_manager=layer_manager,
+            on_record_complete=lambda layer: router.on_record_complete(layer),
             sample_rate=config.sample_rate,
             block_size=config.block_size,
         )
@@ -115,6 +110,7 @@ def run(config: OramConfig) -> None:
             engine = RealAudioEngine(
                 session=session,
                 layer_manager=layer_manager,
+            on_record_complete=lambda layer: router.on_record_complete(layer),
                 sample_rate=config.sample_rate,
                 block_size=config.block_size,
                 input_device=config.input_device,
@@ -139,8 +135,8 @@ def run(config: OramConfig) -> None:
                 stt = WhisperLocalAdapter()
                 console.print("stt: whisper local", style="oram.status")
             except ImportError:
-                console.print("stt: whisper not available, falling back to mock", style="oram.status")
-                stt = MockSTTAdapter()
+                console.print("stt: whisper not available, use keyboard commands", style="oram.status")
+                stt = None
         elif config.stt_backend == "elevenlabs":
             try:
                 from oram.stt.elevenlabs import ElevenLabsSTTAdapter
@@ -148,16 +144,16 @@ def run(config: OramConfig) -> None:
                 if stt.is_available():
                     console.print("stt: elevenlabs scribe", style="oram.status")
                 else:
-                    console.print("stt: elevenlabs key missing, falling back to mock", style="oram.status")
-                    stt = MockSTTAdapter()
+                    console.print("stt: elevenlabs key missing, use keyboard commands", style="oram.status")
+                    stt = None
             except Exception as e:
-                console.print(f"stt: elevenlabs unavailable ({e}), falling back to mock", style="oram.status")
-                stt = MockSTTAdapter()
-        else:
+                console.print(f"stt: elevenlabs unavailable ({e}), use keyboard commands", style="oram.status")
+                stt = None
+        elif config.stt_backend == "mock":
             stt = MockSTTAdapter()
 
     # sound generator (mock fallback)
-    generator = MockSoundGenerator()
+    generator = MockSoundGenerator() if config.generator_backend == "mock" else None
 
     # v2: ElevenLabs gateway (legacy fallback)
     gateway = _build_gateway(config)
@@ -231,7 +227,7 @@ def run(config: OramConfig) -> None:
     console.print("")
     console.print(f"oram {__version__} — agentic audio looper", style="oram.title")
     stt_label = "off" if config.no_stt else config.stt_backend
-    gw_label = "elevenlabs" if gateway else "mock"
+    gw_label = "elevenlabs" if gateway else config.generator_backend
     console.print(
         f"mock: {use_mock}  stt: {stt_label}  gateway: {gw_label}  scene: {session_name}",
         style="oram.mode",
@@ -271,14 +267,31 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
     import select
     import termios
     import tty
+    from concurrent.futures import ThreadPoolExecutor
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
+    worker = ThreadPoolExecutor(max_workers=1)
+    pending = None
+    speech_epoch = 0
+
+    def interpret(audio):
+        text = stt.transcribe(audio, config.sample_rate)
+        return (text, agent.process_command(text)) if text else ("", None)
 
     try:
         tty.setcbreak(fd)
 
         while not router.quit_requested:
+            if pending and pending.done():
+                try:
+                    text, action = pending.result()
+                    if action and router.is_audio_epoch_current(speech_epoch):
+                        tui.set_current_cmd(text)
+                        router.route(action, raw_text=text)
+                except Exception as exc:
+                    tui.add_log(f"speech command failed: {exc}")
+                pending = None
             # update TUI
             live.update(tui.render())
 
@@ -308,17 +321,11 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
                             if result is None:
                                 tui.add_log("no command audio captured")
                             elif stt is not None:
-                                # a transient STT/network failure must not
-                                # take the instrument down mid-performance
-                                try:
-                                    text = stt.transcribe(result, config.sample_rate)
-                                except Exception as e:
-                                    tui.add_log(f"stt error: {e}")
-                                    text = None
-                                if text:
-                                    tui.set_current_cmd(text)
-                                    action = agent.process_command(text)
-                                    router.route(action, raw_text=text)
+                                if pending is None:
+                                    speech_epoch = router.audio_kill_epoch
+                                    pending = worker.submit(interpret, result)
+                                else:
+                                    tui.add_log("speech command already pending")
                             else:
                                 tui.add_log("stt unavailable: use keyboard commands")
                         else:
@@ -402,4 +409,5 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
                         router.route(action, raw_text=f"key:{key}")
 
     finally:
+        worker.shutdown(wait=False, cancel_futures=True)
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

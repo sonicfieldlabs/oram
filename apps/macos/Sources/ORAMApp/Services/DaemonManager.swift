@@ -2,48 +2,14 @@ import Darwin
 import Foundation
 
 final class DaemonManager: @unchecked Sendable {
-    private var process: Process?
-    // real python daemon PID from metadata — the launched Process is the `uv`
-    // wrapper, and when we attach to an existing daemon there is no Process at
-    // all, so quitting must signal this PID to avoid orphaning the daemon
-    // (and the Stable Audio sidecar it owns).
-    private var managedPID: Int?
-    private let metadataURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/ORAM/oram-daemon.json")
-
-    deinit {
-        stop()
-    }
-
-    func stop() {
-        // signal the real daemon first so its lifespan shutdown stops the
-        // SA3 sidecar and releases the audio device + port
-        if let pid = managedPID {
-            terminateDaemon(pid: pid, hard: false)
-        } else if let pid = (try? DaemonClient.readMetadataFile(at: metadataURL))?.pid {
-            terminateDaemon(pid: pid, hard: false)
-        }
-        managedPID = nil
-        process?.terminate()
-        process = nil
-    }
-
     func launchIfNeeded(client: DaemonClient) async -> String {
         guard let root = findPythonProject() else {
             return "daemon not running"
         }
 
-        if let metadata = try? client.loadMetadata(), (try? await client.health()) != nil {
-            if metadata.projectPath == root.path {
-                // attached to an already-running daemon — remember its PID so
-                // stop() can shut it down even though we hold no Process
-                managedPID = metadata.pid
-                return "connected"
-            }
-            terminateDaemon(pid: metadata.pid, hard: false)
+        if (try? client.loadMetadata()) != nil, (try? await client.health()) != nil {
+            return "connected"
         }
-
-        try? FileManager.default.removeItem(at: metadataURL)
 
         let process = Process()
         let uv = bundledUV()
@@ -59,15 +25,13 @@ final class DaemonManager: @unchecked Sendable {
 
         do {
             try process.run()
-            self.process = process
         } catch {
             return "daemon launch failed"
         }
 
         for _ in 0..<30 {
             try? await Task.sleep(nanoseconds: 300_000_000)
-            if let metadata = try? client.loadMetadata(), (try? await client.health()) != nil {
-                managedPID = metadata.pid
+            if (try? client.loadMetadata()) != nil, (try? await client.health()) != nil {
                 return "connected"
             }
         }
@@ -108,6 +72,8 @@ final class DaemonManager: @unchecked Sendable {
     private func daemonArguments(root: URL) -> [String] {
         [
             "run",
+            "--locked",
+            "--no-editable",
             "--extra",
             "web",
             "--project",
@@ -133,6 +99,7 @@ final class DaemonManager: @unchecked Sendable {
         environment["UV_CACHE_DIR"] = cache.appendingPathComponent("uv").path
         environment["UV_PYTHON_INSTALL_DIR"] = support.appendingPathComponent("python").path
         environment["ORAM_DISABLE_DOTENV"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
         return environment
     }
 
@@ -152,8 +119,5 @@ final class DaemonManager: @unchecked Sendable {
         return FileHandle.nullDevice
     }
 
-    private func terminateDaemon(pid: Int, hard: Bool) {
-        guard pid > 0 else { return }
-        _ = kill(pid_t(pid), hard ? SIGKILL : SIGTERM)
-    }
+
 }

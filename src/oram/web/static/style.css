@@ -214,10 +214,6 @@ h1 {
   border-color: var(--record);
 }
 
-@keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
 
 /* ── settings panel ── */
 #settings-panel {
@@ -1013,10 +1009,6 @@ h1 {
 }
 .fx-chip-btn:hover .fx-name { color: var(--text-secondary); }
 
-@keyframes slideIn {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
 
 /* ── prompt bar — see prompt-module section below ── */
 #prompt-bar { display: none; /* replaced by #prompt-module */ }
@@ -2241,10 +2233,6 @@ ol.about-list li::before {
   font-size: 22px;
 }
 
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
 
 /* responsive overrides for v3.1 layout */
 @media (max-width: 680px) {

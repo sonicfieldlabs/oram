@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.3
+
+- Preserve session history during archive refresh and keep shared sessions running when clients detach.
+- Improve mono capture, timed recording, loop editing, waveform display and dashboard authentication.
+- Save each returned Stable Audio variation and preserve surrounding audio during layer inpainting. A short batch reports the number actually returned.
+- Keep master recording duration when disk writes fall behind, and reuse audio buffers across control-only undo history.
+- Update native targets to JUCE 8.0.17 and add staged Audio Unit rendering and cross-rate project recall tests.
+- Procedural generation and simulated speech input are available through explicit demo settings.
+
 ## v0.4.2
 
 - Bound streamed provider responses, base64 output, local result files, and decoded audio before allocation. Reject redirects, compressed responses, oversized or malformed audio, and non-finite samples.

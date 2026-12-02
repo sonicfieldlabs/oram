@@ -54,6 +54,7 @@ class OramTUI:
         self._log: deque[str] = deque(maxlen=5)
         self._current_cmd: str = ""
         self._status: str = ""
+        self._waveform_cache = {}
         self._ptt_active: bool = False
 
     def add_log(self, message: str) -> None:
@@ -111,10 +112,16 @@ class OramTUI:
         for i, layer in enumerate(self.layers.layers):
             selected = ">" if i == self.layers.selected else " "
             lid = f"L{layer.slot + 1}"
-            waveform = layer_to_text(layer, width=24)
+            cached = self._waveform_cache.get(i)
+            if cached is None or cached[0] != layer.waveform_revision:
+                cached = (layer.waveform_revision, layer_to_text(layer, width=24))
+                self._waveform_cache[i] = cached
+            waveform = cached[1]
             layer_mode = _MODE_LABELS.get(layer.layer_mode.value, "rec")
 
-            if layer.is_empty:
+            if layer.state.value == "recording":
+                dur, state, style = "", "recording", "oram.layer.active"
+            elif layer.is_empty:
                 dur = ""
                 state = "empty"
                 style = "oram.layer.empty"

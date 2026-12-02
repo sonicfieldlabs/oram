@@ -74,13 +74,25 @@ class LayerManager:
 
         raise ValueError(f"invalid layer target: {target}")
 
-    def assign_buffer(self, layer: Layer, buffer: np.ndarray) -> None:
+    def assign_recording(self, layer: Layer, buffer: np.ndarray) -> None:
+        self.assign_buffer(layer, buffer, new_recording=True)
+
+    def assign_buffer(self, layer: Layer, buffer: np.ndarray, *, new_recording=False) -> None:
         """assign a recorded buffer to a layer, making it active."""
         buffer = coerce_audio_buffer(buffer)
         if buffer.shape[0] == 0:
             raise ValueError("audio buffer must contain at least one sample")
 
         with layer._buf_lock:
+            if new_recording:
+                layer.source_type = SourceType.RECORDED
+                layer.is_generated = False
+                layer.generation_prompt = layer.parent_layer_id = None
+                layer.generation_depth = 0
+                layer.generation_engine = GenerationEngine.AUTO
+                layer.engine_provider = ""
+                layer.effects_applied = []
+            buffer.setflags(write=False)
             layer.buffer = buffer
             if layer.sample_rate > 0:
                 layer.duration_seconds = len(buffer) / layer.sample_rate
@@ -91,6 +103,7 @@ class LayerManager:
             layer.muted = False
             self._reset_playback_modifiers(layer)
             self._reset_loop_region(layer)
+            layer.take_version += 1
             layer.waveform_revision += 1
         layer.compute_waveform()
 
@@ -103,6 +116,7 @@ class LayerManager:
         source_playhead: int | None = None,
         source_length: int | None = None,
         metadata_update=None,
+        expected_revision: int | None = None,
     ) -> None:
         """atomically swap a layer's buffer + metadata under its lock.
 
@@ -115,9 +129,12 @@ class LayerManager:
             raise ValueError("audio buffer must contain at least one sample")
 
         with layer._buf_lock:
+            if expected_revision is not None and layer.waveform_revision != expected_revision:
+                raise ValueError("take changed during effect processing")
             old_length = source_length if source_length is not None else layer.length_samples
             old_playhead = source_playhead if source_playhead is not None else layer.playhead
-            layer.buffer = new_buf.astype(np.float32, copy=False)
+            new_buf.setflags(write=False)
+            layer.buffer = new_buf
             if layer.sample_rate > 0:
                 layer.duration_seconds = len(new_buf) / layer.sample_rate
             else:
@@ -180,6 +197,7 @@ class LayerManager:
             layer.source_type = SourceType.RECORDED
             layer.inpaint_regions = []
             self._reset_loop_region(layer)
+            layer.take_version += 1
             layer.waveform_revision += 1
 
     def silence_all(self) -> list[str]:
@@ -205,7 +223,23 @@ class LayerManager:
             return True
         return False
 
-    def overdub(self, layer: Layer, new_audio: np.ndarray, gain: float = 0.7) -> None:
+    @staticmethod
+    def overdub_transport(layer: Layer):
+        start, end = 0, layer.length_samples
+        speed, reverse = layer.speed, layer.reverse
+        if layer.layer_mode == LayerMode.LOOPER and layer.looper.enabled:
+            loop = layer.looper
+            start, end = loop.start_offset, loop.end_offset or end
+            speed *= 0.5 if loop.half_speed else (2.0 if loop.double_speed else 1.0)
+            reverse = loop.reverse
+        elif layer.layer_mode == LayerMode.SAMPLER:
+            sampler = layer.sampler
+            start, end = sampler.start_point, sampler.end_point or end
+            speed = 2 ** ((sampler.transpose + sampler.fine_tune / 100) / 12)
+            reverse = sampler.reverse
+        return max(0, layer.playhead - start), start, min(end, layer.length_samples), speed, reverse
+
+    def overdub(self, layer: Layer, new_audio: np.ndarray, gain: float = 0.7, *, transport=None) -> None:
         """mix new audio into an existing layer at the current playhead position."""
         if layer.is_empty:
             self.assign_buffer(layer, new_audio)
@@ -216,16 +250,18 @@ class LayerManager:
             new_audio = np.column_stack([new_audio, new_audio])
 
         with layer._buf_lock:
-            buf = layer.buffer.copy()
-            start = layer.playhead % buf.shape[0]
-        length = min(new_audio.shape[0], buf.shape[0])
-
-        # vectorized wrap-around add (the region wraps at most once because
-        # length <= len(buf))
-        first = min(length, buf.shape[0] - start)
-        buf[start:start + first] += new_audio[:first] * gain
-        if length > first:
-            buf[: length - first] += new_audio[first:length] * gain
+            source = layer.buffer
+            revision = layer.waveform_revision
+            phase, start, end, speed, reverse = transport or self.overdub_transport(layer)
+        buf = source.copy()
+        span = end - start
+        if span <= 0 or end > len(buf):
+            raise ValueError("recorded region has changed")
+        for offset in range(0, len(new_audio), 8192):
+            chunk = new_audio[offset:offset + 8192]
+            phases = ((phase + (offset + np.arange(len(chunk))) * speed).astype(np.int64) % span)
+            indices = end - 1 - phases if reverse else start + phases
+            np.add.at(buf, indices, chunk * gain)
 
         # gentle clipping protection: only rescale when actually about to clip,
         # so repeated overdubs don't audibly duck the existing material
@@ -234,6 +270,9 @@ class LayerManager:
             buf *= 0.98 / peak
 
         with layer._buf_lock:
+            if revision != layer.waveform_revision:
+                raise ValueError("take changed during overdub")
+            buf.setflags(write=False)
             layer.buffer = buf
             self._clamp_loop_region(layer)
             layer.waveform_revision += 1
@@ -299,13 +338,17 @@ class LayerManager:
         route: str | None = None,
         engine: str | None = None,
         volume: float | None = None,
-    ) -> Layer:
+        expected_take: int | None = None,
+    ) -> Layer | None:
         """Assign generated audio and metadata in one layer lock."""
         audio = coerce_audio_buffer(audio)
         if audio.shape[0] == 0:
             raise ValueError("audio buffer must contain at least one sample")
 
         with layer._buf_lock:
+            if expected_take is not None and layer.take_version != expected_take:
+                return None
+            audio.setflags(write=False)
             layer.buffer = audio
             layer.duration_seconds = len(audio) / layer.sample_rate if layer.sample_rate > 0 else 0.0
             layer.playhead = 0
@@ -337,6 +380,7 @@ class LayerManager:
                     layer.generation_engine = GenerationEngine(engine)
                 except ValueError:
                     pass
+            layer.take_version += 1
             layer.waveform_revision += 1
         layer.compute_waveform()
         return layer

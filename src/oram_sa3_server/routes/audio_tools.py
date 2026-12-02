@@ -10,6 +10,8 @@ from array import array
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
+import soundfile as sf
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
@@ -105,6 +107,7 @@ class AudioToolRequest(BaseModel):
     fade_out_sec: float = Field(default=0.04, ge=0, le=30)
     crossfade_sec: float = Field(default=0.08, ge=0.001, le=30)
     tail_extension_sec: float = Field(default=2.0, ge=0.05, le=60)
+    target_lufs: float = Field(default=-18.0, ge=-48.0, le=-3.0)
     freeze_duration_sec: float = Field(default=8.0, ge=0.1, le=120)
     silence_threshold: float = Field(default=0.012, ge=0.0, le=1.0)
     onset_threshold: float = Field(default=0.32, ge=0.01, le=1.0)
@@ -201,6 +204,8 @@ def _read_wav(path: Path) -> WavPayload:
             sample_width = wav.getsampwidth()
             sample_rate = wav.getframerate()
             frame_count = wav.getnframes()
+            if channels not in (1, 2) or frame_count > min(24_000_000, sample_rate * 400):
+                raise HTTPException(status_code=422, detail="unsupported channel count or duration")
             frames = wav.readframes(frame_count)
     except wave.Error as exc:
         raise HTTPException(status_code=422, detail=f"Invalid WAV file: {exc}") from exc
@@ -427,23 +432,29 @@ def _spectral_freeze_frames(payload: WavPayload, request: AudioToolRequest) -> t
     if not region_frames:
         return payload.frames, payload.duration, {}
     target_frames = max(1, round(request.freeze_duration_sec * payload.sample_rate))
-    source_frame_count = max(1, len(region_frames) // payload.frame_width)
-    fade_frames = min(target_frames // 3, max(1, round(0.08 * payload.sample_rate)))
-    output = bytearray()
-    for frame in range(target_frames):
-        source_frame = frame % source_frame_count
-        start_byte = source_frame * payload.frame_width
-        chunk = region_frames[start_byte : start_byte + payload.frame_width]
-        if payload.sample_width == 2 and (frame < fade_frames or frame >= target_frames - fade_frames):
-            chunk_samples = _samples_from_frames(chunk)
-            fade = 1.0
-            if frame < fade_frames:
-                fade = min(fade, frame / float(fade_frames))
-            if frame >= target_frames - fade_frames:
-                fade = min(fade, (target_frames - frame - 1) / float(fade_frames))
-            chunk = _frames_from_samples(array("h", (_clip_sample(sample * fade) for sample in chunk_samples)))
-        output.extend(chunk)
-    return bytes(output), target_frames / float(payload.sample_rate), {
+    source = np.frombuffer(region_frames, dtype="<i2").reshape(-1, payload.channels)
+    size = min(2048, max(32, len(source)))
+    hop = size // 4
+    window = np.hanning(size)
+    center = max(0, (len(source) - size) // 2)
+    grain = np.zeros((size, payload.channels))
+    grain[:min(size, len(source))] = source[center:center + size]
+    spectrum = np.fft.rfft(grain * window[:, None], axis=0)
+    omega = 2 * np.pi * np.arange(len(spectrum)) * hop / size
+    frozen = np.zeros((target_frames + size, payload.channels))
+    weights = np.zeros(target_frames + size)
+    for i, offset in enumerate(range(0, target_frames, hop)):
+        block = np.fft.irfft(spectrum * np.exp(1j * i * omega)[:, None], n=size, axis=0)
+        frozen[offset:offset + size] += block * window[:, None]
+        weights[offset:offset + size] += window ** 2
+    signal = frozen[:target_frames] / np.maximum(weights[:target_frames, None], 0.05)
+    ramp = min(hop, target_frames // 2)
+    if ramp:
+        envelope = np.linspace(0, 1, ramp)[:, None]
+        signal[:ramp] *= envelope
+        signal[-ramp:] *= envelope[::-1]
+    encoded = np.clip(np.rint(signal), -32768, 32767).astype("<i2")
+    return encoded.tobytes(), target_frames / float(payload.sample_rate), {
         "freeze_source_start_sec": start,
         "freeze_source_end_sec": end,
         "freeze_source_duration": region_duration,
@@ -882,7 +893,20 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
         storage.record_result(result)
         return result
 
-    payload = _read_wav(source_audio)
+    # Preserve raw PCM for byte-oriented edits. Sample-domain tools use a common PCM16 workspace.
+    if request.operation in {"duplicate", "extract_region", "slice", "reverse"}:
+        payload = _read_wav(source_audio)
+    else:
+        with sf.SoundFile(source_audio) as reader:
+            if reader.channels not in (1, 2) or len(reader) > min(24_000_000, reader.samplerate * 400):
+                raise HTTPException(status_code=422, detail="unsupported channel count or duration")
+            if reader.subtype in {"FLOAT", "DOUBLE"}:
+                values = reader.read(dtype="float32", always_2d=True)
+                samples = np.rint(np.clip(values, -1, 1) * 32767).astype("<i2")
+            else:
+                samples = reader.read(dtype="int16", always_2d=True)
+            payload = WavPayload(frames=samples.astype("<i2", copy=False).tobytes(), frame_count=len(samples),
+                                 sample_width=2, sample_rate=reader.samplerate, channels=reader.channels)
     job_id = storage.new_job("audio-tool", request.model_dump())
 
     outputs: list[tuple[bytes, float, dict[str, Any] | None, dict[str, Any]]] = []
@@ -922,7 +946,18 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
                 frames, duration = _slice_frames(payload, start, end)
                 region = {"purpose": "slice", "start_sec": round(start, 3), "end_sec": round(end, 3)}
                 outputs.append((frames, duration, region, {"slice_index": index + 1, "slice_count": request.slice_count, "start_sec": start, "end_sec": end}))
-    elif request.operation in {"normalize", "loudness_match"}:
+    elif request.operation == "loudness_match":
+        import pyloudnorm as pyln
+
+        samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, payload.channels) / 32768.0
+        window = round(payload.sample_rate * 0.4)
+        padded = np.pad(samples, ((0, max(0, window + 1 - len(samples))), (0, 0)))
+        loudness = pyln.Meter(payload.sample_rate).integrated_loudness(padded)
+        gain = 10 ** ((request.target_lufs - loudness) / 20) if np.isfinite(loudness) else 1.0
+        gain = min(gain, 0.999 / max(1e-12, np.abs(samples).max(initial=0.0)))
+        frames = np.rint(samples * gain * 32767).astype("<i2").tobytes()
+        outputs.append((frames, payload.duration, None, {"target_lufs": request.target_lufs, "gain": gain}))
+    elif request.operation == "normalize":
         outputs.append((_normalize_frames(payload), payload.duration, None, {"target_peak": 0.98}))
     elif request.operation == "seam_healer":
         healed = _crossfade_loop_frames(payload, request.crossfade_sec)
@@ -959,7 +994,10 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
             region = {"purpose": "onset", "region_type": "accent", "intent": "split onset", "start_sec": round(start, 3), "end_sec": round(end, 3)}
             outputs.append((frames, duration, region, {"slice_index": index, "slice_count": len(regions), "start_sec": start, "end_sec": end, "onset_threshold": request.onset_threshold}))
     elif request.operation == "phase_mono_check":
-        outputs.append((_mono_safe_frames(payload), payload.duration, None, {"mono_safe": True}))
+        samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, payload.channels).astype(np.float32)
+        energy = float(np.mean(samples ** 2)) if len(samples) else 0.0
+        mono_energy = float(np.mean(samples.mean(axis=1) ** 2)) if len(samples) else 0.0
+        outputs.append((payload.frames, payload.duration, None, {"mono_energy_ratio": mono_energy / energy if energy else None}))
     elif request.operation == "stem_extract_prep":
         frames = _trim_silence_frames(payload, request.silence_threshold)
         work_payload = _payload_with_frames(payload, frames)

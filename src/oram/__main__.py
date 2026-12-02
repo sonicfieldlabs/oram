@@ -159,9 +159,16 @@ def dashboard(
     load_dotenv()
     config = OramConfig.from_env()
 
-    exposes_lan = allow_lan or host in ("0.0.0.0", "::")
+    import ipaddress
+
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.lower() == "localhost"
+    exposes_lan = allow_lan or not loopback
     if exposes_lan:
-        host = "0.0.0.0"
+        if allow_lan:
+            host = "0.0.0.0"
         token = config.dashboard_token or os.environ.get("ORAM_DASHBOARD_TOKEN", "")
         if not token:
             typer.echo(

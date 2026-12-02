@@ -29,14 +29,18 @@ def submit_job(request: JobSubmitRequest) -> JobSubmitResponse:
 
     request_data = request_model.model_dump(exclude={"job_id"})
     job_id = storage.new_job(request.mode, request_data, status="queued")
-    job_runner.submit(
-        job_id,
-        run_provider_method_with_existing_job,
-        request_model,
-        job_id=job_id,
-        mode=request.mode,
-        method_name=method_name,
-    )
+    try:
+        job_runner.submit(
+            job_id,
+            run_provider_method_with_existing_job,
+            request_model,
+            job_id=job_id,
+            mode=request.mode,
+            method_name=method_name,
+        )
+    except RuntimeError as exc:
+        storage.update_job(job_id, status="error", error="render queue unavailable")
+        raise HTTPException(status_code=429, detail="render queue unavailable") from exc
     return JobSubmitResponse(
         job_id=job_id,
         status="queued",

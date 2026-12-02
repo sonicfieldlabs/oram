@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, MutableSequence, Sequence
 
+import numpy as np
+import soundfile as sf
 from fastapi import APIRouter, HTTPException
 
 from oram_sa3_server.registry import storage
@@ -82,20 +84,13 @@ def _resolve_render_source(source: TimeRenderSource) -> Path:
 
 def _read_wav_payload(source: TimeRenderSource, path: Path, clock: TimeClock, label: str) -> WavPayload:
     try:
-        with wave.open(str(path), "rb") as wav:
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frames = wav.getnframes()
-            compression = wav.getcomptype()
-            raw = wav.readframes(frames)
-    except wave.Error as exc:
-        raise HTTPException(status_code=422, detail=f"invalid WAV source: {label}") from exc
-
-    if compression != "NONE":
-        raise HTTPException(status_code=422, detail=f"compressed WAV sources are not supported: {label}")
-    if sample_width != 2:
-        raise HTTPException(status_code=422, detail=f"only 16-bit PCM WAV sources are supported: {label}")
+        with sf.SoundFile(path) as wav:
+            channels, sample_rate, frames = wav.channels, wav.samplerate, len(wav)
+            if channels not in (1, 2) or frames > min(24_000_000, sample_rate * 400):
+                raise HTTPException(status_code=422, detail=f"unsupported source size: {label}")
+            raw = wav.read(dtype="int16").tobytes()
+    except sf.LibsndfileError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid audio source: {label}") from exc
     if sample_rate != clock.sample_rate:
         raise HTTPException(
             status_code=422,
@@ -178,33 +173,34 @@ def _mix_event(
     fade_in_frames = min(frames_to_mix // 2, int(round((fade_in_ms / 1000.0) * payload.sample_rate)))
     fade_out_frames = min(frames_to_mix // 2, int(round((fade_out_ms / 1000.0) * payload.sample_rate)))
 
-    for local_frame in range(frames_to_mix):
-        offset = int(math.floor(local_frame * rate))
-        if offset >= source_span:
+    dest = np.asarray(output).reshape(-1, 2)
+    source_samples = np.asarray(payload.samples).reshape(-1, payload.channels)
+    for start in range(max(0, -start_frame), frames_to_mix, 8192):
+        stop = min(frames_to_mix, start + 8192)
+        positions = np.arange(start, stop)
+        offsets = np.floor(positions * rate).astype(np.int64)
+        valid = offsets < source_span
+        positions, offsets = positions[valid], offsets[valid]
+        if not len(positions):
             break
-        source_frame = source_end - 1 - offset if reverse else source_start + offset
-        source_index = source_frame * payload.channels
-        output_index = (start_frame + local_frame) * 2
-        if output_index < 0:
-            continue
-        if payload.channels == 1:
-            left_sample = right_sample = payload.samples[source_index]
-        else:
-            left_sample = payload.samples[source_index]
-            right_sample = payload.samples[source_index + 1]
-        envelope = 1.0
-        if fade_in_frames > 0 and local_frame < fade_in_frames:
-            envelope *= local_frame / float(fade_in_frames)
-        if fade_out_frames > 0 and local_frame >= frames_to_mix - fade_out_frames:
-            envelope *= (frames_to_mix - local_frame - 1) / float(fade_out_frames)
-        output[output_index] += left_sample * left_gain * envelope
-        output[output_index + 1] += right_sample * right_gain * envelope
+        indices = source_end - 1 - offsets if reverse else source_start + offsets
+        envelope = np.ones(len(indices))
+        if fade_in_frames:
+            envelope *= np.minimum(1, positions / fade_in_frames)
+        if fade_out_frames:
+            envelope *= np.minimum(1, (frames_to_mix - positions - 1) / fade_out_frames)
+        dest[start_frame + start:start_frame + start + len(indices)] += (
+            source_samples[indices] * envelope[:, None] * (left_gain, right_gain)
+        )
 
 
 def _frames_to_bytes(samples: Sequence[float], *, normalize: bool) -> bytes:
-    peak = max((abs(value) for value in samples), default=0.0)
+    data = np.asarray(samples)
+    peak = max(abs(float(data.min(initial=0))), abs(float(data.max(initial=0))))
     scale = TARGET_PEAK / peak if normalize and peak > 0 else 1.0
-    output = array.array("h", (_clip_sample(value * scale) for value in samples))
+    output = np.empty(len(data), dtype="<i2")
+    for i in range(0, len(data), 65536):
+        output[i:i + 65536] = np.clip(np.rint(data[i:i + 65536] * scale), -32768, 32767)
     return output.tobytes()
 
 

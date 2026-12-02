@@ -176,7 +176,8 @@ def test_generation_source_snapshot_prefers_bounded_loop_region_copy():
 
     assert snapshot.buffer.shape == (250, 2)
     np.testing.assert_array_equal(snapshot.buffer[0], expected_first)
-    source.buffer[500] = 999
+    assert not np.shares_memory(snapshot.buffer, source.buffer)
+    layers.assign_buffer(source, np.zeros_like(source.buffer))
     assert not np.array_equal(snapshot.buffer[0], source.buffer[500])
 
 

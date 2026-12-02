@@ -13,6 +13,8 @@ def ensure_stereo_float32(
     audio: np.ndarray,
     source_sr: int,
     target_sr: int,
+    *,
+    normalize_peak: bool = True,
 ) -> np.ndarray:
     """convert audio to stereo float32 at the target sample rate.
 
@@ -46,9 +48,10 @@ def ensure_stereo_float32(
         audio = _resample(audio, source_sr, target_sr)
 
     # 4. normalize if too hot (prevent dominating the mix)
-    peak = np.max(np.abs(audio))
-    if peak > 0.95:
-        audio = audio * (0.9 / peak)
+    if normalize_peak:
+        peak = np.max(np.abs(audio))
+        if peak > 0.95:
+            audio = audio * (0.9 / peak)
 
     return audio
 

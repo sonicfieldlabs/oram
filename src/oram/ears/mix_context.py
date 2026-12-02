@@ -117,7 +117,9 @@ def build_mix_context(layers: list[Any], sample_rate: int) -> MixContext:
         aggregated context describing what the mix sounds like.
     """
     # 1. filter to non-empty, non-muted layers
-    active = [l for l in layers if not l.is_empty and not l.muted]
+    solo = any(getattr(layer, "solo", False) and not layer.is_empty for layer in layers)
+    active = [l for l in layers if not l.is_empty and (getattr(l, "solo", False) if solo else not l.muted)
+              and getattr(l, "volume", 1) > 0]
     if not active:
         return _empty_context()
 
@@ -126,8 +128,13 @@ def build_mix_context(layers: list[Any], sample_rate: int) -> MixContext:
     analyses: list[AnalysisResult] = []
     for layer in active:
         sr = getattr(layer, "sample_rate", sample_rate)
-        feat = extract_musical_features(layer.buffer, sr)
-        ana = analyze_buffer(layer.buffer, sr)
+        buf = layer.buffer
+        loop = getattr(layer, "looper", None)
+        if loop and loop.enabled:
+            buf = buf[loop.start_offset:loop.end_offset or None]
+        buf = buf[:sr * 30] * getattr(layer, "volume", 1.0)
+        feat = extract_musical_features(buf, sr)
+        ana = analyze_buffer(buf, sr)
         features.append(feat)
         analyses.append(ana)
 

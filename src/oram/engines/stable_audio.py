@@ -261,8 +261,9 @@ class StabilityStableAudio3Engine:
             log.error("Stable Audio 3 request failed: %s", redact_text(exc))
             raise RuntimeError(f"Stable Audio 3 generation failed: {redact_text(exc)}") from exc
 
-        audio, sample_rate = _parse_audio_response(response, allow_local_paths=False)
-        return _stable_audio3_result(
+        clips, details = _parse_render_batch(response, allow_local_paths=False, requested=payload["variation_count"])
+        audio, sample_rate = clips[0]
+        result = _stable_audio3_result(
             request=request,
             spec=self.spec,
             audio=audio,
@@ -270,6 +271,10 @@ class StabilityStableAudio3Engine:
             payload=payload,
             endpoint=urlparse(self._api_url).path,
         )
+        result.variations = clips[1:]
+        result.provider = str(details.get("provider") or result.provider)
+        result.metadata["model"] = details.get("model") or payload.get("model") or result.engine_id
+        return result
 
 
 class LocalStableAudio3Engine:
@@ -314,6 +319,9 @@ class LocalStableAudio3Engine:
         self._last_health_check = 0.0
 
     def is_available(self) -> bool:
+        if self._base_url == "embedded":
+            from oram.engines.sa3_launcher import embedded_runtime_available
+            return embedded_runtime_available()
         if not self._base_url:
             return False
 
@@ -331,7 +339,7 @@ class LocalStableAudio3Engine:
 
             with httpx.Client(timeout=0.75) as client:
                 response = bounded_request(client, "GET", f"{self._base_url}/health", allow_local=True)
-                self._healthy = 200 <= response.status_code < 500
+                self._healthy = 200 <= response.status_code < 300
         except Exception:
             self._healthy = False
 
@@ -342,6 +350,9 @@ class LocalStableAudio3Engine:
         import httpx
 
         base_url = str(request.parameters.get("service_url") or self._base_url).rstrip("/")
+        if base_url == "embedded":
+            from oram.engines.sa3_launcher import start_sa3_server
+            base_url = start_sa3_server()
         if not base_url:
             raise RuntimeError("ORAM_STABLE_AUDIO_SERVICE_URL is not configured")
         if not _local_or_allowlisted_url(base_url):
@@ -393,8 +404,9 @@ class LocalStableAudio3Engine:
             log.error("Stable Audio local request failed: %s", redact_text(exc))
             raise RuntimeError(f"Stable Audio local generation failed: {redact_text(exc)}") from exc
 
-        audio, sample_rate = _parse_audio_response(response, allow_local_paths=True, base_url=base_url)
-        return _stable_audio3_result(
+        clips, details = _parse_render_batch(response, allow_local_paths=True, base_url=base_url, requested=payload["variation_count"])
+        audio, sample_rate = clips[0]
+        result = _stable_audio3_result(
             request=request,
             spec=self.spec,
             audio=audio,
@@ -402,6 +414,10 @@ class LocalStableAudio3Engine:
             payload=payload,
             endpoint=f"{base_url}/render",
         )
+        result.variations = clips[1:]
+        result.provider = str(details.get("provider") or result.provider)
+        result.metadata["model"] = details.get("model") or payload.get("model") or result.engine_id
+        return result
 
 
 class FalStableAudioEngine:
@@ -865,6 +881,8 @@ def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict
     if mode in {"generate", "lora_mixer"}:
         return "/generate", body, temporary_paths
 
+    if mode not in {"morph", "inpaint", "continue"}:
+        raise ValueError(f"unsupported local render mode: {mode}")
     input_audio_path = _payload_input_audio_path(payload, temporary_paths)
     body["input_audio_path"] = input_audio_path
 
@@ -1077,6 +1095,26 @@ def _multipart_audio_files(request: GenerationRequest) -> dict[str, tuple[str, b
 
 def _local_or_allowlisted_url(url: str) -> bool:
     return is_url_allowed(url, allow_local=True)
+
+
+def _parse_render_batch(response, *, requested: int, allow_local_paths: bool, base_url: str = ""):
+    options = {"allow_local_paths": allow_local_paths, "base_url": base_url}
+    content_type = response.headers.get("content-type", "").lower()
+    if "audio" in content_type or response.content.startswith(b"RIFF"):
+        return [_parse_audio_response(response, **options)], {}
+    if len(response.content) > MAX_RESPONSE_BYTES:
+        raise ValueError("Provider response exceeds the byte limit")
+    data = response.json()
+    details = data if isinstance(data, dict) else {}
+    limit = max(1, min(int(requested), 16))
+    if details.get("audio_files"):
+        clips = [_decode_result_file(ref, **options) for ref in details["audio_files"][:limit]]
+    else:
+        outputs = data if isinstance(data, list) else (
+            details.get("variations") or details.get("outputs") or []
+        )
+        clips = [_parse_audio_payload(item, **options) for item in outputs[:limit]]
+    return clips or [_parse_audio_payload(data, **options)], details
 
 
 def _parse_audio_response(response, *, allow_local_paths: bool, base_url: str = "") -> tuple[np.ndarray, int]:

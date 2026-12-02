@@ -8,6 +8,8 @@ callback is reading (the old version rewound live layers mid-playback).
 from __future__ import annotations
 
 import copy
+import math
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -20,19 +22,17 @@ from oram.audio.mixer import Mixer, MixerWorkspace
 _EXPORT_SUBTYPE = "PCM_24"
 
 
-def _render_proxies(layers, sample_rate: int, max_length: int) -> np.ndarray:
+def _render_proxies(layers, sample_rate: int, max_length: int, writer: sf.SoundFile) -> None:
     """render a mix of layer proxies from position zero, region-aware."""
     mixer = Mixer(sample_rate=sample_rate)
     workspace = MixerWorkspace.create(512, channels=2)
-    output = np.zeros((max_length, 2), dtype=np.float32)
 
     rendered = 0
     while rendered < max_length:
         current_block = min(512, max_length - rendered)
         block = mixer.mix_block_and_advance(layers, current_block, workspace=workspace)
-        output[rendered:rendered + current_block] = block[:current_block]
+        writer.write(block[:current_block])
         rendered += current_block
-    return output
 
 
 def export_mix(
@@ -57,16 +57,30 @@ def export_mix(
     # shallow proxies share the audio buffers but own their playhead state
     proxies = []
     for layer in active:
-        proxy = copy.copy(layer)
+        with layer._buf_lock:
+            proxy = copy.copy(layer)
+            proxy.looper = copy.copy(layer.looper)
+            proxy.sampler = copy.deepcopy(layer.sampler)
+        proxy._buf_lock = threading.Lock()
         proxy.playhead = 0
         proxy._phase = 0.0
         proxies.append(proxy)
 
-    max_length = max(l.length_samples for l in proxies)
-    output = _render_proxies(proxies, sample_rate, max_length)
+    def cycle_frames(layer):
+        _, start, end, speed, _ = layer_manager.overdub_transport(layer)
+        return max(1, math.ceil((end - start) / max(0.01, speed)))
 
-    sf.write(str(output_path), output, sample_rate, subtype=_EXPORT_SUBTYPE)
+    max_length = max(cycle_frames(layer) for layer in proxies)
+    with sf.SoundFile(output_path, mode="w", samplerate=sample_rate, channels=2, subtype=_EXPORT_SUBTYPE) as writer:
+        _render_proxies(proxies, sample_rate, max_length, writer)
     return output_path
+
+
+def write_layer_file(path: Path, audio: np.ndarray, rate: int, bit_depth: int) -> None:
+    subtype = {16: "PCM_16", 24: "PCM_24", 32: "PCM_32"}[bit_depth]
+    if not sf.check_format(path.suffix[1:].upper(), subtype):
+        raise ValueError(f"{path.suffix[1:].upper()} does not support {bit_depth}-bit PCM")
+    sf.write(path, audio, rate, subtype=subtype)
 
 
 def export_stem(

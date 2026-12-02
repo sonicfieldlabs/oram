@@ -19,24 +19,13 @@ def buffer_to_text(buffer: np.ndarray, width: int = 40) -> str:
     if buffer.shape[0] == 0:
         return "-" * width
 
-    # mono-ize for visualization
-    if buffer.ndim > 1:
-        mono = np.mean(buffer, axis=1)
-    else:
-        mono = buffer
-
-    # downsample to width chunks
-    chunk_size = max(1, len(mono) // width)
+    edges = np.linspace(0, len(buffer), width + 1, dtype=int)
     chars = []
-
-    for i in range(width):
-        start = i * chunk_size
-        end = min(start + chunk_size, len(mono))
-        if start >= len(mono):
+    for start, end in zip(edges, edges[1:]):
+        if start == end:
             chars.append(" ")
             continue
-
-        chunk = mono[start:end]
+        chunk = buffer[start:end]
         rms = float(np.sqrt(np.mean(chunk**2)))
 
         # map to block index (0-8)

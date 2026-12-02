@@ -27,6 +27,7 @@ class EngineRegistry:
     """registers engines by capability, not by brand."""
 
     def __init__(self):
+        self.allow_automatic_mock = False
         self._engines: dict[str, OramEngineAdapter] = {}
 
     def register(self, adapter: OramEngineAdapter) -> None:
@@ -119,6 +120,7 @@ class EngineRegistry:
         the corresponding engine adapters.
         """
         registry = cls()
+        registry.allow_automatic_mock = config.generator_backend == "mock"
 
         # elevenlabs — always register so BYOK modes remain selectable in API mode.
         try:

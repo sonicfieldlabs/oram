@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -127,13 +128,12 @@ class OramLibrary:
         created = _utc_now()
         sid = sound_id or _sound_id()
         folder = self._folder_for(sid, created)
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.parent.mkdir(parents=True, exist_ok=True)
 
         audio = np.asarray(audio, dtype=np.float32)
         if audio.ndim == 1:
             audio = np.column_stack([audio, audio])
         sound_path = folder / "sound.wav"
-        sf.write(sound_path, audio, sample_rate)
 
         duration = float(audio.shape[0] / sample_rate) if sample_rate else 0.0
         record = SoundRecord(
@@ -149,10 +149,19 @@ class OramLibrary:
             path=str(sound_path),
         )
 
-        (folder / "metadata.json").write_text(json.dumps(record.as_dict(), indent=2), encoding="utf-8")
-        (folder / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
-        (folder / "waveform.txt").write_text(_waveform_text(audio) + "\n", encoding="utf-8")
-        self._upsert(record)
+        with tempfile.TemporaryDirectory(dir=folder.parent) as temporary:
+            stage = Path(temporary) / "sound"
+            stage.mkdir()
+            sf.write(stage / "sound.wav", audio, sample_rate, subtype="PCM_24")
+            (stage / "metadata.json").write_text(json.dumps(record.as_dict(), indent=2), encoding="utf-8")
+            (stage / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
+            (stage / "waveform.txt").write_text(_waveform_text(audio) + "\n", encoding="utf-8")
+            stage.rename(folder)
+            try:
+                self._upsert(record)
+            except BaseException:
+                folder.rename(stage)
+                raise
         return record
 
     def _upsert(self, record: SoundRecord) -> None:

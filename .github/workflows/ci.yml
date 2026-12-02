@@ -36,7 +36,7 @@ jobs:
       - name: Install patched optional cache and build helpers from wheels
         run: >-
           python -m pip --isolated install --only-binary=:all:
-          filelock==4.2.7 setuptools==84.2.1
+          filelock==4.3.2 setuptools==84.2.1
       - name: Exercise a synthetic lock without an audio model
         run: |
           python - <<'PY'

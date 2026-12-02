@@ -107,7 +107,9 @@ def test_stable_audio_morph_uses_source_layer_and_params(tmp_path):
 
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "ok"
+    assert data["status"] == "partial"
+    assert data["returned"] == len(data["sounds"]) == 1
+    assert data["requested"] == 3
     assert data["layer"] == 2
     assert data["sound"]["tags"] == ["mode:morph", "stable-audio"]
     assert len(fake.requests) == 1
@@ -359,3 +361,40 @@ def test_parse_audio_files_result_from_local_sidecar(tmp_path):
 
     assert sample_rate == 48000
     assert audio.shape == (1024, 2)
+
+
+def test_render_batch_preserves_every_provider_file(tmp_path):
+    import httpx
+    import soundfile as sf
+
+    from oram.engines.stable_audio import _parse_render_batch
+
+    files = []
+    for index in range(3):
+        path = tmp_path / f"clip-{index}.wav"
+        sf.write(path, np.full((16, 2), index / 4), 44100, subtype="FLOAT")
+        files.append(str(path))
+    response = httpx.Response(200, json={"audio_files": files, "provider": "mock", "model": "fixture"})
+    clips, details = _parse_render_batch(response, allow_local_paths=True, requested=3)
+    assert [clip[0, 0] for clip, _ in clips] == [0, 0.25, 0.5]
+    assert details["provider"] == "mock"
+    assert details["model"] == "fixture"
+
+
+def test_inpaint_preserves_all_samples_outside_region(tmp_path):
+    from oram_daemon.server import StableAudioRenderRequest
+
+    service, _ = _service_with_fake_sa3(tmp_path)
+    layer = service.layers.layers[0]
+    audio = np.linspace(-0.8, 0.8, 48000, dtype=np.float32)
+    service.layers.assign_buffer(layer, np.column_stack((audio, -audio)))
+    source = layer.buffer.copy()
+    result = service.stable_audio_render(StableAudioRenderRequest(
+        prompt="glass", source_layer=1, target_layer="source", mode="inpaint",
+        model="stable-audio-3-local", inpaint_start=0.25, inpaint_end=0.75, duration=1,
+    ))
+    assert result["status"] == "ok"
+    start, end = (round(seconds * layer.sample_rate) for seconds in (0.25, 0.75))
+    np.testing.assert_array_equal(layer.buffer[:start], source[:start])
+    np.testing.assert_array_equal(layer.buffer[end:], source[end:])
+    assert not np.array_equal(layer.buffer[start:end], source[start:end])

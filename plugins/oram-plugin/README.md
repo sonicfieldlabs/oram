@@ -1,8 +1,8 @@
 # ORAM Plugin
 
 Native DAW plugin target for ORAM. This is alpha software: it builds, installs,
-and passes local macOS `auval` validation, but still needs host-by-host DAW
-smoke testing before release use.
+and supports validation against staged bundles. DAW recall and hardware behavior
+require host-specific qualification.
 
 This target keeps realtime audio inside the plugin process and uses the local
 ORAM daemon only for control-plane work such as command parsing, generation,
@@ -10,7 +10,7 @@ provider discovery, and library storage.
 
 ## Build
 
-Install JUCE through CMake, or place a JUCE checkout at:
+Use JUCE 8.0.17 (the upstream 8.0.17-security tag) through CMake, or place that checkout at:
 
 ```text
 plugins/oram-plugin/JUCE
@@ -30,7 +30,9 @@ To install the debug AU/VST3 into the current user's plugin folders:
 plugins/oram-plugin/scripts/install_debug_macos.sh
 ```
 
-To validate the installed debug plugin:
+To verify the staged bundles, run the following command. Set `ORAM_PLUGINVAL` or
+`ORAM_VST3_VALIDATOR` to an available behavioral validator. In a test account
+with the same AU installed, set `ORAM_RUN_AUVAL=1` to validate its registered component.
 
 ```bash
 plugins/oram-plugin/scripts/validate_macos.sh
@@ -57,7 +59,7 @@ notarytool keychain profile when making distributable builds.
 - Generation through Local SA3, ElevenLabs, or Stability routing, with returned
   WAV files imported into native layers.
 - State serialization for parameters and layer audio.
-- Basic plugin-side DSP actions: reverse, speed/pitch-ratio, lowpass/highpass,
+- Basic plugin-side DSP actions: reverse, varispeed, lowpass/highpass,
   reverb/spatial-far, fade in/out, and trim.
 
 ## Runtime Boundary

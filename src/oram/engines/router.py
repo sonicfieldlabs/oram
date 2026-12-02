@@ -145,10 +145,10 @@ class EngineRouter:
         try:
             result = adapter.generate(request)
             elapsed = (time.monotonic() - t0) * 1000
-            self._record_success(decision.engine_id, elapsed)
+            self._record_success(adapter.spec.id, elapsed)
             return result
         except Exception:
-            self._record_error(decision.engine_id)
+            self._record_error(adapter.spec.id)
             raise
 
     # ── health tracking ──
@@ -182,6 +182,9 @@ class EngineRouter:
     def registry(self) -> EngineRegistry:
         return self._registry
 
+    def _eligible_for_auto(self, adapter) -> bool:
+        return adapter.spec.id != "local-mock" or self._registry.allow_automatic_mock
+
     def _route_by_provider(
         self,
         provider: EngineProvider,
@@ -189,7 +192,7 @@ class EngineRouter:
     ) -> RoutingDecision:
         """find the best engine from a specific provider for the given intent."""
         engines = self._registry.get_by_provider(provider)
-        available = [e for e in engines if e.is_available()]
+        available = [e for e in engines if self._eligible_for_auto(e) and e.is_available()]
 
         if not available:
             # fallback to any available engine for this intent
@@ -233,12 +236,12 @@ class EngineRouter:
         candidates = []
         for cap in required_caps:
             for adapter in self._registry.get_by_capability(cap):
-                if adapter.is_available() and adapter not in candidates:
+                if self._eligible_for_auto(adapter) and adapter.is_available() and adapter not in candidates:
                     candidates.append(adapter)
 
         if not candidates:
             # last resort: any available engine
-            all_available = self._registry.get_available()
+            all_available = [e for e in self._registry.get_available() if self._eligible_for_auto(e)]
             if not all_available:
                 raise RuntimeError("no engines available")
             best = all_available[0]
