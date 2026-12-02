@@ -4,28 +4,35 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIGURATION="${ORAM_PLUGIN_BUILD_TYPE:-Debug}"
 ARTEFACT_DIR="$ROOT_DIR/build/ORAMPlugin_artefacts/$CONFIGURATION"
-AU_PATH="$HOME/Library/Audio/Plug-Ins/Components/ORAM.component"
-VST3_PATH="$HOME/Library/Audio/Plug-Ins/VST3/ORAM.vst3"
+AU_PATH="$ARTEFACT_DIR/AU/ORAM.component"
+VST3_PATH="$ARTEFACT_DIR/VST3/ORAM.vst3"
 
 "$ROOT_DIR/scripts/build.sh"
-"$ROOT_DIR/scripts/install_debug_macos.sh"
+for bundle in "$AU_PATH" "$VST3_PATH" "$ARTEFACT_DIR/Standalone/ORAM.app"; do
+  codesign --verify --deep --strict "$bundle"
+done
+test -s "$VST3_PATH/Contents/Resources/moduleinfo.json"
 
-codesign --verify --deep --strict --verbose=2 "$AU_PATH"
-codesign --verify --deep --strict --verbose=2 "$VST3_PATH"
-
-if [[ ! -f "$VST3_PATH/Contents/Resources/moduleinfo.json" ]]; then
-  echo "missing VST3 moduleinfo.json" >&2
-  exit 1
+if [[ -n "${ORAM_VST3_VALIDATOR:-}" ]]; then
+  "$ORAM_VST3_VALIDATOR" "$VST3_PATH"
+fi
+if [[ -n "${ORAM_PLUGINVAL:-}" ]]; then
+  "$ORAM_PLUGINVAL" --strictness-level 5 --validate "$VST3_PATH"
+elif [[ -z "${ORAM_VST3_VALIDATOR:-}" ]]; then
+  echo "VST3 behavioral validation skipped (no validator configured)" >&2
 fi
 
-if command -v auval >/dev/null 2>&1; then
-  if ! auval -v aufx Oram Sflb; then
-    if [[ "${ORAM_PLUGIN_ALLOW_AUVAL_FAILURE:-0}" == "1" ]]; then
-      echo "auval failed; continuing because ORAM_PLUGIN_ALLOW_AUVAL_FAILURE=1" >&2
-    else
-      exit 1
-    fi
+if [[ "${ORAM_RUN_AUVAL:-0}" == 1 ]]; then
+  registered="$(auval -al | python3 -c 'import sys, re, urllib.parse
+lines = sys.stdin.read()
+hit = re.search(r"^aufx Oram Sflb.*?\((file://[^)]+)\)", lines, re.M)
+if hit:
+    print(urllib.parse.unquote(urllib.parse.urlparse(hit.group(1)).path))' )"
+  if [[ ! -d "$registered" ]] || ! cmp -s "$registered/Contents/MacOS/ORAM" "$AU_PATH/Contents/MacOS/ORAM"; then
+    echo "Install this build in a test account before running auval" >&2
+    exit 1
   fi
+  auval -strict -v aufx Oram Sflb
+else
+  echo "Registered Audio Unit validation skipped" >&2
 fi
-
-find "$ARTEFACT_DIR" -maxdepth 4 \( -name "ORAM.vst3" -o -name "ORAM.component" -o -name "ORAM.app" \) -print

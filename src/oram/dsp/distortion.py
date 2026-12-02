@@ -44,7 +44,7 @@ def distortion(
 
     def _shape(x: np.ndarray) -> np.ndarray:
         if character == "warm":
-            biased = x * drive + 0.12 * np.square(x * drive) * np.sign(x)
+            biased = x * drive + 0.12 * np.square(np.tanh(x * drive))
             shaped = np.tanh(biased)
         elif character == "fuzz":
             hot = x * drive * 1.6

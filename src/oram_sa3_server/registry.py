@@ -37,7 +37,7 @@ class ProviderRegistry:
 
     def lock_for(self, provider_id: str | None = None) -> threading.Lock:
         provider_id = provider_id or self.active_provider_id
-        return self._provider_locks.setdefault(provider_id, threading.Lock())
+        return self._provider_locks[provider_id]
 
     def get(self, provider_id: str | None = None) -> AudioGenerationProvider:
         provider_id = provider_id or self.active_provider_id
@@ -73,7 +73,8 @@ class ProviderRegistry:
 
     def load_model(self, provider_id: str, model_id: str, device: str = "auto") -> dict:
         provider = self.get(provider_id)
-        result = provider.load_model(model_id, device)
+        with self.lock_for(provider.provider_id):
+            result = provider.load_model(model_id, device)
         self.set_active(provider_id)
         return result
 

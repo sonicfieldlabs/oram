@@ -117,21 +117,6 @@
     }
   }
 
-  function hardSilenceOnPageExit() {
-    try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
-      fetch('/api/kill', {
-        method: 'POST',
-        headers,
-        body: '{}',
-        keepalive: true,
-      });
-    } catch (_) {}
-  }
-
-  window.addEventListener('pagehide', hardSilenceOnPageExit);
-
   // ── time formatting ──
   function timeNow() {
     const d = new Date();
@@ -2281,8 +2266,7 @@
       // update meter
       const meterFill = ch.querySelector('.mixer-meter-fill');
       if (meterFill) {
-        const hasSignal = layer.state !== 'empty' && !layer.muted && (layer.playhead_pct || 0) > 0;
-        const level = hasSignal ? Math.max(0, Math.min(1, state.output_level || 0)) : 0;
+        const level = Math.max(0, Math.min(1, layer.output_level || 0));
         const db = level > 0.00001 ? 20 * Math.log10(level) : -Infinity;
         const meterPct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
         meterFill.style.height = meterPct + '%';
@@ -2294,6 +2278,7 @@
       const fader = ch.querySelector('.mixer-fader-wrap');
       if (fader && !fader._dragging && !fader._cooldown) {
         const vol = layerVolume(layer);
+        fader.setAttribute("aria-valuenow", String(Math.round(vol * 100)));
         const pos = volumeToStripPos(vol);
         const pct = Math.max(0, Math.min(100, (pos / 200) * 100));
         const fill = fader.querySelector('.mixer-fader-fill');
@@ -2314,12 +2299,33 @@
       const panTrack = ch.querySelector('.mixer-pan-track');
       if (panThumb && panTrack && !panTrack._dragging) {
         const pan = layer.pan != null ? layer.pan : 0;
+        panTrack.setAttribute("aria-valuenow", String(pan));
         panThumb.style.left = ((pan + 1) / 2 * 100) + '%';
       }
     });
   }
 
+  function keyboardSlider(control, name, min, max, step, current, apply) {
+    control.tabIndex = 0;
+    control.setAttribute('role', 'slider');
+    control.setAttribute('aria-label', name);
+    control.setAttribute('aria-valuemin', min);
+    control.setAttribute('aria-valuemax', max);
+    control.setAttribute('aria-valuenow', current());
+    control.addEventListener('keydown', event => {
+      const value = current();
+      const next = {ArrowUp: value + step, ArrowRight: value + step,
+        ArrowDown: value - step, ArrowLeft: value - step, Home: min, End: max}[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      apply(Math.min(max, Math.max(min, next)));
+    });
+  }
+
   function setupMixerFader(fader, fill, dbLabel, target) {
+    keyboardSlider(fader, 'Layer ' + target + ' volume', 0, 200, 1,
+      () => Math.round(layerVolume(state.layers?.[target - 1]) * 100),
+      value => sendCommand('set volume layer ' + target + ' ' + formatVolume(value / 100)));
     let startY = 0, startVal = 0;
 
     function startCooldown() {
@@ -2381,6 +2387,9 @@
   }
 
   function setupMixerPan(track, thumb, target) {
+    keyboardSlider(track, 'Layer ' + target + ' pan', -1, 1, 0.05,
+      () => Number(state.layers?.[target - 1]?.pan || 0),
+      value => sendCommand('set pan layer ' + target + ' ' + value.toFixed(2)));
     let dragging = false;
 
     function updatePan(clientX) {

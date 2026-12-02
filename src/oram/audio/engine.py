@@ -228,21 +228,19 @@ class MockAudioEngine:
         overdub: bool = False,
     ) -> None:
         """begin recording into a layer."""
-        self._recording = True
-        self._record_buffer = []
-        self._record_samples = 0
-        self._overdub_mode = overdub
-        if duration_seconds is not None:
-            self._record_max_samples = int(duration_seconds * self.sample_rate)
-        else:
-            self._record_max_samples = int(120.0 * self.sample_rate)  # max
-
-        # mark layer as recording
-        layer = self.layers.get_layer(
-            target if target is not None else "selected"
-        )
-        self._record_target = layer.slot + 1
-        layer.state = LayerState.RECORDING
+        layer = self.layers.get_layer(target if target is not None else "selected")
+        with self._record_lock:
+            if self._recording:
+                raise RuntimeError("a take is already recording")
+            self._record_buffer = []
+            self._record_samples = 0
+            self._overdub_mode = overdub and not layer.is_empty
+            self._overdub_transport = self.layers.overdub_transport(layer)
+            seconds = duration_seconds if duration_seconds is not None else 120.0
+            self._record_max_samples = max(1, round(seconds * self.sample_rate))
+            self._record_target = layer.slot + 1
+            layer.state = LayerState.RECORDING
+            self._recording = True
 
     def start_command_capture(self, max_duration_seconds: float = 10.0) -> None:
         """capture microphone audio for push-to-talk command transcription."""
@@ -282,9 +280,12 @@ class MockAudioEngine:
             self._recording = False
             record_buffer = self._record_buffer
             self._record_buffer = []
+            record_target = self._record_target
+            overdub = self._overdub_mode
+            transport = self._overdub_transport
 
         layer = self.layers.get_layer(
-            self._record_target if self._record_target is not None else "selected"
+            record_target if record_target is not None else "selected"
         )
         if not record_buffer:
             layer.state = LayerState.EMPTY if layer.is_empty else (
@@ -293,16 +294,16 @@ class MockAudioEngine:
             return None
         buffer = np.concatenate(record_buffer, axis=0)
 
-        if self._overdub_mode:
-            self.layers.overdub(layer, buffer)
+        if overdub:
+            self.layers.overdub(layer, buffer, transport=transport)
         else:
-            self.layers.assign_buffer(layer, buffer)
+            self.layers.assign_recording(layer, buffer)
 
         # restore layer state
         layer.state = LayerState.ACTIVE
 
         # trigger callback for auto-listen/generate
-        if self._on_record_complete and not self._overdub_mode:
+        if self._on_record_complete and not overdub:
             threading.Thread(
                 target=self._on_record_complete,
                 args=(layer,),
@@ -327,16 +328,18 @@ class MockAudioEngine:
                     break
 
             # simulate input (quiet noise for level meter and mock capture activity)
+            block = None
             if self._recording or self._command_capture:
                 block = np.random.randn(self.block_size, 2).astype(np.float32) * 0.01
                 self._input_level = float(np.max(np.abs(block)))
 
-            if self._recording:
+            if block is not None and self._recording:
                 should_stop = False
                 with self._record_lock:
                     if self._recording:  # double-check under lock
-                        self._record_buffer.append(block)
-                        self._record_samples += self.block_size
+                        count = min(len(block), self._record_max_samples - self._record_samples)
+                        self._record_buffer.append(block[:count])
+                        self._record_samples += count
 
                         # check fixed-duration recording
                         should_stop = (
@@ -346,10 +349,11 @@ class MockAudioEngine:
                 if should_stop:
                     self.stop_recording()
 
-            if self._command_capture:
-                mono = np.mean(block, axis=1, keepdims=True)
+            if block is not None and self._command_capture:
+                remaining = self._command_max_samples - self._command_samples
+                mono = np.mean(block[:remaining], axis=1, keepdims=True)
                 self._command_buffer.append(mono.copy())
-                self._command_samples += self.block_size
+                self._command_samples += len(mono)
                 if (
                     self._command_max_samples is not None
                     and self._command_samples >= self._command_max_samples

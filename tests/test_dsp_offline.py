@@ -381,3 +381,23 @@ class TestDSPSafety:
 
         np.testing.assert_allclose(result[40], reference[40], atol=1e-6)
         np.testing.assert_allclose(result[49], processed[49], atol=1e-6)
+
+
+def test_delay_first_echo_and_stereo_alternation():
+    from oram.dsp.delay import delay
+
+    impulse = np.zeros((128, 2), dtype=np.float32)
+    impulse[0] = 0.5
+    first = delay(impulse, 20, feedback=0, wet=1, damp=0, sample_rate=1000, tail="extend")
+    np.testing.assert_allclose(first[20], [0.5, 0.5], atol=1e-6)
+    np.testing.assert_allclose(first[21:], 0, atol=1e-6)
+    stereo = delay(impulse, 20, feedback=0.5, wet=1, damp=0, pingpong=True, sample_rate=1000)
+    np.testing.assert_allclose(stereo[[20, 40, 60]], [[0.5, 0], [0, 0.25], [0.125, 0]], atol=1e-3)
+
+
+def test_waveform_includes_antiphase_tail():
+    from oram.archive.waveform_text import buffer_to_text
+
+    audio = np.zeros((11, 2), dtype=np.float32)
+    audio[-1] = [0.8, -0.8]
+    assert buffer_to_text(audio, width=5) == "    █"

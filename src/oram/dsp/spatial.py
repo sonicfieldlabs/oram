@@ -71,7 +71,7 @@ def spatial_wide(
     wide = audio.copy()
     wide[:, 0] += delayed_left * 0.2
 
-    mid = (wide[:, 0] + wide[:, 1]) * 0.5
+    mid = (audio[:, 0] + audio[:, 1]) * 0.5
     side = (wide[:, 0] - wide[:, 1]) * 0.5 * float(np.clip(width, 0.0, 2.0))
     out = np.column_stack([mid + side, mid - side])
     return sanitize_signal(out)

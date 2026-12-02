@@ -27,11 +27,14 @@ final class AppStore: ObservableObject {
         sounds.first { $0.id == selectedSoundID }
     }
 
+    private var hasBootstrapped = false
+
     func bootstrap() async {
+        guard !hasBootstrapped else { return }
+        hasBootstrapped = true
         isShuttingDown = false
         connectionStatus = await daemonManager.launchIfNeeded(client: client)
         await refreshAll()
-        connectWebSocket()
     }
 
     func refreshAll() async {
@@ -40,10 +43,11 @@ final class AppStore: ObservableObject {
             health = try await client.health()
             let nextState = try await client.state()
             state = nextState
-            providers = try await client.providers().engines
-            devices = try await client.devices()
-            credentials = try await client.credentialStatus()
-            sounds = try await client.sounds().sounds
+            if wsTask == nil { connectWebSocket() }
+            if let next = try? await client.providers() { providers = next.engines }
+            if let next = try? await client.devices() { devices = next }
+            if let next = try? await client.credentialStatus() { credentials = next }
+            if let next = try? await client.sounds() { sounds = next.sounds }
             await refreshWaveforms(for: nextState)
             connectionStatus = "connected"
             errorMessage = nil
@@ -245,14 +249,6 @@ final class AppStore: ObservableObject {
         wsRetryTask = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
-        do {
-            if client.isConfigured {
-                try await client.killAll()
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        daemonManager.stop()
         connectionStatus = "stopped"
     }
 
@@ -371,7 +367,7 @@ final class AppStore: ObservableObject {
     private func receiveWSMessage(_ task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isShuttingDown, self.wsTask === task else { return }
                 switch result {
                 case .success(let message):
                     switch message {
@@ -391,6 +387,7 @@ final class AppStore: ObservableObject {
                     }
                     self.receiveWSMessage(task)
                 case .failure:
+                    self.wsTask = nil
                     // Reconnect after delay
                     self.wsRetryTask?.cancel()
                     self.wsRetryTask = Task {

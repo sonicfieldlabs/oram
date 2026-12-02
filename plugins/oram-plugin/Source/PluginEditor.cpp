@@ -15,6 +15,8 @@ juce::Colour accentColour() { return juce::Colour::fromRGB (182, 182, 182); }
 OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p)
 {
+    setResizable (true, true);
+    setResizeLimits (700, 520, 1400, 1040);
     setSize (760, 560);
 
     titleLabel.setText ("ORAM", juce::dontSendNotification);
@@ -258,6 +260,7 @@ void OramAudioProcessorEditor::refreshLayerLabels()
             text << "  fade " << juce::String (layer.loopFadeInPct, 0) << "/" << juce::String (layer.loopFadeOutPct, 0) << "%";
         if (layer.playbackReverse)
             text << "  reverse";
-        layerLabels[i].setText (text, juce::dontSendNotification);
+        if (layerLabels[i].getText() != text)
+            layerLabels[i].setText (text, juce::dontSendNotification);
     }
 }

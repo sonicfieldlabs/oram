@@ -36,7 +36,7 @@ def run_provider_method(request_model: BaseModel, mode: str, method_name: str) -
         method = getattr(provider, method_name)
         # serialize per-provider: concurrent /generate calls for different
         # models must not swap the loaded model mid-inference
-        with registry.lock_for(provider_id):
+        with registry.lock_for(provider.provider_id):
             result = method(request_model)
         storage.update_job(
             job_id,
@@ -87,8 +87,8 @@ def run_provider_method_with_existing_job(
     try:
         provider = registry.get(getattr(request_model, "provider"))
         method = getattr(provider, method_name)
-        # Providers record their own result; no extra record_result needed.
-        result = method(request_model)
+        with registry.lock_for(provider.provider_id):
+            result = method(request_model)
         storage.update_job(
             job_id,
             metrics={"elapsed_seconds": round(time.perf_counter() - started, 6)},

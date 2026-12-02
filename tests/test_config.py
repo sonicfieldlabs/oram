@@ -10,7 +10,7 @@ class TestDefaults:
 
     def test_generator_default_is_mock(self):
         cfg = OramConfig()
-        assert cfg.generator_backend == "mock"
+        assert cfg.generator_backend == "local"
 
     def test_llm_default_is_none(self):
         cfg = OramConfig()

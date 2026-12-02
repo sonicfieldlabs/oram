@@ -3,7 +3,7 @@
 # ORAM
 a speech-operated terminal looper for synthetic sound studies.
 
-Current release: `0.4.2`.
+Current source version: `0.4.3`.
 
 > "We seem to have tuned circuits within us"
 > — Daphne Oram, *An Individual Note of Music, Sound and Electronics*
@@ -40,7 +40,7 @@ optional BYOK providers become constrained audio actions.
 
 ## Sonic Field Labs stack boundary
 
-ORAM `0.4.2` is the stack's performance instrument. Its direct stack
+ORAM `0.4.3` is the stack's performance instrument. Its direct stack
 integration is the local GERM-compatible generation
 surface for constrained sound generation and transformation.
 
@@ -531,8 +531,8 @@ ORAM_BLOCK_SIZE=512
 ORAM_INPUT_DEVICE=
 ORAM_OUTPUT_DEVICE=
 ORAM_SESSION_DIR=./oram_sessions
-ORAM_STT_BACKEND=mock
-ORAM_GENERATOR_BACKEND=mock
+ORAM_STT_BACKEND=off
+ORAM_GENERATOR_BACKEND=local
 ORAM_LLM_BACKEND=none
 ORAM_AUTO_LISTEN=false
 ORAM_DEFAULT_LISTENING_ROUTE=hybrid
@@ -544,7 +544,7 @@ STABILITY_API_KEY=
 
 Precedence: CLI args > env vars > config file > defaults.
 
-Safe defaults: `generator_backend=mock`, `llm_backend=none`,
+Safe defaults: `generator_backend=local`, `llm_backend=none`,
 `auto_listen=false`. Cloud credentials are never required for the core looper.
 
 See [.env.example](.env.example) for a complete template.

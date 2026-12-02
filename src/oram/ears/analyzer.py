@@ -197,10 +197,12 @@ def analyze_buffer(buffer: np.ndarray, sample_rate: int = 44100) -> AnalysisResu
         mono = buffer
 
     result = AnalysisResult()
+    if buffer.ndim == 2 and np.mean(mono**2) < 0.01 * np.mean(buffer**2):
+        mono = buffer[:, int(np.argmax(np.mean(buffer**2, axis=0)))]
 
     # RMS and peak
-    result.rms = float(np.sqrt(np.mean(mono**2)))
-    result.peak = float(np.max(np.abs(mono)))
+    result.rms = float(np.sqrt(np.mean(buffer**2)))
+    result.peak = float(np.max(np.abs(buffer)))
 
     # crest factor (peak / rms) — indicates transient sharpness
     if result.rms > 1e-10:
@@ -361,7 +363,7 @@ def _generate_observations(report: ListeningReport, focus: str | None = None) ->
     for la in report.layer_analyses:
         if la.analysis.fatigue_seconds:
             obs.append(
-                f"repetition fatigue likely after {la.analysis.fatigue_seconds:.0f} seconds"
+                "high correlation between sections suggests repetition"
             )
             break
 

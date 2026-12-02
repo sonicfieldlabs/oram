@@ -958,6 +958,7 @@ private struct DashboardLayerRow: View {
         GeometryReader { geo in
             ZStack {
                 DashboardWaveformView(layer: layer, waveform: waveform, theme: theme)
+                    .equatable()
                     .frame(width: geo.size.width, height: geo.size.height)
                     .opacity(layer.muted ? 0.42 : 1)
 
@@ -1297,7 +1298,20 @@ private struct PaletteHeader: View {
     }
 }
 
-private struct DashboardWaveformView: View {
+private struct DashboardWaveformView: View, Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        let a = lhs.layer
+        let b = rhs.layer
+        return a.id == b.id && a.waveformRevision == b.waveformRevision
+            && (a.waveformRevision != nil || a.waveform == b.waveform)
+            && lhs.waveform?.revision == rhs.waveform?.revision
+            && lhs.waveform?.points == rhs.waveform?.points
+            && a.muted == b.muted && a.isGenerated == b.isGenerated && a.state == b.state
+            && a.loopEnabled == b.loopEnabled && a.loopStartPct == b.loopStartPct
+            && a.loopEndPct == b.loopEndPct && a.loopFadeInPct == b.loopFadeInPct
+            && a.loopFadeOutPct == b.loopFadeOutPct && lhs.theme == rhs.theme
+    }
+
     let layer: LayerState
     let waveform: WaveformPeaks?
     let theme: Bool
@@ -1992,7 +2006,7 @@ private struct VolumeStrip: View {
                 Rectangle()
                     .fill(DashboardTheme.secondary(theme).opacity(0.45))
                     .frame(height: 1)
-                    .offset(y: -geo.size.height / 2)
+                    .offset(y: -geo.size.height * CGFloat(position(for: 1)))
             }
             .clipShape(RoundedRectangle(cornerRadius: 2))
             .gesture(
@@ -2006,6 +2020,12 @@ private struct VolumeStrip: View {
                         onCommit(next)
                     }
             )
+        }
+        .accessibilityLabel("Layer volume")
+        .accessibilityValue("\(Int(currentValue * 100)) percent")
+        .accessibilityAdjustableAction { direction in
+            let delta = direction == .increment ? 0.02 : -0.02
+            onCommit(min(2, max(0, currentValue + delta)))
         }
     }
 

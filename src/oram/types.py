@@ -142,6 +142,7 @@ class Layer:
     buffer: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.float32))
     waveform_data: list[float] = field(default_factory=list)
     waveform_revision: int = 0
+    take_version: int = 0
     sample_rate: int = 44100
     channels: int = 2
     duration_seconds: float = 0.0
@@ -210,21 +211,21 @@ class Layer:
 
     def compute_waveform(self, points: int = 64) -> list[float]:
         """compute a summary RMS waveform for display (vectorized)."""
-        if self.is_empty:
-            self.waveform_data = [0.0] * points
-            return self.waveform_data
+        audio = self.buffer
+        if len(audio) == 0 or points <= 0:
+            waveform = [0.0] * max(0, points)
+            with self._buf_lock:
+                if self.buffer is audio:
+                    self.waveform_data = waveform
+            return waveform
 
-        mono = np.mean(self.buffer, axis=1) if self.buffer.ndim > 1 else self.buffer
-        chunk_size = max(1, len(mono) // points)
-        usable = (len(mono) // chunk_size) * chunk_size
-        if usable > 0:
-            chunks = np.square(mono[:usable]).reshape(-1, chunk_size)
-            rms = np.sqrt(chunks.mean(axis=1))[:points]
-        else:
-            rms = np.array([], dtype=np.float32)
+        edges = np.linspace(0, len(audio), min(points, len(audio)) + 1, dtype=int)
+        rms = [np.sqrt(np.mean(np.square(audio[start:end]))) for start, end in zip(edges, edges[1:])]
         waveform = [round(float(v), 4) for v in rms]
         waveform.extend([0.0] * (points - len(waveform)))
-        self.waveform_data = waveform
+        with self._buf_lock:
+            if self.buffer is audio:
+                self.waveform_data = waveform
         return waveform
 
 

@@ -16,10 +16,12 @@ exposed to the frontend. The /api/state endpoint strips all secrets.
 from __future__ import annotations
 
 import asyncio
-import html as html_lib
+import hashlib
+import hmac
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -30,7 +32,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -77,6 +79,7 @@ _engine: MockAudioEngine | None = None
 _router: ActionRouter | None = None
 _agent: AgentController | None = None
 _connections: list[WebSocket] = []
+_state_sends: dict[WebSocket, asyncio.Task] = {}
 _log_messages: list[str] = []
 _config: OramConfig | None = None
 _engine_registry: EngineRegistry | None = None
@@ -97,7 +100,7 @@ def _snapshot_layer(layer: Layer) -> dict[str, Any]:
         "name": layer.name,
         "slot": layer.slot,
         "source_type": layer.source_type.value,
-        "buffer": layer.buffer.copy(),
+        "buffer": layer.buffer if not layer.buffer.flags.writeable else layer.buffer.copy(),
         "waveform_data": list(layer.waveform_data),
         "waveform_revision": layer.waveform_revision,
         "sample_rate": layer.sample_rate,
@@ -148,11 +151,13 @@ def _snapshot_layer(layer: Layer) -> dict[str, Any]:
 def _restore_layer(layer: Layer, snapshot: dict[str, Any]) -> None:
     """Restore one layer from a history snapshot."""
     with layer._buf_lock:
+        layer.take_version += 1
         layer.id = snapshot["id"]
         layer.name = snapshot["name"]
         layer.slot = int(snapshot["slot"])
         layer.source_type = SourceType(snapshot["source_type"])
-        layer.buffer = np.asarray(snapshot["buffer"], dtype=np.float32).copy()
+        layer.buffer = np.asarray(snapshot["buffer"], dtype=np.float32)
+        layer.buffer.setflags(write=False)
         layer.waveform_data = list(snapshot.get("waveform_data", []))
         previous_revision = layer.waveform_revision
         layer.sample_rate = int(snapshot["sample_rate"])
@@ -443,6 +448,7 @@ def _get_state_snapshot() -> dict[str, Any]:
             "volume": round(layer.volume, 3),
             "pan": round(layer.pan, 2),
             "muted": layer.muted,
+            "output_level": getattr(layer, "output_level", 0.0),
             "solo": layer.solo,
             "reverse": layer.reverse,
             "playback_reverse": bool(layer.reverse or layer.looper.reverse or layer.sampler.reverse),
@@ -512,6 +518,8 @@ def _get_state_snapshot() -> dict[str, Any]:
         "input_available": bool(getattr(_engine, "has_input", lambda: True)()),
         "audio_running": bool(_engine.is_running()),
         "audio_callback_errors": int(getattr(_engine, "_callback_error_count", 0)),
+        "audio_input_overflows": getattr(_engine, "input_overflows", 0),
+        "audio_output_underflows": getattr(_engine, "output_underflows", 0),
         "audio_callback_last_error": str(getattr(_engine, "_last_callback_error", "")),
         "auto_listen": _session.auto_listen,
         "gateway": gateway_status,
@@ -530,18 +538,26 @@ def _get_state_snapshot() -> dict[str, Any]:
 
 async def _broadcast_state():
     """broadcast state to all connected websocket clients."""
-    if not _connections:
+    ready = [ws for ws in _connections if ws not in _state_sends]
+    if not ready:
         return
-    state = _get_state_snapshot()
-    data = json.dumps(state)
-    dead = []
-    for ws in _connections:
+    data = json.dumps(_get_state_snapshot())
+
+    async def send(ws):
         try:
-            await ws.send_text(data)
+            await asyncio.wait_for(ws.send_text(data), timeout=2)
         except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _connections.remove(ws)
+            if ws in _connections:
+                _connections.remove(ws)
+            try:
+                await ws.close()
+            except RuntimeError:
+                pass
+        finally:
+            _state_sends.pop(ws, None)
+
+    for ws in ready:
+        _state_sends[ws] = asyncio.create_task(send(ws))
 
 
 async def _state_broadcast_loop():
@@ -782,13 +798,10 @@ async def lifespan(app: FastAPI):
     global _session, _layer_manager, _engine, _router, _agent, _config, _DASHBOARD_TOKEN
     global _engine_registry, _engine_router
 
-    from oram.engines.sa3_launcher import start_sa3_server, stop_sa3_server
-    sa3_url = start_sa3_server()
+    from oram.engines.sa3_launcher import stop_sa3_server
 
     load_dotenv()
     _config = OramConfig.from_env()
-    if sa3_url and not os.environ.get("PYTEST_CURRENT_TEST"):
-        _config.stable_audio_service_url = sa3_url
     _DASHBOARD_TOKEN = _config.dashboard_token
 
     session_name = f"oram_{datetime.now().strftime('%H%M%S')}"
@@ -801,7 +814,7 @@ async def lifespan(app: FastAPI):
     _layer_manager = LayerManager(sample_rate=_config.sample_rate, channels=2)
     _session.layers = _layer_manager.layers
 
-    generator = MockSoundGenerator()
+    generator = MockSoundGenerator() if _config.generator_backend == "mock" else None
 
     # v2: ElevenLabs gateway (legacy fallback)
     gateway = _build_gateway(_config)
@@ -877,7 +890,7 @@ async def lifespan(app: FastAPI):
 # ── security ──
 
 _DASHBOARD_TOKEN = os.environ.get("ORAM_DASHBOARD_TOKEN", "")
-_ALLOWED_ORIGINS = {"localhost", "127.0.0.1", "[::1]"}
+_ALLOWED_ORIGINS = {"localhost", "127.0.0.1", "::1"}
 
 
 def _get_dashboard_token() -> str:
@@ -887,29 +900,39 @@ def _get_dashboard_token() -> str:
     return _DASHBOARD_TOKEN or os.environ.get("ORAM_DASHBOARD_TOKEN", "")
 
 
-class TokenAuthMiddleware(BaseHTTPMiddleware):
-    """require bearer token on mutation endpoints when ORAM_DASHBOARD_TOKEN is set."""
+_SESSION_KEY = secrets.token_bytes(32)
 
+
+def _session_signature(token: str, expires: str) -> str:
+    return hmac.new(_SESSION_KEY, f"{expires}:{token}".encode(), hashlib.sha256).hexdigest()
+
+
+def _authenticated(request, token: str) -> bool:
+    auth = request.headers.get("authorization", "")
+    if hmac.compare_digest(auth.encode(), f"Bearer {token}".encode()):
+        return True
+    expires, _, signature = request.cookies.get("oram_session", "").partition(".")
+    return (
+        expires.isascii() and expires.isdigit() and len(expires) <= 12
+        and time.time() < int(expires)
+        and hmac.compare_digest(signature.encode(), _session_signature(token, expires).encode())
+    )
+
+
+class TokenAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         token = _get_dashboard_token()
-        if not token:
-            return await call_next(request)
-        # only guard mutation endpoints (POST)
-        if request.method != "POST":
-            return await call_next(request)
-        # skip non-API paths
-        if not request.url.path.startswith("/api/"):
-            return await call_next(request)
-        auth = request.headers.get("authorization", "")
-        if auth != f"Bearer {token}":
-            return JSONResponse(
-                {"error": "unauthorized", "message": "valid ORAM_DASHBOARD_TOKEN required"},
-                status_code=401,
-            )
+        if token and request.url.path.startswith("/api/") and not _authenticated(request, token):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        origin = request.headers.get("origin")
+        if (origin and request.url.path.startswith("/api/")
+                and request.method not in {"GET", "HEAD", "OPTIONS"}
+                and origin.rstrip("/") != str(request.base_url).rstrip("/")):
+            return JSONResponse({"error": "origin mismatch"}, status_code=403)
         return await call_next(request)
 
 
-def _is_origin_allowed(origin: str | None) -> bool:
+def _is_origin_allowed(origin: str | None, authority: str = "") -> bool:
     """check if a WebSocket origin is allowed."""
     if not origin:
         return True  # same-origin requests may omit origin
@@ -917,7 +940,7 @@ def _is_origin_allowed(origin: str | None) -> bool:
         parsed = urlparse(origin)
         host = parsed.hostname or ""
         if getattr(app.state, "allow_lan", False) and _get_dashboard_token():
-            return True
+            return parsed.scheme in {"http", "https"} and parsed.netloc == authority
         return host in _ALLOWED_ORIGINS
     except Exception:
         return False
@@ -935,20 +958,23 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.get("/", response_class=HTMLResponse)
-async def dashboard():
-    """serve the dashboard with cache-busting."""
-    html_path = STATIC_DIR / "index.html"
-    html = html_path.read_text()
-    # cache-bust: append timestamp to static asset URLs
-    bust = str(int(time.time()))
-    html = html.replace('style.css"', f'style.css?v={bust}"')
-    html = html.replace('app.js"', f'app.js?v={bust}"')
-    # inject dashboard token so JS can auth API calls without ?token= in URL
+async def dashboard(request: Request):
     token = _get_dashboard_token()
     if token:
-        meta_tag = f'<meta name="oram-token" content="{html_lib.escape(token, quote=True)}">'
-        html = html.replace('<head>', f'<head>\n{meta_tag}')
-    return HTMLResponse(html)
+        supplied = request.query_params.get("token")
+        if supplied is not None and hmac.compare_digest(supplied.encode(), token.encode()):
+            expires = str(int(time.time()) + 8 * 3600)
+            response = RedirectResponse("/", status_code=303, headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+            response.set_cookie("oram_session", f"{expires}.{_session_signature(token, expires)}",
+                                max_age=8 * 3600, httponly=True, secure=request.url.scheme == "https", samesite="strict")
+            return response
+        if not _authenticated(request, token):
+            return HTMLResponse("Open the dashboard with your configured access token.", status_code=401)
+    html = (STATIC_DIR / "index.html").read_text()
+    for name in ("style.css", "app.js"):
+        revision = (STATIC_DIR / name).stat().st_mtime_ns
+        html = html.replace(f'{name}"', f'{name}?v={revision}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 class CommandRequest(BaseModel):
@@ -1245,6 +1271,10 @@ def _stable_audio_render_sync(req: StableAudioRenderRequest) -> dict[str, Any]:
     params = _stable_audio_params(req, source_layer=source_layer, duration=duration)
     engine = _select_stable_audio_engine(req.model, req.provider)
     provider = _provider_for_engine(engine, req.provider)
+    target = _stable_audio_target_layer(req, source_layer=source_layer) if req.assign_layer else None
+    expected_take = target.take_version if target is not None else None
+    provenance = {}
+    audio_epoch = _router.audio_kill_epoch
     audio = _router._call_engine(
         engine,
         req.prompt,
@@ -1254,6 +1284,7 @@ def _stable_audio_render_sync(req: StableAudioRenderRequest) -> dict[str, Any]:
         provider=provider if req.provider != "auto" else "",
         parameters=params,
         allow_mock_fallback=False,
+        provenance=provenance,
     )
     if audio is None:
         return {
@@ -1262,24 +1293,38 @@ def _stable_audio_render_sync(req: StableAudioRenderRequest) -> dict[str, Any]:
             "message": f"Stable Audio {req.mode} failed or no SA3 engine is available",
         }
 
+    provider = provenance.get("provider", provider)
+    engine = provenance.get("model", engine)
+    clips = [audio, *provenance.get("variations", [])]
+    if not _router.is_audio_epoch_current(audio_epoch):
+        return {"status": "cancelled", "message": "generation discarded after kill"}
+    sounds = []
+    if req.variation_count > 1 or not req.assign_layer:
+        from oram_library.library import OramLibrary
+        library = OramLibrary()
+        sounds = [library.store_sound(clip, _session.sample_rate, prompt=req.prompt,
+                  provider=provider, model=engine, session_id=_session.id).as_dict() for clip in clips]
     layer_slot = None
     if req.assign_layer:
-        target = _stable_audio_target_layer(req, source_layer=source_layer)
         if target is not None:
             _push_layer_undo(f"stable audio {req.mode}", target)
-            _layer_manager.assign_generated_buffer(
+            assigned = _layer_manager.assign_generated_buffer(
                 target,
                 audio,
                 prompt=req.prompt,
                 provider=provider,
                 parent=source_layer,
+                expected_take=expected_take,
                 engine=engine,
             )
-            layer_slot = target.slot + 1
+            if assigned is not None:
+                layer_slot = target.slot + 1
 
     _session.mode = Mode.RECORD
     _append_log(f"stable audio {req.mode}: layer {layer_slot or '-'} via {provider}/{engine}")
-    return {"status": "ok", "layer": layer_slot, "mode": req.mode, "engine": engine}
+    return {"status": "ok" if len(clips) == req.variation_count else "partial",
+            "sounds": sounds, "requested": req.variation_count, "returned": len(clips),
+            "layer": layer_slot, "mode": req.mode, "engine": engine}
 
 
 def _stable_audio_source_layer(req: StableAudioRenderRequest):
@@ -1700,8 +1745,7 @@ def _compute_waveform_peaks(layer, points: int) -> dict:
             "rms": [],
         }
     buf = layer.buffer
-    mono = np.mean(buf, axis=1) if buf.ndim > 1 else buf
-    length = len(mono)
+    length = len(buf)
     edges = np.linspace(0, length, points + 1, dtype=int)
     peaks = []
     rms = []
@@ -1709,7 +1753,7 @@ def _compute_waveform_peaks(layer, points: int) -> dict:
         s_idx = int(edges[i])
         e_idx = int(edges[i + 1])
         if s_idx < length and e_idx > s_idx:
-            segment = mono[s_idx:e_idx]
+            segment = buf[s_idx:e_idx]
             peaks.append([round(float(np.min(segment)), 5), round(float(np.max(segment)), 5)])
             rms.append(round(float(np.sqrt(np.mean(segment ** 2))), 5))
         else:
@@ -1761,14 +1805,14 @@ async def websocket_endpoint(ws: WebSocket):
     """bidirectional websocket for state + commands."""
     # origin check
     origin = ws.headers.get("origin")
-    if not _is_origin_allowed(origin):
+    if not _is_origin_allowed(origin, ws.headers.get("host", "")):
         await ws.close(code=4003, reason="origin not allowed")
         return
     # token check
     dashboard_token = _get_dashboard_token()
     if dashboard_token:
         token = ws.query_params.get("token", "")
-        if token != dashboard_token:
+        if not _authenticated(ws, dashboard_token) and not hmac.compare_digest(token.encode(), dashboard_token.encode()):
             await ws.close(code=4001, reason="unauthorized")
             return
     await ws.accept()
@@ -1829,6 +1873,11 @@ async def websocket_endpoint(ws: WebSocket):
             except json.JSONDecodeError:
                 pass
     except WebSocketDisconnect:
+        pass
+    finally:
+        pending = _state_sends.pop(ws, None)
+        if pending:
+            pending.cancel()
         if ws in _connections:
             _connections.remove(ws)
 
@@ -1922,9 +1971,8 @@ async def export_layer(req: ExportLayerRequest):
         return {"error": "empty", "message": f"layer {req.target} is empty"}
 
     try:
-        import soundfile as sf
-
         from oram.archive.safety import safe_segment
+        from oram.audio.export import write_layer_file
 
         export_dir = _config.session_dir / "exports"
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -1932,10 +1980,10 @@ async def export_layer(req: ExportLayerRequest):
         # layer.name can come from an upload filename — sanitize before
         # building a filesystem path with it
         safe_name = safe_segment(layer.name, fallback=f"layer_{req.target}")
-        filename = f"layer_{req.target}_{safe_name}.wav"
+        filename = f"layer_{req.target}_{safe_name}.{_config.rec_format}"
         filepath = export_dir / filename
 
-        await asyncio.to_thread(sf.write, str(filepath), layer.buffer, layer.sample_rate)
+        await asyncio.to_thread(write_layer_file, filepath, layer.buffer, layer.sample_rate, _config.bit_depth)
 
         _append_log(f"exported layer {req.target} → {filepath}")
         return {"status": "ok", "message": f"layer {req.target} exported", "path": str(filepath), "filename": filename}
@@ -2048,9 +2096,17 @@ def run_server(
     mock_audio: bool = False,
 ):
     """run the dashboard server."""
+    import ipaddress
+
     import uvicorn
 
-    app.state.allow_lan = allow_lan or host == "0.0.0.0"
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.lower() == "localhost"
+    app.state.allow_lan = allow_lan or not loopback
+    if app.state.allow_lan and not _get_dashboard_token():
+        raise ValueError("LAN dashboard binding requires ORAM_DASHBOARD_TOKEN")
     app.state.mock_audio = mock_audio
     uvicorn.run(app, host=host, port=port, log_level="warning")
 

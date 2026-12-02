@@ -129,6 +129,8 @@ class GenerationResult:
     parameters: dict = field(default_factory=dict)
     metadata: dict = field(default_factory=dict)
 
+    variations: list[tuple[np.ndarray, int]] = field(default_factory=list)
+
     def __post_init__(self):
         if self.duration_seconds == 0.0 and self.audio.shape[0] > 0:
             self.duration_seconds = self.audio.shape[0] / self.sample_rate

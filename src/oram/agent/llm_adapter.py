@@ -102,17 +102,14 @@ def _extract_json(blob: str) -> str | None:
     uses a depth counter instead of greedy regex — handles nested
     objects and arrays correctly.
     """
-    depth = 0
-    start = -1
-    for i, ch in enumerate(blob):
-        if ch == "{":
-            if depth == 0:
-                start = i
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0 and start >= 0:
-                return blob[start : i + 1]
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(blob):
+        if char == "{":
+            try:
+                _, length = decoder.raw_decode(blob[index:])
+                return blob[index:index + length]
+            except ValueError:
+                continue
     return None
 
 
@@ -153,7 +150,8 @@ class LLMCliAdapter:
 
         try:
             result = subprocess.run(
-                [self._cli_tool, "--quiet", "-p", prompt],
+                ([self._cli_tool, "exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt]
+                 if self._cli_tool == "codex" else [self._cli_tool, "run", prompt]),
                 capture_output=True,
                 text=True,
                 timeout=15,

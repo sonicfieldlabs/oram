@@ -44,7 +44,8 @@ def delete_strain(strain_id: str) -> dict[str, str]:
 def load_strains(request: StrainLoadRequest) -> dict:
     try:
         paths = strain_registry.resolve_paths(request.strain_ids, request.paths)
-        result = registry.get(request.provider).load_lora(paths)
+        with registry.lock_for(request.provider):
+            result = registry.get(request.provider).load_lora(paths)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"strain not found: {exc.args[0]}") from exc
     except ValueError as exc:

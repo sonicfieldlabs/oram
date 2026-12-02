@@ -114,14 +114,30 @@ class TestRefreshSessionFolder:
 
     def test_refresh_restores_metadata(self, session_with_audio):
         session, manager, tmp_path = session_with_audio
+        for layer in manager.layers[:2]:
+            layer.name = "Same name"
         folder = create_session_folder(session, manager, tmp_path, "refresh_test")
+        manifest = folder / "session.json"
+        data = json.loads(manifest.read_text())
+        data["future_metadata"] = {"preserve": True}
+        manifest.write_text(json.dumps(data))
+        first, second = [folder / "stems" / entry["stem"] for entry in data["layers"][:2]]
+        assert first != second and first.read_bytes() != second.read_bytes()
+        history = folder / "commands.log"
+        history.write_bytes(b"record\nstop\n")
+        extra = folder / "session-notes.txt"
+        extra.write_text("original session note")
+        original = {p: p.read_bytes() for p in (manifest, first, second, history, extra)}
+        for _ in range(2):
+            assert refresh_session_folder(folder) == folder
+            assert all(path.read_bytes() == content for path, content in original.items())
 
-        # refresh should succeed
-        refreshed = refresh_session_folder(folder)
-        assert refreshed.exists()
-
-        data = json.loads((refreshed / "session.json").read_text())
-        assert len(data["layers"]) > 0
+        mix = (folder / "mix.wav").read_bytes()
+        first.unlink()
+        with pytest.raises(FileNotFoundError):
+            refresh_session_folder(folder)
+        assert (folder / "mix.wav").read_bytes() == mix
+        assert manifest.read_bytes() == original[manifest]
 
     def test_refresh_missing_session_json(self, tmp_path):
         empty_folder = tmp_path / "empty_session"

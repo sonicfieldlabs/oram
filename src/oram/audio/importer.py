@@ -24,7 +24,12 @@ def decode_audio_bytes(data: bytes, *, target_sample_rate: int) -> tuple[np.ndar
     import soundfile as sf
 
     try:
-        audio, source_sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+        with sf.SoundFile(io.BytesIO(data)) as source:
+            source_sr = source.samplerate
+            if (source.channels > 32 or source_sr <= 0 or source.frames > source_sr * 120
+                    or source.frames * source.channels * 4 > MAX_UPLOAD_BYTES * 4):
+                raise ValueError("audio exceeds the layer capacity")
+            audio = source.read(dtype="float32", always_2d=True)
     except Exception as exc:
         raise ValueError(f"unsupported or unreadable audio file: {exc}") from exc
 

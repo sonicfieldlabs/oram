@@ -19,8 +19,10 @@ class JobRunner:
         self._futures: dict[str, Future[Any]] = {}
 
     def submit(self, runner_job_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
-        future = self.executor.submit(fn, *args, **kwargs)
         with self._lock:
+            if len(self._futures) >= 32:
+                raise RuntimeError("render queue is full")
+            future = self.executor.submit(fn, *args, **kwargs)
             self._futures[runner_job_id] = future
         future.add_done_callback(lambda _future: self._forget(runner_job_id))
 

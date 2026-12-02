@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import secrets
 import threading
 from contextlib import asynccontextmanager
@@ -276,7 +275,7 @@ class LocalOramService:
         self.layers = LayerManager(sample_rate=config.sample_rate, channels=config.channels_out)
         self.session.layers = self.layers.layers
 
-        generator = MockSoundGenerator()
+        generator = MockSoundGenerator() if config.generator_backend == "mock" else None
         gateway = _build_gateway(config)
         self.engine_registry = EngineRegistry.from_config(config)
         self.engine_router = (
@@ -314,7 +313,7 @@ class LocalOramService:
             "name": layer.name,
             "slot": layer.slot,
             "source_type": layer.source_type.value,
-            "buffer": layer.buffer.copy(),
+            "buffer": layer.buffer if not layer.buffer.flags.writeable else layer.buffer.copy(),
             "waveform_data": list(layer.waveform_data),
             "waveform_revision": layer.waveform_revision,
             "sample_rate": layer.sample_rate,
@@ -363,11 +362,13 @@ class LocalOramService:
 
     def _restore_layer(self, layer: Layer, snapshot: dict[str, Any]) -> None:
         with layer._buf_lock:
+            layer.take_version += 1
             layer.id = snapshot["id"]
             layer.name = snapshot["name"]
             layer.slot = int(snapshot["slot"])
             layer.source_type = SourceType(snapshot["source_type"])
-            layer.buffer = np.asarray(snapshot["buffer"], dtype=np.float32).copy()
+            layer.buffer = np.asarray(snapshot["buffer"], dtype=np.float32)
+            layer.buffer.setflags(write=False)
             layer.waveform_data = list(snapshot.get("waveform_data", []))
             previous_revision = layer.waveform_revision
             layer.sample_rate = int(snapshot["sample_rate"])
@@ -566,6 +567,7 @@ class LocalOramService:
             return MockAudioEngine(
                 session=self.session,
                 layer_manager=self.layers,
+                on_record_complete=lambda layer: self.router.on_record_complete(layer),
                 sample_rate=self.config.sample_rate,
                 block_size=self.config.block_size,
             )
@@ -576,6 +578,7 @@ class LocalOramService:
             return RealAudioEngine(
                 session=self.session,
                 layer_manager=self.layers,
+                on_record_complete=lambda layer: self.router.on_record_complete(layer),
                 sample_rate=self.config.sample_rate,
                 block_size=self.config.block_size,
                 input_device=self.config.input_device,
@@ -738,6 +741,8 @@ class LocalOramService:
             "input_level": round(float(getattr(self.engine, "get_input_level", lambda: 0.0)()), 3),
             "output_level": round(float(getattr(self.engine, "get_output_level", lambda: 0.0)()), 3),
             "audio_callback_errors": int(getattr(self.engine, "_callback_error_count", 0)),
+            "audio_input_overflows": getattr(self.engine, "input_overflows", 0),
+            "audio_output_underflows": getattr(self.engine, "output_underflows", 0),
             "audio_callback_last_error": str(getattr(self.engine, "_last_callback_error", "")),
             "auto_listen": self.session.auto_listen,
             "gateway": self._active_gateway_label(),
@@ -799,17 +804,19 @@ class LocalOramService:
         audio_epoch = self.router.audio_kill_epoch
         duration = self.config.validate_duration(req.duration, kind="generated")
         engine = req.model or "auto"
-        audio = self.router._call_engine(engine, req.prompt, duration, provider=req.provider)
+        target = self._stable_audio_target_layer(req)
+        expected_take = target.take_version if target is not None else None
+        provenance = {}
+        audio = self.router._call_engine(engine, req.prompt, duration, provider=req.provider, provenance=provenance)
         if audio is None:
-            action = GenerateLayerAction(prompt=req.prompt, duration=duration, engine=engine)
-            self.router.route(action, raw_text="daemon:generate")
-            return {"status": "accepted", "message": "generation queued"}
+            return {"status": "error", "message": "generation failed"}
 
         if not self.router.is_audio_epoch_current(audio_epoch):
             self.append_log("generation discarded after kill")
             return {"status": "cancelled", "message": "generation discarded after kill"}
 
-        provider = _provider_for_engine(engine, req.provider)
+        provider = provenance.get("provider", _provider_for_engine(engine, req.provider))
+        engine = provenance.get("model", engine)
         record = self.library.store_sound(
             audio,
             self.session.sample_rate,
@@ -821,18 +828,22 @@ class LocalOramService:
         )
 
         with self.mutate_lock:
-            target = self.layers.find_empty_layer()
+            if not self.router.is_audio_epoch_current(audio_epoch):
+                return {"status": "cancelled", "sound": record.as_dict()}
             if target is not None:
                 self._push_layer_undo("generate", target)
-                self.layers.assign_generated_buffer(
+                assigned = self.layers.assign_generated_buffer(
                     target,
                     audio,
                     prompt=req.prompt,
                     provider=provider,
                     engine=engine,
+                    expected_take=expected_take,
                 )
-                self.session.generated_bed_id = target.slot
-                layer_slot = target.slot + 1
+                layer_slot = None
+                if assigned is not None:
+                    self.session.generated_bed_id = target.slot
+                    layer_slot = target.slot + 1
             else:
                 layer_slot = None
 
@@ -850,7 +861,8 @@ class LocalOramService:
         audio_epoch = self.router.audio_kill_epoch
         duration = self.config.validate_duration(req.duration, kind="generated")
         engine = req.model or "auto"
-        audio = self.router._call_engine(engine, req.prompt, duration, provider=req.provider)
+        provenance = {}
+        audio = self.router._call_engine(engine, req.prompt, duration, provider=req.provider, provenance=provenance)
         if audio is None:
             return {
                 "status": "error",
@@ -862,7 +874,8 @@ class LocalOramService:
             self.append_log("plugin generation discarded after kill")
             return {"status": "cancelled", "message": "generation discarded after kill"}
 
-        provider = _provider_for_engine(engine, req.provider)
+        provider = provenance.get("provider", _provider_for_engine(engine, req.provider))
+        engine = provenance.get("model", engine)
         record = self.library.store_sound(
             audio,
             self.session.sample_rate,
@@ -959,6 +972,9 @@ class LocalOramService:
         provider = _provider_for_engine(engine, req.provider)
         intent = _stable_audio_intent(req.mode)
 
+        target = self._stable_audio_target_layer(req, source_layer=source_layer) if req.assign_layer and not plugin_owned else None
+        expected_take = target.take_version if target is not None else None
+        provenance = {}
         audio = self.router._call_engine(
             engine,
             req.prompt,
@@ -968,6 +984,7 @@ class LocalOramService:
             provider=provider if req.provider != "auto" else "",
             parameters=params,
             allow_mock_fallback=False,
+            provenance=provenance,
         )
         if audio is None:
             return {
@@ -980,38 +997,46 @@ class LocalOramService:
             self.append_log("stable audio generation discarded after kill")
             return {"status": "cancelled", "message": "generation discarded after kill"}
 
+        provider = provenance.get("provider", provider)
+        engine = provenance.get("model", engine)
+        clips = [audio, *provenance.get("variations", [])]
         tags = _stable_audio_tags(req)
-        record = self.library.store_sound(
-            audio,
-            self.session.sample_rate,
-            prompt=req.prompt,
-            provider=provider,
-            model=engine,
-            session_id=self.session.id,
-            tags=tags,
-        )
+        records = [
+            self.library.store_sound(
+                clip, self.session.sample_rate, prompt=req.prompt, provider=provider,
+                model=engine, session_id=self.session.id, tags=tags,
+            )
+            for clip in clips
+        ]
+        record = records[0]
 
         layer_slot = None
         if req.assign_layer and not plugin_owned:
             with self.mutate_lock:
-                target = self._stable_audio_target_layer(req, source_layer=source_layer)
+                if not self.router.is_audio_epoch_current(audio_epoch):
+                    return {"status": "cancelled", "sound": record.as_dict()}
                 if target is not None:
                     self._push_layer_undo(f"stable audio {req.mode}", target)
-                    self.layers.assign_generated_buffer(
+                    assigned = self.layers.assign_generated_buffer(
                         target,
                         audio,
                         prompt=req.prompt,
                         provider=provider,
                         parent=source_layer,
+                        expected_take=expected_take,
                         engine=engine,
                     )
-                    self.session.generated_bed_id = target.slot
-                    layer_slot = target.slot + 1
+                    if assigned is not None:
+                        self.session.generated_bed_id = target.slot
+                        layer_slot = target.slot + 1
 
         self.session.mode = Mode.RECORD
         self.append_log(f"stable audio {req.mode}: {record.id} via {provider}/{engine}")
         return {
-            "status": "ok",
+            "status": "ok" if len(records) == req.variation_count else "partial",
+            "sounds": [item.as_dict() for item in records],
+            "requested": req.variation_count,
+            "returned": len(records),
             "sound": record.as_dict(),
             "layer": layer_slot,
             "mode": req.mode,
@@ -1188,7 +1213,7 @@ class LocalOramService:
 
     def export_layer(self, req: LayerTargetRequest) -> dict[str, Any]:
         try:
-            import soundfile as sf
+            from oram.audio.export import write_layer_file
 
             layer = self.layers.get_layer(req.target)
             if layer.is_empty:
@@ -1200,9 +1225,9 @@ class LocalOramService:
             # layer.name may come from an uploaded filename — sanitize before
             # composing a filesystem path with it
             safe_name = safe_segment(layer.name, fallback=f"layer_{layer.slot + 1}")
-            filename = f"layer_{layer.slot + 1}_{safe_name}.wav"
+            filename = f"layer_{layer.slot + 1}_{safe_name}.{self.config.rec_format}"
             path = self.library.exports_dir / filename
-            sf.write(str(path), layer.buffer, layer.sample_rate)
+            write_layer_file(path, layer.buffer, layer.sample_rate, self.config.bit_depth)
             self.append_log(f"exported layer {layer.slot + 1} -> {path}")
             return {
                 "status": "ok",
@@ -1287,9 +1312,8 @@ class LocalOramService:
             }
 
         with layer._buf_lock:
-            buffer = np.array(layer.buffer, copy=True)
-        mono = np.mean(buffer, axis=1) if buffer.ndim > 1 else buffer
-        length = len(mono)
+            buffer = layer.buffer
+        length = len(buffer)
         edges = np.linspace(0, length, points + 1, dtype=int)
         peaks = []
         rms = []
@@ -1297,7 +1321,7 @@ class LocalOramService:
             start = int(edges[index])
             end = int(edges[index + 1])
             if start < length and end > start:
-                segment = mono[start:end]
+                segment = buffer[start:end]
                 peaks.append([round(float(np.min(segment)), 5), round(float(np.max(segment)), 5)])
                 rms.append(round(float(np.sqrt(np.mean(segment ** 2))), 5))
             else:
@@ -1970,15 +1994,9 @@ def run_daemon(
 
     import uvicorn
 
-    from oram.engines.sa3_launcher import start_sa3_server
-
-    sa3_url = start_sa3_server()
-
     load_dotenv()
     config = OramConfig.from_env()
     library = OramLibrary()
-    if sa3_url and not os.environ.get("PYTEST_CURRENT_TEST"):
-        config.stable_audio_service_url = sa3_url
     if session_dir is not None:
         config.session_dir = session_dir.expanduser()
     elif config.session_dir == Path("./oram_sessions"):

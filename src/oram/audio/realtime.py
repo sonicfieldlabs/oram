@@ -59,6 +59,8 @@ class RealAudioEngine:
         self._input_channels = 0
         self._input_level: float = 0.0
         self._output_level: float = 0.0
+        self.input_overflows = 0
+        self.output_underflows = 0
         self._callback_error_count = 0
         self._last_callback_error = ""
 
@@ -224,10 +226,13 @@ class RealAudioEngine:
             layer = self.layers.get_layer(
                 target if target is not None else "selected"
             )
+            if self._recording:
+                raise RuntimeError("a take is already recording")
+            self._overdub_transport = self.layers.overdub_transport(layer)
             # reset the pre-allocated ring buffer (no allocation)
             self._record_ring.reset()
             self._record_target = layer.slot + 1
-            self._overdub_mode = overdub
+            self._overdub_mode = overdub and not layer.is_empty
             max_duration = duration_seconds if duration_seconds is not None else _MAX_RECORD_SECONDS
             max_duration = max(0.001, min(float(max_duration), _MAX_RECORD_SECONDS))
             self._record_max_samples = int(max_duration * self.sample_rate)
@@ -246,6 +251,7 @@ class RealAudioEngine:
                 raise RuntimeError(
                     "audio input is unavailable; choose an input device in settings"
                 )
+            self._command_limit = max(1, int(min(_MAX_COMMAND_SECONDS, max_duration_seconds) * self.sample_rate))
             self._command_ring.reset()
             # flip flag last
             self._command_capture = True
@@ -286,21 +292,23 @@ class RealAudioEngine:
                 )
                 return None
 
+            overdub = self._overdub_mode
+            transport = self._overdub_transport
             buffer = self._record_ring.read()
             if self._record_max_samples and buffer.shape[0] > self._record_max_samples:
                 buffer = buffer[: self._record_max_samples]
 
-        if self._overdub_mode:
-            self.layers.overdub(layer, buffer)
+        if overdub:
+            self.layers.overdub(layer, buffer, transport=transport)
         else:
-            self.layers.assign_buffer(layer, buffer)
+            self.layers.assign_recording(layer, buffer)
 
         # restore layer state
         layer.state = LayerState.ACTIVE
 
         # trigger callback for auto-listen/generate — in a separate thread,
         # but NOT from the audio callback
-        if self._on_record_complete and not self._overdub_mode:
+        if self._on_record_complete and not overdub:
             threading.Thread(
                 target=self._on_record_complete,
                 args=(layer,),
@@ -316,6 +324,9 @@ class RealAudioEngine:
         Uses pre-allocated ring buffers and mixer workspace.
         """
         try:
+            if status:
+                self.input_overflows += int(bool(status.input_overflow))
+                self.output_underflows += int(bool(status.output_underflow))
             self._audio_callback_impl(indata, outdata, frames, time_info, status)
         except Exception as exc:
             self._callback_error_count += 1
@@ -324,14 +335,16 @@ class RealAudioEngine:
             self._output_level = 0.0
 
     def _audio_callback_impl(self, indata, outdata, frames, time_info, status):
-        # reject oversized frames (don't raise — would crash sounddevice)
         if frames > self.block_size:
-            outdata[:] = 0.0
+            for offset in range(0, frames, self.block_size):
+                end = min(offset + self.block_size, frames)
+                chunk = indata[offset:end] if indata is not None else None
+                self._audio_callback_impl(chunk, outdata[offset:end], end - offset, time_info, status)
             return
 
         # input: capture for recording and level metering
         if indata is not None:
-            self._input_level = float(np.max(np.abs(indata[:frames])))
+            self._input_level = max(float(indata[:frames].max()), -float(indata[:frames].min())) if frames else 0.0
 
             if self._recording:
                 self._record_ring.write(indata)
@@ -350,8 +363,9 @@ class RealAudioEngine:
                 else:
                     mono = self._command_mono_scratch[:frames]
                     mono[:] = indata[:, 0:1]
-                self._command_ring.write(mono)
-                if self._command_ring.is_full:
+                remaining = self._command_limit - self._command_ring.samples_written
+                self._command_ring.write(mono[:remaining])
+                if self._command_ring.samples_written >= self._command_limit:
                     self._command_capture = False
         else:
             self._input_level *= 0.95
@@ -363,7 +377,7 @@ class RealAudioEngine:
             workspace=self._workspace,
         )
         outdata[:frames] = mixed[:frames]
-        peak = float(np.max(np.abs(outdata[:frames]))) if frames > 0 else 0.0
+        peak = max(float(outdata[:frames].max()), -float(outdata[:frames].min())) if frames > 0 else 0.0
         self._output_level = peak if peak > 0.0 else self._output_level * 0.95
 
         if self._master_recorder.active:
@@ -372,6 +386,8 @@ class RealAudioEngine:
     def _output_only_callback(self, outdata, frames, time_info, status):
         """output-only callback when input is unavailable."""
         try:
+            if status:
+                self.output_underflows += int(bool(status.output_underflow))
             self._output_only_callback_impl(outdata, frames, time_info, status)
         except Exception as exc:
             self._callback_error_count += 1
@@ -381,7 +397,9 @@ class RealAudioEngine:
 
     def _output_only_callback_impl(self, outdata, frames, time_info, status):
         if frames > self.block_size:
-            outdata[:] = 0.0
+            for offset in range(0, frames, self.block_size):
+                end = min(offset + self.block_size, frames)
+                self._output_only_callback_impl(outdata[offset:end], end - offset, time_info, status)
             return
 
         mixed = self.mixer.mix_block_and_advance(
@@ -390,7 +408,7 @@ class RealAudioEngine:
             workspace=self._workspace,
         )
         outdata[:frames] = mixed[:frames]
-        peak = float(np.max(np.abs(outdata[:frames]))) if frames > 0 else 0.0
+        peak = max(float(outdata[:frames].max()), -float(outdata[:frames].min())) if frames > 0 else 0.0
         self._output_level = peak if peak > 0.0 else self._output_level * 0.95
 
         if self._master_recorder.active:

@@ -32,9 +32,9 @@ public:
     void process (juce::AudioBuffer<float>& buffer, float inputMonitor, float loopLevel);
 
     void selectLayer (int oneBasedLayer);
-    int selectedLayer() const noexcept { return selectedLayerIndex + 1; }
+    int selectedLayer() const { const juce::SpinLock::ScopedLockType lock (stateLock); return selectedLayerIndex + 1; }
 
-    void startRecordingSelected (bool shouldOverdub);
+    void startRecordingSelected (bool shouldOverdub, double duration = 0.0);
     void stopRecording();
     void clearSelectedLayer();
     void toggleMuteSelected();
@@ -56,6 +56,8 @@ public:
 
     int loadAudioToFirstEmpty (const juce::AudioBuffer<float>& source, double sourceSampleRate);
     std::array<LayerView, maxLayers> snapshot() const;
+    void writeControls(juce::OutputStream&) const;
+    void readControls(juce::InputStream&);
     void writeStateToStream (juce::OutputStream& stream) const;
     bool readStateFromStream (juce::InputStream& stream);
 
@@ -83,11 +85,14 @@ private:
 
     // grab / restore a copy of the selected layer's audio so the expensive
     // offline transforms (filter, reverb) run without holding the audio lock.
-    bool snapshotSelectedAudio (juce::AudioBuffer<float>& dest, int& lengthOut);
-    void writeBackSelectedAudio (const juce::AudioBuffer<float>& src, int length);
+    struct EditTarget { int slot; uint64_t revision; double rate; };
+    bool snapshotSelectedAudio (juce::AudioBuffer<float>& dest, int& lengthOut, EditTarget& target);
+    void writeBackSelectedAudio (juce::AudioBuffer<float>& src, const EditTarget& target, bool restart = false);
+    std::array<uint64_t, maxLayers> revisions {};
 
     Layer* currentRecordingLayer() noexcept;
     const Layer* currentRecordingLayer() const noexcept;
+    static void convertLayerRate (Layer& layer, double oldRate, double newRate);
     void ensureLayerCapacity (Layer& layer, int requiredSamples);
     static int regionStart (const Layer& layer) noexcept;
     static int regionEnd (const Layer& layer) noexcept;
@@ -107,5 +112,6 @@ private:
     int selectedLayerIndex = 0;
     int recordingLayerIndex = -1;
     int recordWritePosition = 0;
+    int recordFramesRemaining = 0;
     bool overdub = false;
 };

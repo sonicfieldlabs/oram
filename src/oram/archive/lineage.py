@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from oram.types import Layer, LineageNode
+from oram_security import redact_text
 
 
 def build_lineage(layers: list[Layer]) -> list[dict]:
@@ -26,7 +27,7 @@ def build_lineage(layers: list[Layer]) -> list[dict]:
             "parent": layer.parent_layer_id,
             "route": layer.listening_route.value if layer.parent_layer_id else None,
             "engine": layer.generation_engine.value if layer.is_generated else None,
-            "prompt": layer.generation_prompt,
+            "prompt": redact_text(layer.generation_prompt),
             "depth": layer.generation_depth,
             "duration": layer.duration_seconds,
             "effects": layer.effects_applied.copy(),
@@ -41,7 +42,9 @@ def get_chain(layer_id: str, layers: list[Layer]) -> list[LineageNode]:
     chain = []
     current_id: str | None = layer_id
 
-    while current_id and current_id in layer_map:
+    visited = set()
+    while current_id in layer_map and current_id not in visited:
+        visited.add(current_id)
         l = layer_map[current_id]
         chain.append(LineageNode(
             id=l.id,

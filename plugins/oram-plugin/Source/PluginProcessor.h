@@ -43,7 +43,7 @@ public:
     OramAudioCore& audioCore() noexcept { return core; }
 
     void selectLayer (int oneBasedLayer);
-    void startRecordingSelected (bool overdub);
+    void startRecordingSelected (bool overdub, double duration = 0.0);
     void stopRecording();
     void clearSelectedLayer();
     void undo();
@@ -72,7 +72,9 @@ private:
     bool importAudioFile (const juce::String& path, int& assignedLayer);
     juce::MemoryBlock coreSnapshot() const;
     void restoreCoreSnapshot (const juce::MemoryBlock& snapshot);
-    void pushUndo (const juce::String& label);
+    void pushUndo (const juce::String& label, bool controlsOnly = false);
+    juce::MemoryBlock controlSnapshot() const;
+    juce::MemoryBlock inverseSnapshot(const juce::MemoryBlock& entry) const;
 
     OramAudioCore core;
     OramDaemonClient daemonClient;

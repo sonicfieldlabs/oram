@@ -49,31 +49,27 @@ def delay(
     tail_samples = min(delay_samples * (repeats_to_silence + 1), sample_rate * 8)
 
     padded_len = dry.shape[0] + tail_samples
-    if dry.ndim == 1:
-        x = np.zeros(padded_len, dtype=np.float32)
-        x[: dry.shape[0]] = dry
-        echoed = feedback_comb(x, delay_samples, feedback, damp) - x  # wet only
-        wet_body, wet_tail = echoed[: dry.shape[0]], echoed[dry.shape[0]:]
-    else:
-        x = np.zeros((padded_len, dry.shape[1]), dtype=np.float32)
-        x[: dry.shape[0]] = dry
+    x = np.zeros((padded_len,) + dry.shape[1:], dtype=np.float32)
+    x[delay_samples:delay_samples + len(dry)] = dry[:padded_len - delay_samples]
+    if dry.ndim == 2 and pingpong and dry.shape[1] == 2:
+        mono = np.mean(x, axis=1)
+        # Feed each damped repeat into the opposite channel.
+        from scipy.signal import lfilter
         echoed = np.zeros_like(x)
-        if pingpong and dry.shape[1] == 2:
-            # feed the summed input into a mono loop, distribute odd/even
-            # repeats to alternating channels via two offset taps
-            mono = (x[:, 0] + x[:, 1]) * 0.5
-            loop = feedback_comb(mono, delay_samples, feedback, damp) - mono
-            # odd repeats (first echo) left, even repeats right: the right tap
-            # is the loop delayed one more period, scaled by feedback
-            right = np.zeros_like(loop)
-            right[delay_samples:] = loop[:-delay_samples] * feedback
-            echoed[:, 0] = loop - right  # remove even repeats from left
-            echoed[:, 1] = right
-        else:
-            for ch in range(dry.shape[1]):
-                col = np.ascontiguousarray(x[:, ch])
-                echoed[:, ch] = feedback_comb(col, delay_samples, feedback, damp) - col
-        wet_body, wet_tail = echoed[: dry.shape[0]], echoed[dry.shape[0]:]
+        echoed[:, 0] = mono
+        for start in range(delay_samples, padded_len, delay_samples):
+            end = min(start + delay_samples, padded_len)
+            prior = echoed[start - delay_samples:end - delay_samples, ::-1]
+            if start == delay_samples:
+                memory = np.zeros((1, 2))
+            prior, memory = lfilter([1 - damp], [1, -damp], prior, axis=0, zi=memory)
+            echoed[start:end] += prior * feedback
+    elif x.ndim == 1:
+        echoed = feedback_comb(x, delay_samples, feedback, damp)
+    else:
+        echoed = np.column_stack([feedback_comb(x[:, ch], delay_samples, feedback, damp)
+                                  for ch in range(x.shape[1])])
+    wet_body, wet_tail = echoed[:len(dry)], echoed[len(dry):]
 
     if tail == "extend":
         pad = ((0, wet_tail.shape[0]),) + ((0, 0),) * (dry.ndim - 1)

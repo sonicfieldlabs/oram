@@ -48,7 +48,8 @@ class Settings:
         self.active_provider = os.getenv("GERMINATOR_ACTIVE_PROVIDER", "mock")
         self.default_model = os.getenv("GERMINATOR_DEFAULT_MODEL", "small-sfx")
         self.default_device = os.getenv("GERMINATOR_DEFAULT_DEVICE", "auto")
-        self.output_root = _path_from_env("GERMINATOR_OUTPUT_DIR", "output")
+        data_home = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        self.output_root = _path_from_env("GERMINATOR_OUTPUT_DIR", str(data_home / "oram" / "output"))
         self.audio_dir = self.output_root / "audio"
         self.metadata_dir = self.output_root / "metadata"
         self.upload_dir = self.output_root / "uploads"
@@ -57,6 +58,8 @@ class Settings:
             "GERMINATOR_ALLOWED_INPUT_ROOTS",
             [self.output_root],
         )
+        if self.output_root not in self.allowed_input_roots:
+            self.allowed_input_roots.append(self.output_root)
         self.official_repo_dir = _path_from_env(
             "GERMINATOR_OFFICIAL_REPO_DIR", "vendor/stable-audio-3"
         )

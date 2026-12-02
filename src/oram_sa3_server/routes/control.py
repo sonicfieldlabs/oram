@@ -243,8 +243,8 @@ def _midi_bytes(message: ControlMIDIMessage) -> list[int]:
     if message.type == "transport":
         return [0xFA if message.value > 0 else 0xFC]
     if message.type in {"note_on", "note_off"}:
-        return [_midi_status_byte(message), int(message.note or 60), int(message.velocity)]
-    return [_midi_status_byte(message), int(message.cc or 1), int(message.value)]
+        return [_midi_status_byte(message), int(message.note if message.note is not None else 60), int(message.velocity)]
+    return [_midi_status_byte(message), int(message.cc if message.cc is not None else 1), int(message.value)]
 
 
 @router.post("/midi/send", response_model=ControlMIDIResult)
@@ -255,7 +255,7 @@ def send_midi(message: ControlMIDIMessage) -> ControlMIDIResult:
                 kind="midi",
                 source=f"midi_{message.backend}",
                 value={"bytes": _midi_bytes(message), "type": message.type, "device": message.device},
-                metadata={**message.metadata, "sent": message.backend == "browser"},
+                metadata={**message.metadata, "sent": False},
             )
         )
         return ControlMIDIResult(
@@ -283,11 +283,13 @@ def send_midi(message: ControlMIDIMessage) -> ControlMIDIResult:
         import mido  # type: ignore[import-not-found]
 
         midi_type = "control_change" if message.type == "cc" else message.type
-        kwargs: dict[str, Any] = {"channel": message.channel - 1}
+        kwargs: dict[str, Any] = {} if midi_type in {"clock", "transport"} else {"channel": message.channel - 1}
         if message.type == "cc":
-            kwargs.update({"control": message.cc or 1, "value": message.value})
+            kwargs.update({"control": message.cc if message.cc is not None else 1, "value": message.value})
         elif message.type in {"note_on", "note_off"}:
-            kwargs.update({"note": message.note or 60, "velocity": message.velocity})
+            kwargs.update({"note": message.note if message.note is not None else 60, "velocity": message.velocity})
+        if midi_type == "transport":
+            midi_type = "start" if message.value else "stop"
         mido_message = mido.Message(midi_type, **kwargs)
         with mido.open_output(message.device) as output:
             output.send(mido_message)
@@ -967,9 +969,12 @@ def _render_cv_bytes(request: ControlCVRenderRequest, points: list[dict[str, flo
     max_delta = None
     if request.slew_ms > 0:
         max_delta = 1.0 / max(1.0, (request.slew_ms / 1000.0) * request.sample_rate)
+    segment = 0
     for frame in range(frame_count):
         t = frame / request.sample_rate
-        value = _cv_signal_value(request, _interpolate(points, t))
+        while segment + 1 < len(points) and points[segment + 1]["t"] < t:
+            segment += 1
+        value = _cv_signal_value(request, _interpolate(points[segment:segment + 2], t))
         if max_delta is not None:
             delta = max(-max_delta, min(max_delta, value - last_value))
             value = last_value + delta

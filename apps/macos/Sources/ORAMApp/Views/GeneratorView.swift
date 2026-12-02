@@ -209,7 +209,6 @@ struct GeneratorView: View {
                     Text("Morph").tag("morph")
                     Text("Continue").tag("continue")
                     Text("Inpaint").tag("inpaint")
-                    Text("Latent").tag("latent")
                     Text("LoRA").tag("lora_mixer")
                 }
                 .pickerStyle(.segmented)

@@ -97,12 +97,16 @@ class ActionRouter:
         self._on_before_layer_mutation = on_before_layer_mutation
         self._quit_requested = False
         self._audio_kill_epoch = 0
-        self._dsp_locks: dict[str, threading.Lock] = {}
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._dsp_workers = [ThreadPoolExecutor(max_workers=1, thread_name_prefix="oram-fx")
+                             for _ in self.layers.layers]
+        self._dsp_slots = threading.BoundedSemaphore(32)
         # v2: store last listening report per layer
         self._listening_reports: dict[str, object] = {}
         # single-level pre-effect snapshots for remove_effect/undo:
         # layer id -> (audio, dsp-metadata field values before the effect)
-        self._effect_undo: dict[str, tuple[np.ndarray, dict]] = {}
+        self._effect_undo: dict[str, tuple[np.ndarray, dict, int]] = {}
         # last generation action for `regenerate`
         self._last_generate: GenerateLayerAction | None = None
 
@@ -360,31 +364,24 @@ class ActionRouter:
             if not targets:
                 return "no active layers"
 
-            for target in targets:
-                threading.Thread(
-                    target=self._apply_dsp,
-                    args=(target, action),
-                    daemon=True,
-                ).start()
-            return f"applying {action.effect} to all layers"
+        else:
+            targets = [self.layers.get_layer(action.target)]
+            if targets[0].is_empty:
+                return f"layer {targets[0].slot + 1} is empty"
+        reserved = 0
+        for _ in targets:
+            if not self._dsp_slots.acquire(blocking=False):
+                for _ in range(reserved):
+                    self._dsp_slots.release()
+                return "effect queue is full"
+            reserved += 1
+        for layer in targets:
+            future = self._dsp_workers[layer.slot].submit(self._apply_dsp, layer, action, layer.take_version)
+            future.add_done_callback(lambda _: self._dsp_slots.release())
+        return f"applying {action.effect} to {action.target}"
 
-        layer = self.layers.get_layer(action.target)
-
-        if layer.is_empty and action.target != "all":
-            return f"layer {layer.slot + 1} is empty"
-
-        threading.Thread(
-            target=self._apply_dsp,
-            args=(layer, action),
-            daemon=True,
-        ).start()
-
-        return f"applying {action.effect} to layer {layer.slot + 1}"
-
-    def _apply_dsp(self, layer, action: ApplyEffectAction) -> None:
-        """apply DSP transform in a worker thread, then swap buffer."""
-        lock = self._dsp_locks.setdefault(layer.id, threading.Lock())
-        with lock:
+    def _apply_dsp(self, layer, action: ApplyEffectAction, take_version=None) -> None:
+        if take_version is None or layer.take_version == take_version:
             self._apply_dsp_locked(layer, action)
 
     def _apply_dsp_locked(self, layer, action: ApplyEffectAction) -> None:
@@ -403,7 +400,7 @@ class ActionRouter:
             from oram.dsp.pitch import pitch_shift
             from oram.dsp.reverb import reverb, spatial_far
             from oram.dsp.reverse import reverse
-            from oram.dsp.safety import crossfade_from_reference, prepare_dsp_output
+            from oram.dsp.safety import prepare_dsp_output
             from oram.dsp.spatial import spatial_near, spatial_wide
             from oram.dsp.stutter import stutter
 
@@ -414,7 +411,8 @@ class ActionRouter:
                 return
 
             with layer._buf_lock:
-                source_buf = layer.buffer.copy()
+                source_revision = layer.waveform_revision
+                source_buf = layer.buffer
                 source_length = layer.length_samples
 
             if source_buf.shape[0] == 0:
@@ -428,7 +426,6 @@ class ActionRouter:
 
             if action.effect == "reverse":
                 buf = reverse(buf)
-                metadata_updates.append(("toggle_reverse", True))
             elif action.effect == "pitch":
                 semitones = params.semitones or 0.0
                 buf = pitch_shift(buf, semitones, sr)
@@ -446,7 +443,7 @@ class ActionRouter:
                 buf = bandpass(buf, center_hz=cutoff, q=params.q or 1.2, sample_rate=sr)
                 metadata_updates.extend([("filter_type", "bandpass"), ("filter_cutoff_hz", cutoff)])
             elif action.effect == "reverb":
-                wet = params.wet or 0.4
+                wet = params.wet if params.wet is not None else 0.4
                 decay = params.decay or "medium"
                 width = params.width if params.width is not None else (0.3 if params.narrow else 1.0)
                 buf = reverb(buf, wet=wet, decay=decay, sample_rate=sr, width=width)
@@ -512,9 +509,9 @@ class ActionRouter:
             elif action.effect == "normalize":
                 buf = normalize(buf, target_db=params.target_db if params.target_db is not None else -1.0)
             elif action.effect == "granular":
-                density = params.density or 0.3
+                density = params.density if params.density is not None else 0.3
                 grain_ms = params.grain_size_ms or 120.0
-                jitter = params.jitter or 0.15
+                jitter = params.jitter if params.jitter is not None else 0.15
                 buf = granular(buf, density=density, grain_size_ms=grain_ms,
                                jitter=jitter, sample_rate=sr)
                 metadata_updates.extend([
@@ -537,7 +534,7 @@ class ActionRouter:
             elif action.effect == "spatial_far":
                 buf = spatial_far(buf, sr)
             elif action.effect == "spatial_wide":
-                buf = spatial_wide(buf, sr, width=params.width or 1.5)
+                buf = spatial_wide(buf, sr, width=params.width if params.width is not None else 1.5)
             elif action.effect == "stretch_breathe":
                 buf = stretch_breathe(buf, sr)
             else:
@@ -550,58 +547,31 @@ class ActionRouter:
                 self._on_status(f"dsp error: {action.effect} returned no audio")
                 return
 
-            # Use the latest playhead before the live swap.  This keeps playback
-            # moving and pre-bakes a tiny dry-to-wet ramp at the handoff point.
-            with layer._buf_lock:
-                current_playhead = layer.playhead
-            new_playhead = self.layers._project_playhead(
-                current_playhead,
-                source_length,
-                buf.shape[0],
-            )
-            buf = crossfade_from_reference(
-                buf,
-                source_buf,
-                processed_start=new_playhead,
-                reference_start=current_playhead,
-                sample_rate=sr,
-            )
+            def commit(target):
+                self._remember_effect(target, source_buf)
+                self._commit_dsp_metadata(target, action.effect, metadata_updates)
 
-            # keep a single-level pre-effect snapshot so remove_effect/undo
-            # can restore the audio and dsp metadata this transform replaces
-            self._effect_undo[layer.id] = (
-                source_buf,
-                {name: getattr(layer, name) for name in self._DSP_METADATA_FIELDS},
-            )
-
-            self.layers.swap_buffer(
-                layer,
-                buf,
-                preserve_playhead=True,
-                source_playhead=current_playhead,
-                source_length=source_length,
-                metadata_update=lambda target: self._commit_dsp_metadata(
-                    target,
-                    action.effect,
-                    metadata_updates,
-                ),
-            )
+            self.layers.swap_buffer(layer, buf, preserve_playhead=True, source_length=source_length,
+                                    metadata_update=commit, expected_revision=source_revision)
 
             self._on_status(f"applied {action.effect} to layer {layer.slot + 1}")
 
         except Exception as e:
             self._on_status(f"dsp error: {e}")
 
-    @staticmethod
-    def _apply_playback_speed(layer, speed: float) -> None:
+    def _remember_effect(self, layer, audio):
+        self._effect_undo[layer.id] = (audio, {key: getattr(layer, key) for key in self._DSP_METADATA_FIELDS},
+                                       layer.take_version)
+
+    def _apply_playback_speed(self, layer, speed: float) -> None:
         speed = max(0.25, min(4.0, float(speed or 1.0)))
         with layer._buf_lock:
             if layer.is_empty:
                 raise ValueError(f"layer {layer.slot + 1} has no audio")
+            self._remember_effect(layer, layer.buffer)
             layer.speed *= speed
             layer.speed = max(0.25, min(4.0, float(layer.speed)))
-            if "speed" not in layer.effects_applied:
-                layer.effects_applied.append("speed")
+            layer.effects_applied.append("speed")
             layer.waveform_revision += 1
 
     @staticmethod
@@ -615,13 +585,15 @@ class ActionRouter:
                 layer.pitch_semitones += float(value)
             else:
                 setattr(layer, name, value)
-        if effect not in layer.effects_applied:
-            layer.effects_applied.append(effect)
+        layer.effects_applied.append(effect)
 
     def _handle_remove_effect(self, action: RemoveEffectAction) -> str:
         """undo the most recent destructive effect by restoring its snapshot."""
         layer = self.layers.get_layer(action.target)
-        last = layer.effects_applied[-1] if layer.effects_applied else None
+        with layer._buf_lock:
+            revision = layer.waveform_revision
+            entry = self._effect_undo.get(layer.id)
+            last = layer.effects_applied[-1] if layer.effects_applied else None
 
         if action.effect != "last" and action.effect != last:
             if action.effect in layer.effects_applied:
@@ -631,21 +603,22 @@ class ActionRouter:
                 )
             return f"{action.effect} is not applied to layer {layer.slot + 1}"
 
-        entry = self._effect_undo.pop(layer.id, None)
-        if entry is None or entry[0].shape[0] == 0:
+        if entry is None or entry[0].shape[0] == 0 or entry[2] != layer.take_version:
             return f"nothing to undo on layer {layer.slot + 1}"
 
-        snapshot, prior_metadata = entry
+        snapshot, prior_metadata, _ = entry
 
         def _restore_metadata(target) -> None:
+            self._effect_undo.pop(target.id, None)
             for name, value in prior_metadata.items():
                 setattr(target, name, value)
+            if last and target.effects_applied and target.effects_applied[-1] == last:
+                target.effects_applied.pop()
 
         self.layers.swap_buffer(
-            layer, snapshot, preserve_playhead=True, metadata_update=_restore_metadata
+            layer, snapshot, preserve_playhead=True, metadata_update=_restore_metadata,
+            expected_revision=revision,
         )
-        if last and last in layer.effects_applied:
-            layer.effects_applied.remove(last)
         return f"undid {last or 'last effect'} on layer {layer.slot + 1}"
 
     # --- v2: listening ---
@@ -697,6 +670,10 @@ class ActionRouter:
             self._on_status(f"listening error: {e}")
 
     # --- v2: generate from listening ---
+
+    def on_record_complete(self, layer) -> None:
+        if self.session.auto_listen:
+            self.route(GenerateFromAction(target=layer.slot + 1), raw_text="auto-listen")
 
     def _handle_generate_from(self, action: GenerateFromAction) -> str:
         """listen → compile prompt → generate → create layer."""
@@ -772,7 +749,7 @@ class ActionRouter:
                 active_layers = [
                     self._snapshot_layer_for_generation(l)
                     for l in self.layers.layers
-                    if not l.is_empty and not l.muted
+                    if not l.is_empty
                 ]
                 if active_layers:
                     mix_ctx = build_mix_context(active_layers, source_snapshot.sample_rate)
@@ -791,6 +768,7 @@ class ActionRouter:
                 duration or min(source_snapshot.duration_seconds * 1.2, 30.0),
                 kind="generated",
             )
+            provenance = {}
             audio = self._call_engine(
                 decision.engine,
                 prompt,
@@ -798,6 +776,7 @@ class ActionRouter:
                 source_snapshot,
                 intent=intent,
                 provider=provider,
+                provenance=provenance,
             )
 
             if audio is None:
@@ -813,6 +792,10 @@ class ActionRouter:
             if target_layer is None:
                 self._on_status("no empty layer slot for generated audio")
                 return
+            if source_snapshot.take_version != source_layer.take_version:
+                self._on_status("source take changed during generation")
+                return
+            expected_take = target_layer.take_version
             self._before_layer_mutation("generate from layer", target_layer)
             new_layer = self.layers.assign_generated_buffer(
                 target_layer,
@@ -820,8 +803,12 @@ class ActionRouter:
                 prompt=prompt,
                 parent=source_layer,
                 route=route_name,
-                engine=decision.engine,
+                engine=decision.engine, provider=provenance.get("provider", provider),
+                expected_take=expected_take,
             )
+            if new_layer is None:
+                self._on_status("destination changed during generation")
+                return
 
             self.session.mode = Mode.RECORD
             self._on_status(
@@ -843,6 +830,7 @@ class ActionRouter:
         provider: str = "",
         parameters: dict | None = None,
         allow_mock_fallback: bool = True,
+        provenance: dict | None = None,
     ) -> np.ndarray | None:
         """call the appropriate engine adapter via the EngineRouter.
 
@@ -895,7 +883,9 @@ class ActionRouter:
                     lock = getattr(source_layer, "_buf_lock", None)
                     if lock is not None:
                         with lock:
-                            source_audio = np.asarray(source_layer.buffer, dtype=np.float32).copy()
+                            source_audio = np.asarray(source_layer.buffer, dtype=np.float32)
+                            if source_audio.flags.writeable:
+                                source_audio = source_audio.copy()
                             source_sample_rate = int(source_layer.sample_rate)
                     else:
                         source_audio = np.asarray(source_layer.buffer, dtype=np.float32).copy()
@@ -927,13 +917,38 @@ class ActionRouter:
                         credits_used=result.cost_credits,
                     )
 
-                # normalize output
-                normalizer = AudioNormalizer(target_sr=self.session.sample_rate)
-                return normalizer.normalize(
-                    result.audio,
-                    source_sr=result.sample_rate,
-                    target_sr=self.session.sample_rate,
-                )
+                from oram.audio.resample import ensure_stereo_float32
+
+                mode = request.parameters.get("stable_audio_mode")
+                target_rate = self.session.sample_rate
+                normalizer = AudioNormalizer(target_sr=target_rate)
+
+                def prepare_clip(audio, rate):
+                    if mode not in {"inpaint", "continue"}:
+                        return normalizer.normalize(audio, source_sr=rate, target_sr=target_rate)
+                    rendered = ensure_stereo_float32(audio, rate, target_rate, normalize_peak=False)
+                    np.clip(rendered, -0.98, 0.98, out=rendered)
+                    if source_audio is None:
+                        return rendered
+                    original = ensure_stereo_float32(source_audio, source_sample_rate, target_rate, normalize_peak=False)
+                    if mode == "continue":
+                        return np.concatenate((original, rendered[len(original):]))
+                    for region in request.parameters.get("inpaint_ranges", []):
+                        start = max(0, round(region["start"] * target_rate))
+                        end = min(len(original), round(region["end"] * target_rate))
+                        if end > len(rendered):
+                            raise ValueError("Inpaint output does not cover requested region")
+                        if end > start:
+                            original[start:end] = rendered[start:end]
+                    return original
+
+                primary = prepare_clip(result.audio, result.sample_rate)
+                if provenance is not None:
+                    provenance.update(
+                        provider=result.provider, model=result.metadata.get("model") or result.engine_id,
+                        variations=[prepare_clip(clip, rate) for clip, rate in result.variations],
+                    )
+                return primary
             except Exception as e:
                 self._on_status(f"engine router error: {e}")
 
@@ -943,6 +958,8 @@ class ActionRouter:
                 adapter = self.gateway[engine]
                 params = {"duration_seconds": duration}
                 result = adapter.generate(prompt, params)
+                if provenance is not None:
+                    provenance.update(provider="elevenlabs", model=engine)
 
                 # track usage
                 if self.usage_tracker and source_layer:
@@ -967,6 +984,8 @@ class ActionRouter:
         if allow_mock_fallback and self.generator:
             try:
                 safe_duration = self._clamp_duration(duration, kind="generated") or 0.5
+                if provenance is not None:
+                    provenance.update(provider="mock", model="local-mock")
                 return self.generator.generate(prompt, safe_duration, self.session.sample_rate)
             except Exception as e:
                 self._on_status(f"mock generator error: {e}")
@@ -1081,20 +1100,28 @@ class ActionRouter:
             if not self.is_audio_epoch_current(audio_epoch):
                 return
 
+            if action.target in {"generated_bed", "first_empty"}:
+                target_layer = self.layers.find_empty_layer()
+            else:
+                target_layer = self.layers.get_layer(int(action.target) if action.target.isdigit() else action.target)
+            if target_layer is None:
+                self._on_status("generation failed: no empty layer slots available")
+                self.session.mode = Mode.RECORD
+                return
+
+            expected_take = target_layer.take_version
+
             engine = action.engine if action.engine != "auto" else "sfx"
             duration = self._clamp_duration(action.duration, kind="generated") or action.duration
+            provenance = {}
             audio = self._call_engine(
                 engine,
                 action.prompt,
                 duration,
                 intent=action.intent,
                 provider=action.provider,
+                provenance=provenance,
             )
-
-            if audio is None and self.generator:
-                audio = self.generator.generate(
-                    action.prompt, duration, self.session.sample_rate
-                )
 
             if audio is None:
                 self._on_status("generation failed")
@@ -1106,20 +1133,17 @@ class ActionRouter:
                 self.session.mode = Mode.RECORD
                 return
 
-            target_layer = self.layers.find_empty_layer()
-            if target_layer is None:
-                self._on_status("generation failed: no empty layer slots available")
-                self.session.mode = Mode.RECORD
-                return
-
             self._before_layer_mutation("generate", target_layer)
-            self.layers.assign_generated_buffer(
+            assigned = self.layers.assign_generated_buffer(
                 target_layer,
                 audio,
                 prompt=action.prompt,
-                engine=action.engine,
-                volume=action.mix_level,
+                engine=action.engine, provider=provenance.get("provider", action.provider),
+                volume=action.mix_level, expected_take=expected_take,
             )
+            if assigned is None:
+                self._on_status("destination changed during generation")
+                return
             self.session.generated_bed_id = target_layer.slot
             self.session.mode = Mode.RECORD
 
@@ -1223,6 +1247,9 @@ class ActionRouter:
             loop_start = int(layer.looper.start_offset)
             loop_end = int(layer.looper.end_offset)
             muted = bool(layer.muted)
+            solo = bool(layer.solo)
+            volume = float(layer.volume)
+            take_version = layer.take_version
             is_empty = bool(layer.is_empty)
             layer_id = layer.id
             slot = layer.slot
@@ -1244,7 +1271,7 @@ class ActionRouter:
             channels=channels,
             buffer=audio,
             duration_seconds=float(audio.shape[0]) / sample_rate if sample_rate > 0 else duration_seconds,
-            muted=muted,
+            muted=muted, solo=solo, volume=volume, take_version=take_version,
             is_empty=is_empty or audio.shape[0] == 0,
         )
 

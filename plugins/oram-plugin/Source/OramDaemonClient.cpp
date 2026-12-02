@@ -67,7 +67,7 @@ OramDaemonClient::GenerateResult OramDaemonClient::pluginGenerate (
     const juce::String& provider,
     const juce::String& model)
 {
-    if (! isConfigured() && ! loadMetadata())
+    if (! loadMetadata())
         return { false, "offline", {}, {}, "ORAM daemon metadata not found" };
 
     auto* body = new juce::DynamicObject();
@@ -98,7 +98,7 @@ OramDaemonClient::GenerateResult OramDaemonClient::pluginGenerate (
 
 juce::var OramDaemonClient::parseCommand (const juce::String& text)
 {
-    if (! isConfigured() && ! loadMetadata())
+    if (! loadMetadata())
         return {};
 
     auto* body = new juce::DynamicObject();

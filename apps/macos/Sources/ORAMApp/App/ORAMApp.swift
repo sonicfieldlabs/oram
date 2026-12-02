@@ -33,11 +33,6 @@ struct ORAMApplication: App {
                     appDelegate.store = store
                     await store.bootstrap()
                 }
-                .onDisappear {
-                    Task {
-                        await store.shutdown()
-                    }
-                }
         }
         .commands {
             CommandGroup(after: .appInfo) {

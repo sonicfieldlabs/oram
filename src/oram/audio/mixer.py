@@ -129,6 +129,7 @@ class Mixer:
             block = self._pull_block(layer, block_size)
             self._apply_volume_inplace(block, layer.volume)
             self._apply_pan_inplace(block, layer.pan)
+            layer.output_level = max(float(block.max()), -float(block.min()))
             master += block
 
         self._apply_limiter_inplace(master)
@@ -160,11 +161,13 @@ class Mixer:
                 workspace,
             )
             if pulled is None:
+                layer.output_level = 0.0
                 continue
 
             block, volume, pan = pulled
             self._apply_volume_inplace(block, volume)
             self._apply_pan_inplace(block, pan)
+            layer.output_level = max(float(block.max()), -float(block.min()))
             master += block
 
         self._apply_limiter_inplace(master, workspace)
@@ -216,10 +219,8 @@ class Mixer:
         if layer.is_empty:
             self._store_position(layer, 0.0)
             return None
-        if any_solo:
-            if not layer.solo:
-                return None
-        elif layer.muted:
+        if (any_solo and not layer.solo) or (not any_solo and layer.muted):
+            self.advance_playhead(layer, block_size)
             return None
 
         block = self._pull_block(layer, block_size, workspace=workspace)
@@ -633,7 +634,7 @@ class Mixer:
             block *= ramp
         else:
             block *= ramp[:, np.newaxis]
-        np.clip(block, -1.0, 1.0, out=block)
+        np.clip(block, -self._limiter_threshold, self._limiter_threshold, out=block)
         self._limiter_gain = target
 
     # --- legacy wrappers (kept for tests that use the old API) ---

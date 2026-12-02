@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 
 import soundfile as sf
+from filelock import FileLock
 
 from oram.archive.safety import safe_segment
 from oram.archive.waveform_text import session_waveform_text
@@ -15,25 +18,24 @@ from oram.audio.export import export_mix, export_stem
 from oram.audio.layer import LayerManager
 from oram.ears.analyzer import analyze_session
 from oram.ears.report import save_report
-from oram.types import OramSession, SourceType
+from oram.types import ADSREnvelope, LayerMode, LooperParams, OramSession, SamplerParams, SourceType
 from oram_security import redact_text
 
 
 def _next_session_id(session_dir: Path) -> str:
     """generate the next session ID (oram_NNNN)."""
-    existing = sorted(session_dir.glob("oram_*")) if session_dir.exists() else []
-    if not existing:
-        return "oram_0001"
-
-    last = existing[-1].name
-    try:
-        num = int(last.split("_")[1])
-        return f"oram_{num + 1:04d}"
-    except (IndexError, ValueError):
-        return f"oram_{len(existing) + 1:04d}"
+    numbers = [int(p.name[5:]) for p in session_dir.glob("oram_*") if p.name[5:].isdigit()]
+    return f"oram_{max(numbers, default=0) + 1:04d}"
 
 
-def create_session_folder(
+def create_session_folder(session: OramSession, layer_manager: LayerManager, session_dir: Path,
+                          session_id: str | None = None) -> Path:
+    session_dir.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(session_dir / ".oram-save.lock")):
+        return _save_session(session, layer_manager, session_dir, session_id)
+
+
+def _save_session(
     session: OramSession,
     layer_manager: LayerManager,
     session_dir: Path,
@@ -56,6 +58,11 @@ def create_session_folder(
     session_id = safe_segment(session_id, fallback="oram_unnamed")
     session.id = session_id
     folder = session_dir / session_id
+    previous = session_dir / f".{session_id}.previous"
+    if previous.is_dir() and not folder.exists():
+        previous.rename(folder)
+    if previous.exists() and folder.is_dir():
+        shutil.rmtree(previous)
 
     # atomic write: build in a temp dir, then swap
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -76,7 +83,7 @@ def create_session_folder(
         stem_names: dict[int, str] = {}
         for layer in layer_manager.layers:
             if not layer.is_empty:
-                stem_name = f"{safe_segment(layer.name, fallback=f'layer_{layer.slot + 1}')}.wav"
+                stem_name = f"layer_{layer.slot + 1}.wav"
                 stem_names[layer.slot] = stem_name
                 export_stem(layer_manager, layer.slot + 1, stems_dir / stem_name, session.sample_rate)
 
@@ -90,7 +97,7 @@ def create_session_folder(
 
         # write session.json — §5.1: schema versioning
         session_data = {
-            "schema_version": "2.1",
+            "schema_version": "2.2",
             "session": session_id,
             "date": session.created_at.isoformat(),
             "scene": session.scene,
@@ -113,6 +120,12 @@ def create_session_folder(
                     "stem": stem_names.get(layer.slot),
                     "duration_seconds": layer.duration_seconds,
                     "muted": layer.muted,
+                    "playback": {
+                        "volume": layer.volume, "pan": layer.pan, "solo": layer.solo,
+                        "speed": layer.speed, "reverse": layer.reverse,
+                        "layer_mode": layer.layer_mode.value,
+                        "looper": asdict(layer.looper), "sampler": asdict(layer.sampler),
+                    },
                     "effects": layer.effects_applied,
                 }
                 for layer in layer_manager.layers
@@ -140,10 +153,25 @@ def create_session_folder(
         from oram.archive.lineage import save_lineage
         save_lineage(layer_manager.layers, tmp_dir / "lineage.json")
 
-        # atomic swap: remove old folder if re-saving, rename temp → final
         if folder.exists():
-            shutil.rmtree(folder)
-        tmp_dir.rename(folder)
+            # Retain the complete previous revision until the replacement is published.
+            if folder.is_symlink() or not folder.is_dir():
+                raise ValueError("invalid session destination")
+            for item in folder.iterdir():
+                if not (tmp_dir / item.name).exists():
+                    if item.is_dir():
+                        shutil.copytree(item, tmp_dir / item.name, symlinks=True)
+                    else:
+                        shutil.copy2(item, tmp_dir / item.name, follow_symlinks=False)
+            folder.rename(previous)
+            try:
+                tmp_dir.rename(folder)
+            except BaseException:
+                previous.rename(folder)
+                raise
+            shutil.rmtree(previous)
+        else:
+            tmp_dir.rename(folder)
         tmp_dir = None  # prevent cleanup since rename succeeded
 
     finally:
@@ -155,6 +183,15 @@ def create_session_folder(
 
 
 def refresh_session_folder(folder: Path) -> Path:
+    folder = Path(folder)
+    with FileLock(str(folder.parent / ".oram-save.lock")):
+        previous = folder.parent / f".{folder.name}.previous"
+        if previous.is_dir() and not folder.exists():
+            previous.rename(folder)
+        return _refresh_session(folder)
+
+
+def _refresh_session(folder: Path) -> Path:
     """rebuild derived files for an existing session archive.
 
     This is used by the CLI `oram export SESSION_PATH` command. It loads stems
@@ -177,11 +214,13 @@ def refresh_session_folder(folder: Path) -> Path:
     manager = LayerManager(sample_rate=sample_rate, channels=2)
 
     stems_dir = folder / "stems"
-    if stems_dir.exists():
+    if data.get("date"):
+        session.created_at = datetime.fromisoformat(data["date"])
+    if data.get("layers"):
         for meta in data.get("layers", []):
             slot_number = meta.get("id")
             if not isinstance(slot_number, int) or not 1 <= slot_number <= len(manager.layers):
-                continue
+                raise ValueError("invalid archive layer slot")
 
             # locate this layer's stem: recorded filename first, then the
             # current naming scheme, then the legacy layer_N pattern
@@ -193,9 +232,11 @@ def refresh_session_folder(folder: Path) -> Path:
                     stems_dir / f"{safe_segment(str(meta['name']), fallback=f'layer_{slot_number}')}.wav"
                 )
             candidates.append(stems_dir / f"layer_{slot_number}.wav")
-            stem = next((c for c in candidates if c.exists()), None)
-            if stem is None:
-                continue
+            stem = candidates[0] if meta.get("stem") else next((c for c in candidates if c.exists()), None)
+            if stem is None or not stem.is_file():
+                raise FileNotFoundError(f"missing stem for layer {slot_number}")
+            if not stem.resolve().is_relative_to(folder.resolve() / "stems"):
+                raise ValueError("stem outside archive")
 
             audio, sr = sf.read(str(stem), dtype="float32", always_2d=True)
             if int(sr) != sample_rate:
@@ -204,6 +245,15 @@ def refresh_session_folder(folder: Path) -> Path:
             manager.assign_buffer(layer, audio)
             if meta.get("name"):
                 layer.name = str(meta["name"])
+            playback = meta.get("playback", {})
+            layer.id = meta.get("layer_id", layer.id)
+            for key in ("volume", "pan", "solo", "speed", "reverse"):
+                if key in playback:
+                    setattr(layer, key, playback[key])
+            layer.layer_mode = LayerMode(playback.get("layer_mode", layer.layer_mode.value))
+            layer.looper = LooperParams(**playback.get("looper", {}))
+            sampler = dict(playback.get("sampler", {}))
+            layer.sampler = SamplerParams(adsr=ADSREnvelope(**sampler.pop("adsr", {})), **sampler)
             layer.muted = bool(meta.get("muted", False))
             layer.effects_applied = list(meta.get("effects", []))
             # restore source type from stored metadata
@@ -218,4 +268,11 @@ def refresh_session_folder(folder: Path) -> Path:
             layer.generation_prompt = meta.get("generation_prompt")
 
     session.layers = manager.layers
-    return create_session_folder(session, manager, folder.parent, folder.name)
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+        stage = Path(scratch)
+        export_mix(manager, stage / "mix.wav", sample_rate)
+        (stage / "waveform.txt").write_text(session_waveform_text(manager.layers) + "\n", encoding="utf-8")
+        save_report(analyze_session(session), stage / "listening_report.md", date=session.created_at)
+        for artifact in stage.iterdir():
+            artifact.replace(folder / artifact.name)
+    return folder

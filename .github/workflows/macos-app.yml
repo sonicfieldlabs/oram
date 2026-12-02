@@ -25,11 +25,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build SwiftPM app
-        working-directory: apps/macos
-        run: swift build
       - name: Stage unsigned app
         run: apps/macos/script/build_and_run.sh --no-open
+      - name: Build and validate native core
+        if: inputs.full
+        run: |
+          git clone --depth 1 --branch 8.0.17-security https://github.com/juce-framework/JUCE.git plugins/oram-plugin/JUCE
+          cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DCMAKE_BUILD_TYPE=Release -DORAM_BUILD_TESTS=ON
+          cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMAUSmoke ORAMPlugin_All --parallel 3
+          ctest --test-dir plugins/oram-plugin/build --output-on-failure
       - name: Upload ORAM.app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
