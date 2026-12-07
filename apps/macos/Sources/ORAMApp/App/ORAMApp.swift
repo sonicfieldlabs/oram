@@ -40,6 +40,12 @@ struct ORAMApplication: App {
                     Task { await store.refreshAll() }
                 }
                 .keyboardShortcut("r", modifiers: [.command])
+
+                Divider()
+
+                Button("Check for Updates…") {
+                    Task { await ORAMUpdateChecker.shared.checkForUpdates(presentAlert: true) }
+                }
             }
         }
 
