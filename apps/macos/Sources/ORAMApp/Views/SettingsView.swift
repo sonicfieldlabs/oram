@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var updater = ORAMUpdateChecker.shared
     @State private var sampleRate = 48000
     @State private var seeded = false
 
@@ -24,6 +25,27 @@ struct SettingsView: View {
             Text("Audio input/output devices are chosen in the main window's settings panel.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            Divider()
+
+            LabeledContent("Installed version", value: updater.currentVersion)
+            HStack {
+                Button(updater.isChecking ? "Checking…" : "Check for Updates") {
+                    Task { await updater.checkForUpdates(presentAlert: false) }
+                }
+                .disabled(updater.isChecking || updater.isDownloading)
+                if updater.updateAvailable, let rel = updater.latestRelease {
+                    Button(updater.isDownloading ? "Downloading…" : "Download \(rel.tag)") {
+                        Task { await updater.downloadAndVerifyLatest() }
+                    }
+                    .disabled(updater.isDownloading)
+                }
+            }
+            if !updater.statusMessage.isEmpty {
+                Text(updater.statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .task {
             // seed from the live daemon state so the picker reflects reality,
