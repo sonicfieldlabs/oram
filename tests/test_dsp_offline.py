@@ -362,8 +362,9 @@ class TestDSPSafety:
         assert result.shape == buf.shape
         assert_no_nans(result, "prepared")
         assert float(np.max(np.abs(result))) <= 0.98 + 1e-6
-        assert np.max(np.abs(result[0])) == pytest.approx(0.0)
-        assert np.max(np.abs(result[-1])) == pytest.approx(0.0)
+        # edges are no longer faded to silence: the loop seam is joined instead
+        np.testing.assert_allclose(result[0], result[-1], atol=1e-6)
+        assert np.min(np.abs(result[100:-100])) > 0.9
 
     def test_crossfade_from_reference_starts_with_old_audio(self):
         processed = np.ones((100, 2), dtype=np.float32) * 0.8

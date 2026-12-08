@@ -139,6 +139,18 @@ class TestRefreshSessionFolder:
         assert (folder / "mix.wav").read_bytes() == mix
         assert manifest.read_bytes() == original[manifest]
 
+    def test_refresh_reads_sessions_saved_with_old_sampler_fields(self, session_with_audio):
+        session, manager, tmp_path = session_with_audio
+        folder = create_session_folder(session, manager, tmp_path, "old_sampler")
+        manifest = folder / "session.json"
+        data = json.loads(manifest.read_text())
+        sampler = data["layers"][0]["playback"]["sampler"]
+        sampler.update(mode="gate", polyphony=8, root_note=48, velocity_sensitivity=False,
+                       adsr={"attack": 0.2, "decay": 0.1, "sustain": 0.5, "release": 0.4})
+        sampler["transpose"] = 3
+        manifest.write_text(json.dumps(data))
+        assert refresh_session_folder(folder) == folder
+
     def test_refresh_missing_session_json(self, tmp_path):
         empty_folder = tmp_path / "empty_session"
         empty_folder.mkdir()

@@ -331,7 +331,7 @@ class TestPanLaw:
         energies = []
         for pan_val in np.linspace(-1.0, 1.0, 21):
             b = block.copy()
-            b = mixer._apply_pan(b, pan_val)
+            mixer._apply_pan_inplace(b, pan_val)
             # energy = sum of L² + R² per sample, averaged
             energy = float(np.mean(b[:, 0] ** 2 + b[:, 1] ** 2))
             energies.append(energy)
@@ -345,21 +345,24 @@ class TestPanLaw:
     def test_full_left(self):
         mixer = Mixer(sample_rate=48000, channels=2)
         block = np.ones((10, 2), dtype=np.float32)
-        result = mixer._apply_pan(block, -1.0)
+        result = block.copy()
+        mixer._apply_pan_inplace(result, -1.0)
         assert result[0, 1] == pytest.approx(0.0, abs=1e-6), "full left should silence right"
         assert result[0, 0] > 0.9, "full left should keep left loud"
 
     def test_full_right(self):
         mixer = Mixer(sample_rate=48000, channels=2)
         block = np.ones((10, 2), dtype=np.float32)
-        result = mixer._apply_pan(block, 1.0)
+        result = block.copy()
+        mixer._apply_pan_inplace(result, 1.0)
         assert result[0, 0] == pytest.approx(0.0, abs=1e-6), "full right should silence left"
         assert result[0, 1] > 0.9, "full right should keep right loud"
 
     def test_center_equal_gains(self):
         mixer = Mixer(sample_rate=48000, channels=2)
         block = np.ones((10, 2), dtype=np.float32)
-        result = mixer._apply_pan(block, 0.0)
+        result = block.copy()
+        mixer._apply_pan_inplace(result, 0.0)
         # at center, cos(π/4) = sin(π/4) ≈ 0.707 — both channels equal
         center_gain = float(np.cos(np.pi / 4.0))
         np.testing.assert_allclose(result[:, 0], center_gain, atol=1e-5)

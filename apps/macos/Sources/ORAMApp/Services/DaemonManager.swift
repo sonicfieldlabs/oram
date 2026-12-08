@@ -1,14 +1,30 @@
 import Darwin
 import Foundation
 
+/// Owns the lifecycle of the ORAM daemon the app launches.
+///
+/// - The app passes its own PID (`--parent-pid`), so the daemon exits if the
+///   app crashes or is force-quit.
+/// - On quit, `stop(client:)` asks the daemon to shut down and terminates the
+///   process if it does not exit in time. Daemons the app did not launch (for
+///   example `oram daemon` started in a terminal) are left running.
+/// - On launch, a running daemon whose version differs from the app's bundled
+///   engine is replaced, so an app update also updates the engine.
 final class DaemonManager: @unchecked Sendable {
+    private let lock = NSLock()
+    private var launchedProcess: Process?
+
     func launchIfNeeded(client: DaemonClient) async -> String {
         guard let root = findPythonProject() else {
             return "daemon not running"
         }
+        let expectedVersion = Self.projectVersion(root: root)
 
-        if (try? client.loadMetadata()) != nil, (try? await client.health()) != nil {
-            return "connected"
+        if (try? client.loadMetadata()) != nil, let health = try? await client.health() {
+            if expectedVersion == nil || health.version == expectedVersion {
+                return "connected"
+            }
+            await replaceMismatchedDaemon(client: client)
         }
 
         let process = Process()
@@ -28,6 +44,7 @@ final class DaemonManager: @unchecked Sendable {
         } catch {
             return "daemon launch failed"
         }
+        setLaunchedProcess(process)
 
         for _ in 0..<30 {
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -37,9 +54,105 @@ final class DaemonManager: @unchecked Sendable {
         }
 
         if process.isRunning {
-            return "daemon starting"
+            // the first launch downloads Python and ORAM's packages with uv
+            return Self.startingStatus
         }
         return "daemon exited — see ORAM/daemon.log"
+    }
+
+    /// Stop the daemon this app launched. Called from the app's quit path.
+    func stop(client: DaemonClient) async {
+        guard let process = takeLaunchedProcess(), process.isRunning else {
+            return
+        }
+        // graceful: stops audio, closes the input stream, removes the
+        // discovery file
+        try? await client.requestShutdown()
+        if await Self.waitForExit(process, seconds: 4) {
+            return
+        }
+        process.terminate()
+        if await Self.waitForExit(process, seconds: 2) {
+            return
+        }
+        kill(process.processIdentifier, SIGKILL)
+    }
+
+    private func replaceMismatchedDaemon(client: DaemonClient) async {
+        let stalePID = client.metadata?.pid ?? 0
+        try? await client.requestShutdown()
+        if await Self.waitUntilOffline(client: client, seconds: 5) {
+            return
+        }
+        // daemons older than the shutdown endpoint: ask the process directly
+        if stalePID > 0 {
+            kill(pid_t(stalePID), SIGTERM)
+            _ = await Self.waitUntilOffline(client: client, seconds: 3)
+        }
+    }
+
+    static let startingStatus = "starting engine (the first launch can take a few minutes)"
+
+    /// True while a daemon this app launched is still running but not yet
+    /// answering — the AppStore keeps "starting" instead of "offline".
+    var launchedDaemonIsRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return launchedProcess?.isRunning ?? false
+    }
+
+    private func setLaunchedProcess(_ process: Process) {
+        lock.lock()
+        launchedProcess = process
+        lock.unlock()
+    }
+
+    private func takeLaunchedProcess() -> Process? {
+        lock.lock()
+        defer { lock.unlock() }
+        let process = launchedProcess
+        launchedProcess = nil
+        return process
+    }
+
+    private static func waitForExit(_ process: Process, seconds: Double) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while process.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return !process.isRunning
+    }
+
+    private static func waitUntilOffline(client: DaemonClient, seconds: Double) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if (try? await client.health()) == nil {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return false
+    }
+
+    /// The `[project]` version of the bundled Python engine — what a daemon
+    /// launched from this app reports on /health.
+    static func projectVersion(root: URL) -> String? {
+        guard let text = try? String(contentsOf: root.appendingPathComponent("pyproject.toml"), encoding: .utf8) else {
+            return nil
+        }
+        var inProject = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                inProject = line == "[project]"
+                continue
+            }
+            guard inProject, line.hasPrefix("version") else { continue }
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "version" else { continue }
+            return parts[1].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+        }
+        return nil
     }
 
     private func findPythonProject() -> URL? {
@@ -83,7 +196,9 @@ final class DaemonManager: @unchecked Sendable {
             "--host",
             "127.0.0.1",
             "--port",
-            "auto"
+            "auto",
+            "--parent-pid",
+            String(ProcessInfo.processInfo.processIdentifier)
         ]
     }
 
@@ -108,7 +223,12 @@ final class DaemonManager: @unchecked Sendable {
             .appendingPathComponent("ORAM", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let logURL = support.appendingPathComponent("daemon.log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        Self.rotateLog(at: logURL)
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            // createFile replaces an existing file, so only call it for a new log:
+            // the previous launch's output is what explains a crash
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
         if let handle = try? FileHandle(forWritingTo: logURL) {
             _ = try? handle.seekToEnd()
             if let marker = "\n--- ORAM daemon launch \(Date()) ---\n".data(using: .utf8) {
@@ -117,6 +237,19 @@ final class DaemonManager: @unchecked Sendable {
             return handle
         }
         return FileHandle.nullDevice
+    }
+
+    /// Keep the log bounded: past the limit it becomes `daemon.log.1`
+    /// (replacing the older backup) and a fresh log starts.
+    static let logRotationBytes = 5 * 1024 * 1024
+
+    static func rotateLog(at url: URL, limit: Int = logRotationBytes) {
+        let manager = FileManager.default
+        guard let size = (try? manager.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+              size.intValue > limit else { return }
+        let backup = url.appendingPathExtension("1")
+        try? manager.removeItem(at: backup)
+        try? manager.moveItem(at: url, to: backup)
     }
 
 

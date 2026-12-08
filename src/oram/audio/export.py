@@ -20,6 +20,7 @@ from oram.audio.mixer import Mixer, MixerWorkspace
 
 # 24-bit PCM keeps exports compatible with every editor/DAW at full quality
 _EXPORT_SUBTYPE = "PCM_24"
+_PCM_SUBTYPES = {16: "PCM_16", 24: "PCM_24", 32: "PCM_32"}
 
 
 def _render_proxies(layers, sample_rate: int, max_length: int, writer: sf.SoundFile) -> None:
@@ -39,19 +40,24 @@ def export_mix(
     layer_manager: LayerManager,
     output_path: Path,
     sample_rate: int = 44100,
+    bit_depth: int = 24,
 ) -> Path:
-    """export the full mix as a stereo WAV file.
+    """export the full mix as a stereo WAV file at ``bit_depth`` PCM.
 
     renders all audible layers through the mixer without disturbing live
     playback state.
     """
+    subtype = _PCM_SUBTYPES[bit_depth]
+    # offline render: build band-limited copies for sped-up layers first so
+    # the export matches what live playback sounds like
+    layer_manager.refresh_antialias_caches()
     active = layer_manager.get_active_layers()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not active:
         # write silence
         silence = np.zeros((sample_rate, 2), dtype=np.float32)
-        sf.write(str(output_path), silence, sample_rate, subtype=_EXPORT_SUBTYPE)
+        sf.write(str(output_path), silence, sample_rate, subtype=subtype)
         return output_path
 
     # shallow proxies share the audio buffers but own their playhead state
@@ -64,6 +70,7 @@ def export_mix(
         proxy._buf_lock = threading.Lock()
         proxy.playhead = 0
         proxy._phase = 0.0
+        proxy._swap_fade = None  # a live post-swap crossfade belongs to playback, not the export
         proxies.append(proxy)
 
     def cycle_frames(layer):
@@ -71,13 +78,13 @@ def export_mix(
         return max(1, math.ceil((end - start) / max(0.01, speed)))
 
     max_length = max(cycle_frames(layer) for layer in proxies)
-    with sf.SoundFile(output_path, mode="w", samplerate=sample_rate, channels=2, subtype=_EXPORT_SUBTYPE) as writer:
+    with sf.SoundFile(output_path, mode="w", samplerate=sample_rate, channels=2, subtype=subtype) as writer:
         _render_proxies(proxies, sample_rate, max_length, writer)
     return output_path
 
 
 def write_layer_file(path: Path, audio: np.ndarray, rate: int, bit_depth: int) -> None:
-    subtype = {16: "PCM_16", 24: "PCM_24", 32: "PCM_32"}[bit_depth]
+    subtype = _PCM_SUBTYPES[bit_depth]
     if not sf.check_format(path.suffix[1:].upper(), subtype):
         raise ValueError(f"{path.suffix[1:].upper()} does not support {bit_depth}-bit PCM")
     sf.write(path, audio, rate, subtype=subtype)

@@ -8,19 +8,13 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime
 
 from rich.console import Console
 from rich.live import Live
 
 from oram import __version__
-from oram.agent.controller import AgentController
-from oram.agent.llm_adapter import LLMCliAdapter
-from oram.audio.engine import MockAudioEngine, UnavailableAudioEngine
-from oram.audio.layer import LayerManager
 from oram.command.keyboard import key_to_action
 from oram.command.push_to_talk import PushToTalk
-from oram.command.router import ActionRouter
 from oram.command.schemas import (
     ForkLayerAction,
     GenerateFromAction,
@@ -29,46 +23,10 @@ from oram.command.schemas import (
     SetModeAction,
 )
 from oram.config import OramConfig
-from oram.engines.registry import EngineRegistry
-from oram.engines.router import EngineRouter
-from oram.gateway.usage import UsageTracker
+from oram.service import OramRuntime
 from oram.stt.mock import MockSTTAdapter
-from oram.summon.mock import MockSoundGenerator
 from oram.tui.app import OramTUI
 from oram.tui.theme import ORAM_THEME
-from oram.types import OramSession
-
-
-def _build_gateway(config: OramConfig) -> dict | None:
-    """build legacy ElevenLabs engine gateway dict from config.
-
-    kept for backward compat — the new EngineRegistry is preferred.
-    """
-    if config.generator_backend not in ("elevenlabs", "auto"):
-        return None
-    if not config.elevenlabs_api_key:
-        return None
-
-    gateway = {}
-    try:
-        from oram.gateway.sfx import SFXAdapter
-        gateway["sfx"] = SFXAdapter(api_key=config.elevenlabs_api_key)
-    except Exception:
-        pass
-
-    try:
-        from oram.gateway.voice import VoiceAdapter
-        gateway["voice"] = VoiceAdapter(api_key=config.elevenlabs_api_key)
-    except Exception:
-        pass
-
-    try:
-        from oram.gateway.music import MusicAdapter
-        gateway["music"] = MusicAdapter(api_key=config.elevenlabs_api_key)
-    except Exception:
-        pass
-
-    return gateway if gateway else None
 
 
 def run(config: OramConfig) -> None:
@@ -77,54 +35,22 @@ def run(config: OramConfig) -> None:
 
     console = Console(theme=ORAM_THEME)
 
-    # create session
-    session_name = config.session_name or f"oram_{datetime.now().strftime('%H%M%S')}"
-    session = OramSession(
-        id=session_name,
-        scene=session_name,
-        sample_rate=config.sample_rate,
-        auto_listen=config.auto_listen,
-    )
+    llm_adapter = None
+    if config.llm_backend != "none":
+        from oram.agent.llm_adapter import LLMCliAdapter
 
-    # layer manager
-    layer_manager = LayerManager(
-        sample_rate=config.sample_rate,
-        channels=config.channels_out,
-    )
-    session.layers = layer_manager.layers
+        llm = LLMCliAdapter(backend=config.llm_backend)
+        if llm.is_available:
+            llm_adapter = llm
+            console.print(f"llm: {llm._cli_tool} available", style="oram.status")
 
-    # audio engine
-    use_mock = config.mock_audio
-    if use_mock:
-        engine = MockAudioEngine(
-            session=session,
-            layer_manager=layer_manager,
-            on_record_complete=lambda layer: router.on_record_complete(layer),
-            sample_rate=config.sample_rate,
-            block_size=config.block_size,
-        )
-    else:
-        try:
-            from oram.audio.realtime import RealAudioEngine
-
-            engine = RealAudioEngine(
-                session=session,
-                layer_manager=layer_manager,
-            on_record_complete=lambda layer: router.on_record_complete(layer),
-                sample_rate=config.sample_rate,
-                block_size=config.block_size,
-                input_device=config.input_device,
-                output_device=config.output_device,
-            )
-        except Exception as e:
-            console.print(f"audio: real unavailable ({e}); mock disabled", style="oram.status")
-            engine = UnavailableAudioEngine(
-                reason=str(e),
-                sample_rate=config.sample_rate,
-                block_size=config.block_size,
-                input_device=config.input_device,
-                output_device=config.output_device,
-            )
+    # the same runtime as the dashboard and the daemon: session, layers,
+    # engines, router and undo history
+    runtime = OramRuntime(config, mock_audio=config.mock_audio, llm_adapter=llm_adapter)
+    for line in runtime.logs:
+        console.print(line, style="oram.status")
+    session = runtime.session
+    engine = runtime.engine
 
     # STT adapter
     stt = None
@@ -152,84 +78,37 @@ def run(config: OramConfig) -> None:
         elif config.stt_backend == "mock":
             stt = MockSTTAdapter()
 
-    # sound generator (mock fallback)
-    generator = MockSoundGenerator() if config.generator_backend == "mock" else None
-
-    # v2: ElevenLabs gateway (legacy fallback)
-    gateway = _build_gateway(config)
-    if gateway:
-        engines_list = ", ".join(gateway.keys())
-        console.print(f"gateway: elevenlabs ({engines_list})", style="oram.status")
+    if runtime.gateway:
+        console.print(f"gateway: elevenlabs ({', '.join(runtime.gateway)})", style="oram.status")
     else:
         console.print("gateway: mock", style="oram.status")
-
-    # v3: engine registry + router
-    engine_registry = EngineRegistry.from_config(config)
-    engine_router_inst = None
-    if engine_registry.available_count > 0:
-        engine_router_inst = EngineRouter(
-            registry=engine_registry,
-            default_provider=config.preferred_provider,
-        )
-        console.print(
-            f"engines: {engine_registry.summary()}",
-            style="oram.status",
-        )
+    if runtime.available_engines:
+        console.print(f"engines: {runtime.engine_summary()}", style="oram.status")
     else:
         console.print("engines: none registered (mock only)", style="oram.status")
 
-    # v2: usage tracker
-    usage_tracker = UsageTracker()
+    tui = OramTUI(session, runtime.layers, engine)
 
-    # LLM adapter (codex default)
-    llm_adapter = None
-    if config.llm_backend != "none":
-        llm = LLMCliAdapter()
-        if llm.is_available:
-            llm_adapter = llm
-            console.print(f"llm: {llm._cli_tool} available", style="oram.status")
-
-    # agent controller
-    agent = AgentController(llm_adapter=llm_adapter)
-
-    # TUI
-    tui = OramTUI(session, layer_manager, engine)
-
-    # action router
     def on_status(msg: str):
         tui.add_log(msg)
         tui.set_status(msg)
 
-    router = ActionRouter(
-        session=session,
-        layer_manager=layer_manager,
-        engine=engine,
-        generator=generator,
-        gateway=gateway,
-        engine_registry=engine_registry,
-        engine_router=engine_router_inst,
-        usage_tracker=usage_tracker,
-        llm_adapter=llm_adapter,
-        config=config,
-        session_dir=config.session_dir,
-        on_status=on_status,
-    )
+    runtime.on_status = on_status
 
     # push-to-talk
-    ptt = PushToTalk(sample_rate=config.sample_rate)
+    ptt = PushToTalk()
 
-    # start engine
-    engine.start()
-    if not use_mock and not engine.is_running():
+    runtime.start()
+    if not runtime.mock_audio and not engine.is_running():
         reason = getattr(engine, "reason", "hardware stream did not start")
         console.print(f"audio: unavailable ({reason}); use --mock-audio for test audio", style="oram.status")
 
     console.print("")
     console.print(f"oram {__version__} — agentic audio looper", style="oram.title")
     stt_label = "off" if config.no_stt else config.stt_backend
-    gw_label = "elevenlabs" if gateway else config.generator_backend
+    gw_label = "elevenlabs" if runtime.gateway else config.generator_backend
     console.print(
-        f"mock: {use_mock}  stt: {stt_label}  gateway: {gw_label}  scene: {session_name}",
+        f"mock: {runtime.mock_audio}  stt: {stt_label}  gateway: {gw_label}  scene: {session.scene}",
         style="oram.mode",
     )
     console.print("")
@@ -251,23 +130,26 @@ def run(config: OramConfig) -> None:
     try:
         with Live(tui.render(), console=console, refresh_per_second=config.tui_fps,
                    screen=True, transient=True) as live:
-            _input_loop(live, tui, router, agent, ptt, stt, engine, session, config)
+            _input_loop(live, tui, runtime, ptt, stt, config)
     except KeyboardInterrupt:
         pass
     finally:
-        router.kill_all_audio()
-        engine.stop()
+        runtime.shutdown()
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             stop_sa3_server()
         console.print("\noram stopped.", style="oram.title")
 
 
-def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
-    """main input loop — reads keys and routes actions."""
+def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
+    """main input loop — reads keys and routes actions through the runtime."""
     import select
     import termios
     import tty
     from concurrent.futures import ThreadPoolExecutor
+
+    router = runtime.router
+    session = runtime.session
+    agent = runtime.agent
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
@@ -288,7 +170,7 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
                     text, action = pending.result()
                     if action and router.is_audio_epoch_current(speech_epoch):
                         tui.set_current_cmd(text)
-                        router.route(action, raw_text=text)
+                        runtime.route(action, raw_text=text)
                 except Exception as exc:
                     tui.add_log(f"speech command failed: {exc}")
                 pending = None
@@ -302,14 +184,14 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
                 if key == " ":
                     if session.input_mode == "audio":
                         # direct audio recording
-                        action = key_to_action("r", is_recording=engine.is_recording)
+                        action = key_to_action("r", is_recording=runtime.engine.is_recording)
                         if action is not None:
-                            router.route(action, raw_text="key:space")
+                            runtime.route(action, raw_text="key:space")
                     else:
                         # push-to-talk prompt toggle
                         was_active = ptt.is_active
                         try:
-                            result = ptt.toggle(engine)
+                            result = ptt.toggle(runtime.engine)
                         except RuntimeError as e:
                             tui.set_ptt(False)
                             session.listening = False
@@ -348,19 +230,19 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
                     if text:
                         tui.set_current_cmd(text)
                         action = agent.process_command(text)
-                        router.route(action, raw_text=text)
+                        runtime.route(action, raw_text=text)
 
                 elif key == "l":
                     # v2: listen to selected layer
                     route = config.default_listening_route
-                    router.route(
+                    runtime.route(
                         ListenAction(route=route),
                         raw_text=f"key:l (listen {route})",
                     )
 
                 elif key == "g":
                     # v2: generate from selected layer
-                    router.route(
+                    runtime.route(
                         GenerateFromAction(
                             route=config.default_listening_route,
                             engine=config.default_engine,
@@ -370,7 +252,7 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
 
                 elif key == "f":
                     # v2: fork selected layer
-                    router.route(ForkLayerAction(), raw_text="key:f (fork)")
+                    runtime.route(ForkLayerAction(), raw_text="key:f (fork)")
 
                 elif key == "d":
                     # v2: cycle layer mode (recorder → looper → sampler)
@@ -378,20 +260,19 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
                     modes = ["recorder", "looper", "sampler"]
                     current = layer.layer_mode.value
                     next_mode = modes[(modes.index(current) + 1) % len(modes)]
-                    router.route(
+                    runtime.route(
                         SetLayerModeAction(mode=next_mode),
                         raw_text=f"key:d (mode → {next_mode})",
                     )
 
                 elif key == "i":
-                    session.input_mode = "audio" if session.input_mode == "prompt" else "prompt"
-                    tui.add_log(f"input mode: {session.input_mode}")
+                    runtime.set_input_mode("audio" if session.input_mode == "prompt" else "prompt")
 
                 elif key == "\t":
                     modes = list(type(session.mode))
                     mode_index = modes.index(session.mode)
                     next_mode = modes[(mode_index + 1) % len(modes)]
-                    router.route(SetModeAction(mode=next_mode.value), raw_text="key:tab")
+                    runtime.route(SetModeAction(mode=next_mode.value), raw_text="key:tab")
 
                 elif key == "\x03":  # ctrl+c
                     break
@@ -404,9 +285,9 @@ def _input_loop(live, tui, router, agent, ptt, stt, engine, session, config):
                     continue
 
                 else:
-                    action = key_to_action(key, is_recording=engine.is_recording)
+                    action = key_to_action(key, is_recording=runtime.engine.is_recording)
                     if action is not None:
-                        router.route(action, raw_text=f"key:{key}")
+                        runtime.route(action, raw_text=f"key:{key}")
 
     finally:
         worker.shutdown(wait=False, cancel_futures=True)

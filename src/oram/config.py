@@ -36,6 +36,52 @@ def load_dotenv() -> None:
         _dotenv_load(env_path, override=False)
 
 
+class ConfigError(ValueError):
+    """An environment setting ORAM cannot use. The message names the variable."""
+
+
+SAMPLE_RATES = (22050, 44100, 48000, 96000)
+BIT_DEPTHS = (16, 24, 32)
+REC_FORMATS = ("wav", "aiff", "flac")
+STT_BACKENDS = ("off", "whisper", "elevenlabs", "mock")
+GENERATOR_BACKENDS = ("local", "mock", "elevenlabs", "auto")
+LLM_BACKENDS = ("none", "codex", "opencode")
+ROUTER_MODES = ("auto", "manual")
+
+
+def _int_env(key: str, *, allowed: tuple[int, ...] = (), low: int | None = None, high: int | None = None) -> int | None:
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{key} must be a whole number (got {raw!r})") from None
+    if allowed and value not in allowed:
+        raise ConfigError(f"{key} must be one of {', '.join(map(str, allowed))} (got {value})")
+    if (low is not None and value < low) or (high is not None and value > high):
+        raise ConfigError(f"{key} must be between {low} and {high} (got {value})")
+    return value
+
+
+def _choice_env(key: str, choices: tuple[str, ...]) -> str | None:
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return None
+    value = raw.lower()
+    if value not in choices:
+        raise ConfigError(f"{key} must be one of {', '.join(choices)} (got {raw!r})")
+    return value
+
+
+def _device_env(key: str) -> int | str | None:
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return None
+    # a number is a PortAudio index; anything else is a device name
+    return int(raw) if raw.isdigit() else raw
+
+
 def _bool_env(key: str, default: bool = False) -> bool:
     """parse a boolean env var."""
     v = os.environ.get(key, "")
@@ -106,30 +152,38 @@ class OramConfig:
         from oram_security.credentials import resolve_provider_secret
 
         cfg = cls()
-        if v := os.environ.get("ORAM_SAMPLE_RATE"):
-            cfg.sample_rate = int(v)
-        if v := os.environ.get("ORAM_BLOCK_SIZE"):
-            cfg.block_size = int(v)
-        if v := os.environ.get("ORAM_BIT_DEPTH"):
-            cfg.bit_depth = int(v)
-        if v := os.environ.get("ORAM_REC_FORMAT"):
+        if (v := _int_env("ORAM_SAMPLE_RATE", allowed=SAMPLE_RATES)) is not None:
+            cfg.sample_rate = v
+        if (v := _int_env("ORAM_BLOCK_SIZE", low=32, high=8192)) is not None:
+            cfg.block_size = v
+        if (v := _int_env("ORAM_BIT_DEPTH", allowed=BIT_DEPTHS)) is not None:
+            cfg.bit_depth = v
+        if v := _choice_env("ORAM_REC_FORMAT", REC_FORMATS):
             cfg.rec_format = v
-        if v := os.environ.get("ORAM_INPUT_DEVICE"):
-            cfg.input_device = int(v) if v.isdigit() else v
-        if v := os.environ.get("ORAM_OUTPUT_DEVICE"):
-            cfg.output_device = int(v) if v.isdigit() else v
-        if v := os.environ.get("ORAM_SESSION_DIR"):
+        if (v := _device_env("ORAM_INPUT_DEVICE")) is not None:
+            cfg.input_device = v
+        if (v := _device_env("ORAM_OUTPUT_DEVICE")) is not None:
+            cfg.output_device = v
+        if v := os.environ.get("ORAM_SESSION_DIR", "").strip():
             cfg.session_dir = Path(v).expanduser()
-        if v := os.environ.get("ORAM_STT_BACKEND"):
+        if v := _choice_env("ORAM_STT_BACKEND", STT_BACKENDS):
             cfg.stt_backend = v
-        if v := os.environ.get("ORAM_GENERATOR_BACKEND"):
+        if v := _choice_env("ORAM_GENERATOR_BACKEND", GENERATOR_BACKENDS):
             cfg.generator_backend = v
-        if v := os.environ.get("ORAM_LLM_BACKEND"):
+        if v := _choice_env("ORAM_LLM_BACKEND", LLM_BACKENDS):
             cfg.llm_backend = v
         if v := resolve_provider_secret("elevenlabs"):
             cfg.elevenlabs_api_key = v
-        if v := os.environ.get("ORAM_DEFAULT_LISTENING_ROUTE"):
-            cfg.default_listening_route = v
+        if v := os.environ.get("ORAM_DEFAULT_LISTENING_ROUTE", "").strip():
+            from oram.command.schemas import _normalize_route
+
+            try:
+                cfg.default_listening_route = _normalize_route(v.lower())
+            except ValueError:
+                raise ConfigError(
+                    "ORAM_DEFAULT_LISTENING_ROUTE must be one of technical, descriptive, speculative, "
+                    f"hybrid (or spectral, llm) (got {v!r})"
+                ) from None
         if v := os.environ.get("ORAM_DEFAULT_ENGINE"):
             cfg.default_engine = v
         if v := os.environ.get("ORAM_DASHBOARD_TOKEN"):
@@ -144,7 +198,7 @@ class OramConfig:
             cfg.fal_key = v
         if v := resolve_provider_secret("replicate"):
             cfg.replicate_api_token = v
-        if v := os.environ.get("ORAM_ENGINE_ROUTER_MODE"):
+        if v := _choice_env("ORAM_ENGINE_ROUTER_MODE", ROUTER_MODES):
             cfg.engine_router_mode = v
         if v := os.environ.get("ORAM_PREFERRED_PROVIDER"):
             cfg.preferred_provider = v

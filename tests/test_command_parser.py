@@ -462,12 +462,20 @@ class TestNewSessionCommands:
         assert isinstance(result, NameSessionAction)
         assert result.name == "grey chapel"
 
-    def test_undo(self):
+    def test_undo_and_redo_use_session_history(self):
+        from oram.command.schemas import RedoAction, UndoAction
+
+        assert isinstance(parser.parse("undo"), UndoAction)
+        assert isinstance(parser.parse("undo that"), UndoAction)
+        assert isinstance(parser.parse("redo"), RedoAction)
+
+    def test_undo_effect_removes_last_effect(self):
         from oram.command.schemas import RemoveEffectAction
 
-        result = parser.parse("undo")
+        result = parser.parse("undo effect")
         assert isinstance(result, RemoveEffectAction)
         assert result.effect == "last"
+        assert isinstance(parser.parse("remove last effect"), RemoveEffectAction)
 
     def test_unmute_forces_state(self):
         result = parser.parse("unmute layer 2")

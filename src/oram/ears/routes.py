@@ -9,12 +9,15 @@ four modes of listening, each producing structured reports:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Protocol
 
 import numpy as np
 
 from oram.ears.analyzer import AnalysisResult, analyze_buffer
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -110,6 +113,7 @@ class TechnicalRoute:
             from oram.ears.musical_features import extract_musical_features
             mf = extract_musical_features(buffer, sample_rate)
         except Exception:
+            log.warning("musical feature extraction failed", exc_info=True)
             from oram.ears.musical_features import MusicalFeatures
             mf = MusicalFeatures()
 
@@ -324,7 +328,8 @@ class DescriptiveRoute:
         try:
             response = self._llm.complete(prompt)
             report.descriptive = self._parse_llm_response(response)
-        except Exception:
+        except Exception as exc:  # LLM CLIs fail in many ways; fall back to the local reading
+            log.warning("descriptive listening fell back to the local reading: %s", exc)
             report.descriptive = self._infer_from_technical(report.technical)
 
         return report
@@ -456,7 +461,8 @@ class SpeculativeRoute:
         try:
             response = self._llm.complete(prompt)
             report.speculative = self._parse_llm_response(response)
-        except Exception:
+        except Exception as exc:
+            log.warning("speculative listening fell back to the local reading: %s", exc)
             report.speculative = self._infer_from_technical(report.technical)
 
         return report
@@ -590,7 +596,8 @@ class HybridRoute:
             try:
                 response = self._descriptive._llm.complete(prompt)
                 desc_report.descriptive = self._descriptive._parse_llm_response(response)
-            except Exception:
+            except Exception as exc:
+                log.warning("hybrid descriptive pass fell back to the local reading: %s", exc)
                 desc_report.descriptive = self._descriptive._infer_from_technical(tech_report.technical)
         else:
             desc_report.descriptive = self._descriptive._infer_from_technical(tech_report.technical)
@@ -601,7 +608,8 @@ class HybridRoute:
             try:
                 response = self._speculative._llm.complete(prompt)
                 spec_report.speculative = self._speculative._parse_llm_response(response)
-            except Exception:
+            except Exception as exc:
+                log.warning("hybrid speculative pass fell back to the local reading: %s", exc)
                 spec_report.speculative = self._speculative._infer_from_technical(tech_report.technical)
         else:
             spec_report.speculative = self._speculative._infer_from_technical(tech_report.technical)

@@ -126,7 +126,7 @@ class MasterBusRecorder:
             mode="w",
             samplerate=self.sample_rate,
             channels=self.channels,
-            subtype="FLOAT",
+            subtype="FLOAT",  # 32-bit float: a live capture keeps any peaks above 0 dBFS
         ) as wav:
             silence = np.zeros((4096, self.channels), dtype=np.float32)
 

@@ -127,14 +127,23 @@ def export(session_path: str = typer.Argument(..., help="path to session folder"
 
     from oram.archive.safety import validate_export_path
     from oram.archive.session import refresh_session_folder
+    from oram_library.library import default_library_root
 
-    # validate path is within allowed directories
-    session_dir = Path(os.environ.get("ORAM_SESSION_DIR", "oram_sessions"))
-    try:
-        validated = validate_export_path(Path(session_path), session_dir=session_dir)
-    except ValueError as exc:
-        typer.echo(f"export blocked: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    load_dotenv()
+    # the archive must sit under the working directory, the configured session
+    # folder, or the library's Sessions folder (where the app and daemon save)
+    allowed = [OramConfig.from_env().session_dir, default_library_root() / "Sessions"]
+    validated = None
+    error: ValueError | None = None
+    for session_dir in allowed:
+        try:
+            validated = validate_export_path(Path(session_path), session_dir=session_dir)
+            break
+        except ValueError as exc:
+            error = exc
+    if validated is None:
+        typer.echo(f"export blocked: {error}", err=True)
+        raise typer.Exit(code=1) from error
 
     try:
         folder = refresh_session_folder(validated)
@@ -204,6 +213,12 @@ def daemon(
     mock_audio: bool = typer.Option(False, "--mock-audio", help="use mock audio engine"),
     session_dir: Path | None = typer.Option(None, "--session-dir", help="session archive directory"),
     no_auth: bool = typer.Option(False, "--no-auth", help="disable local daemon bearer token"),
+    parent_pid: int | None = typer.Option(
+        None,
+        "--parent-pid",
+        envvar="ORAM_PARENT_PID",
+        help="exit when this process exits (set by the macOS app)",
+    ),
 ) -> None:
     """launch the local ORAM daemon for app/plugin control."""
     if host not in ("127.0.0.1", "localhost"):
@@ -218,6 +233,7 @@ def daemon(
         mock_audio=mock_audio,
         session_dir=session_dir,
         auth_token="" if no_auth else None,
+        parent_pid=parent_pid,
     )
 
 
@@ -283,32 +299,88 @@ def credentials_test(provider: str = typer.Argument(..., help="provider id, e.g.
 
 @cli.command()
 def doctor(
-    privacy: bool = typer.Option(False, "--privacy", help="check local-first privacy configuration"),
+    privacy: bool = typer.Option(False, "--privacy", help="also list network, token and credential settings"),
 ) -> None:
-    """run local ORAM diagnostics."""
-    if not privacy:
-        typer.echo("doctor checks: pass --privacy for privacy diagnostics")
-        raise typer.Exit()
+    """check this machine's ORAM setup: audio, engines, local model, daemon."""
+    import platform
+    import shutil
+    import sys
 
-
-    from oram_security.credentials import default_credential_store
-    from oram_security.network import allowed_hosts
+    from oram import __version__
+    from oram.engines.registry import EngineRegistry
+    from oram.engines.sa3_launcher import SETUP_HINT, embedded_runtime_available, sa3_repo_dir
+    from oram_library.library import default_library_root
 
     load_dotenv()
     cfg = OramConfig.from_env()
-    store = default_credential_store()
-    typer.echo("oram privacy doctor")
-    typer.echo(f"  generator backend: {cfg.generator_backend}")
-    typer.echo(f"  llm backend: {cfg.llm_backend}")
-    typer.echo("  telemetry: off by default")
-    typer.echo(f"  network allowlist: {', '.join(sorted(allowed_hosts()))}")
-    typer.echo(f"  dashboard token: {'configured' if cfg.dashboard_token else 'missing'}")
-    typer.echo(f"  ORAM_ALLOW_LAN: {'enabled' if os.environ.get('ORAM_ALLOW_LAN') else 'disabled'}")
-    if os.environ.get("ORAM_ALLOW_LAN"):
-        typer.echo("  WARNING: LAN mode can expose local control paths. Use a token.", err=True)
-    for provider in ("elevenlabs", "stability", "huggingface", "fal", "replicate"):
-        status = store.status(provider)
-        typer.echo(f"  {provider}: {'configured' if status.configured else 'missing'} ({status.source})")
+    problems = 0
+
+    def line(label: str, value: str, ok: bool = True) -> None:
+        nonlocal problems
+        if not ok:
+            problems += 1
+        typer.echo(f"  {'✓' if ok else '!'} {label}: {value}")
+
+    typer.echo(f"oram {__version__} doctor")
+    line("python", f"{platform.python_version()} ({sys.executable})", sys.version_info >= (3, 11))
+    line("platform", f"{platform.system()} {platform.machine()}")
+    line("sample rate / block", f"{cfg.sample_rate} Hz / {cfg.block_size}")
+    line("session folder", str(cfg.session_dir))
+    line("library", str(default_library_root()))
+
+    try:
+        import sounddevice as sd
+
+        devices = list(sd.query_devices())
+        inputs = sum(1 for device in devices if device["max_input_channels"] > 0)
+        outputs = sum(1 for device in devices if device["max_output_channels"] > 0)
+        line("audio devices", f"{inputs} input, {outputs} output", outputs > 0)
+    except Exception as exc:
+        line("audio devices", f"unavailable ({exc}); use --mock-audio", False)
+
+    registry = EngineRegistry.from_config(cfg)
+    available = [adapter.spec.id for adapter in registry.get_available()]
+    line("engines available", ", ".join(available) or "none")
+
+    if embedded_runtime_available():
+        line("local Stable Audio 3", f"installed ({sa3_repo_dir()})")
+    else:
+        # not a problem: cloud engines or the mock still work
+        typer.echo(f"  - local Stable Audio 3: not installed; {SETUP_HINT}")
+
+    if cfg.llm_backend == "none":
+        typer.echo("  - llm backend: none (deterministic command parser only)")
+    else:
+        tool = "opencode" if cfg.llm_backend == "opencode" else "codex"
+        found = shutil.which(tool)
+        line("llm backend", f"{cfg.llm_backend} ({found or tool + ' not on PATH'})", bool(found))
+
+    from oram_daemon.metadata import daemon_metadata_path
+
+    meta = daemon_metadata_path()
+    typer.echo(f"  - daemon: {'running (' + str(meta) + ')' if meta.exists() else 'not running'}")
+
+    if privacy:
+        from oram_security.credentials import default_credential_store
+        from oram_security.network import allowed_hosts
+
+        store = default_credential_store()
+        typer.echo("privacy")
+        typer.echo(f"  generator backend: {cfg.generator_backend}")
+        typer.echo(f"  llm backend: {cfg.llm_backend}")
+        typer.echo("  telemetry: none (ORAM has no telemetry)")
+        typer.echo(f"  network allowlist: {', '.join(sorted(allowed_hosts()))}")
+        typer.echo(f"  dashboard token: {'configured' if cfg.dashboard_token else 'missing'}")
+        typer.echo(f"  ORAM_ALLOW_LAN: {'enabled' if os.environ.get('ORAM_ALLOW_LAN') else 'disabled'}")
+        if os.environ.get("ORAM_ALLOW_LAN"):
+            typer.echo("  WARNING: LAN mode can expose local control paths. Use a token.", err=True)
+        for provider in ("elevenlabs", "stability", "huggingface", "fal", "replicate"):
+            status = store.status(provider)
+            typer.echo(f"  {provider}: {'configured' if status.configured else 'missing'} ({status.source})")
+
+    if problems:
+        typer.echo(f"{problems} problem(s) found")
+        raise typer.Exit(code=1)
 
 
 @cli.command()
@@ -372,7 +444,14 @@ def lineage(
 
 
 def main() -> None:
-    cli()
+    from oram.config import ConfigError
+
+    try:
+        cli()
+    except ConfigError as exc:
+        # a bad setting in the environment or .env: say which, without a traceback
+        typer.echo(f"oram: configuration error: {exc}", err=True)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":

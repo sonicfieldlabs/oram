@@ -1,11 +1,12 @@
 #pragma once
 
+// JUCE first (see OramAudioCore.h).
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_utils/juce_audio_utils.h>
+
 #include <atomic>
 #include <memory>
 #include <vector>
-
-#include <juce_audio_processors/juce_audio_processors.h>
-#include <juce_audio_utils/juce_audio_utils.h>
 
 #include "OramAudioCore.h"
 #include "OramDaemonClient.h"
@@ -70,11 +71,10 @@ private:
     bool applyAction (const juce::var& action);
     int targetLayerFromAction (const juce::var& action) const;
     bool importAudioFile (const juce::String& path, int& assignedLayer);
-    juce::MemoryBlock coreSnapshot() const;
-    void restoreCoreSnapshot (const juce::MemoryBlock& snapshot);
-    void pushUndo (const juce::String& label, bool controlsOnly = false);
-    juce::MemoryBlock controlSnapshot() const;
-    juce::MemoryBlock inverseSnapshot(const juce::MemoryBlock& entry) const;
+    void pushUndo (OramAudioCore::HistoryEntry entry);
+    void pushControlsUndo();
+    template <typename Edit>
+    bool applyAudioEdit (const juce::String& label, Edit&& edit);
 
     OramAudioCore core;
     OramDaemonClient daemonClient;
@@ -86,9 +86,11 @@ private:
     std::atomic<float>* loopLevelParam = nullptr;
     mutable juce::CriticalSection statusLock;
     juce::String statusText = "daemon not connected";
+    // Undo/redo hold per-layer HistoryEntry steps; applying one swaps it with
+    // the live state, so moving it to the other stack is the whole operation.
     mutable juce::CriticalSection historyLock;
-    std::vector<juce::MemoryBlock> undoStack;
-    std::vector<juce::MemoryBlock> redoStack;
+    std::vector<OramAudioCore::HistoryEntry> undoStack;
+    std::vector<OramAudioCore::HistoryEntry> redoStack;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OramAudioProcessor)
 };

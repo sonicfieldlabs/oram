@@ -49,14 +49,38 @@ def _wait_until_healthy(port: int, proc: subprocess.Popen, timeout: float) -> bo
             resp = httpx.get(url, timeout=0.5)
             if resp.status_code == 200:
                 return True
-        except Exception:
-            pass
+        except httpx.HTTPError:
+            pass  # not listening yet
         time.sleep(0.25)
     return False
 
 
+SETUP_HINT = "run scripts/install_local_engine.sh (see docs/setup/local-engine.md)"
+
+
 def embedded_repo_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "oram_sa3_server" / "vendor" / "stable-audio-3"
+
+
+def user_repo_dir() -> Path:
+    """Where the install script puts Stable Audio 3 for the packaged app."""
+    return Path.home() / "Library" / "Application Support" / "ORAM" / "stable-audio-3"
+
+
+def sa3_repo_dir() -> Path:
+    """The Stable Audio 3 checkout to run.
+
+    ``GERMINATOR_MLX_REPO_DIR`` wins; then a checkout vendored into the source
+    tree (development); then the per-user install the app can reach (the app
+    bundle is read-only and ships without model code).
+    """
+    override = os.environ.get("GERMINATOR_MLX_REPO_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    embedded = embedded_repo_dir()
+    if embedded.is_dir():
+        return embedded
+    return user_repo_dir()
 
 
 def embedded_runtime_available() -> bool:
@@ -68,7 +92,7 @@ def embedded_runtime_available() -> bool:
         return importlib.util.find_spec("stable_audio_3") is not None
     if provider != "stable_audio_mlx" or platform.system() != "Darwin" or platform.machine() != "arm64":
         return False
-    root = Path(os.environ.get("GERMINATOR_MLX_REPO_DIR") or embedded_repo_dir()).expanduser()
+    root = sa3_repo_dir()
     directory = root if root.name == "mlx" else root / "optimized" / "mlx"
     return os.access(directory / "sa3", os.X_OK) and (directory / ".venv/bin/python").is_file()
 
@@ -96,7 +120,7 @@ def _start_server() -> str:
     port = find_free_port(8766)
     log.info("Starting built-in Stable Audio 3 server on port %d...", port)
 
-    vendor_dir = str(embedded_repo_dir())
+    vendor_dir = str(sa3_repo_dir())
 
     provider = os.environ.get("ORAM_SA3_PROVIDER") or "stable_audio_mlx"
     default_model = "medium-mlx" if provider == "stable_audio_mlx" else "small-sfx"
@@ -157,9 +181,9 @@ def stop_sa3_server() -> None:
         try:
             _sa3_server_process.terminate()
             _sa3_server_process.wait(timeout=3.0)
-        except Exception:
+        except (subprocess.TimeoutExpired, OSError):
             try:
                 _sa3_server_process.kill()
-            except Exception:
-                pass
+            except OSError:
+                pass  # already gone
         _sa3_server_process = None

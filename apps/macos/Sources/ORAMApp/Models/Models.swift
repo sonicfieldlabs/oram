@@ -263,6 +263,17 @@ struct CredentialTestResponse: Decodable {
     let message: String?
 }
 
+struct CredentialDeleteResponse: Decodable {
+    let status: String
+    let provider: String
+    let configured: Bool?
+    let message: String?
+}
+
+struct DaemonStatusResponse: Decodable {
+    let status: String
+}
+
 struct ProviderEngine: Decodable, Identifiable {
     let id: String
     let provider: String
@@ -366,6 +377,37 @@ struct SoundRecord: Decodable, Identifiable {
 
 struct SoundsResponse: Decodable {
     let sounds: [SoundRecord]
+    /// matching sounds in the whole library (older daemons omit it)
+    let total: Int?
+    let offset: Int?
+}
+
+/// `{status, message}` reply of an action endpoint; anything else is ignored.
+struct ActionResult: Decodable {
+    let status: String?
+    let message: String?
+}
+
+struct SavedSession: Decodable, Identifiable, Hashable {
+    let name: String
+    let scene: String
+    let date: String
+    let layers: Int
+    let durationSeconds: Double
+
+    var id: String { name }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case scene
+        case date
+        case layers
+        case durationSeconds = "duration_seconds"
+    }
+}
+
+struct SessionsResponse: Decodable {
+    let sessions: [SavedSession]
 }
 
 struct GeneratePayload: Encodable {

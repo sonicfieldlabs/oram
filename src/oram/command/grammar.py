@@ -18,15 +18,19 @@ from oram.command.schemas import (
     ClearLayerAction,
     EffectParameters,
     ExportMixAction,
+    ForkLayerAction,
+    GenerateFromAction,
     GenerateLayerAction,
     KillAudioAction,
     ListenAction,
     MuteLayerAction,
     NameSessionAction,
+    OpenSessionAction,
     OramAction,
     OverdubAction,
     QuitAction,
     RecordAction,
+    RedoAction,
     RegenerateAction,
     RemoveEffectAction,
     SaveSessionAction,
@@ -36,6 +40,7 @@ from oram.command.schemas import (
     SetVolumeAction,
     SoloLayerAction,
     StopRecordingAction,
+    UndoAction,
     UnknownAction,
 )
 
@@ -148,7 +153,7 @@ def _number_from_token(token: str) -> float | None:
 
 def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match transport commands."""
-    if re.match(r"stop\s+record", text):
+    if re.match(r"stop\s+record", text) or re.match(r"stop(\s+(it|that|the\s+take))?$", text):
         return StopRecordingAction()
 
     if re.match(r"(kill|silence|stop\s+all)(?:\s+(?:audio|sound|sounds))?$", text):
@@ -185,8 +190,11 @@ def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | Non
     if re.match(r"clear", text):
         return ClearLayerAction(target=_target(entities))
 
-    if re.match(r"save", text):
+    if re.match(r"(save|archive)\b", text):
         return SaveSessionAction()
+
+    if re.match(r"(fork|clone|duplicate)(\s+(it|this|layer\b.*))?$", text):
+        return ForkLayerAction(target=_target(entities))
 
     if re.match(r"export", text):
         return ExportMixAction()
@@ -201,12 +209,24 @@ def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | Non
     if mode_match:
         return SetModeAction(mode=mode_match.group(1))
 
+    open_match = re.match(
+        r"(?:re)?(?:open|load)\s+(?:the\s+)?(?:(?:last|latest|previous)\s+session|session\s+(\S+))$", text,
+    )
+    if open_match:
+        return OpenSessionAction(name=open_match.group(1) or "latest")
+
     name_match = re.match(r"name\s+(?:session\s+|this\s+|it\s+)?(.+)$", text)
     if name_match:
         return NameSessionAction(name=name_match.group(1).strip()[:64])
 
-    if re.match(r"undo(\s+(that|last|effect))?$", text):
+    if re.match(r"(undo\s+(the\s+)?(last\s+)?effect|remove\s+(the\s+)?last\s+effect)$", text):
         return RemoveEffectAction(target="selected", effect="last")
+
+    if re.match(r"undo(\s+(that|last|it))?$", text):
+        return UndoAction()
+
+    if re.match(r"redo(\s+(that|last|it))?$", text):
+        return RedoAction()
 
     return None
 
@@ -423,7 +443,7 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
     if re.search(r"\bthinner\b", text):
         return ApplyEffectAction(target=target, effect="highpass")
 
-    if re.search(r"\bgranulat\w*\b", text):
+    if re.search(r"\bgranulat\w*\b", text) or re.match(r"granular(\s+layer\s+\d+)?$", text):
         density = 0.3
         jitter = 0.15
         if "softly" in text or "soft" in text:
@@ -453,7 +473,7 @@ def _match_spatial(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match spatial / reverb commands."""
     target = _target(entities)
 
-    if re.search(r"\bfar\s+away\b|\bdistance\b", text):
+    if re.search(r"\bfar\s+away\b|\bdistance\b", text) or re.match(r"(make\s+it\s+)?far(\s+layer\s+\d+)?$", text):
         return ApplyEffectAction(target=target, effect="spatial_far")
 
     if re.search(r"\bsmall\s+room\b", text):
@@ -511,6 +531,14 @@ def _match_generative(text: str, entities: ExtractedEntities) -> OramAction | No
                 return None
             if not has_sound_word and any(w in prompt for w in ["reverb", "room"]):
                 return None
+            # "generate bed|texture|hit …" shapes the request, not the prompt
+            kind = re.match(r"(bed|texture|hit)\s+(?:of\s+)?(.+)", prompt)
+            if kind:
+                if kind.group(1) == "hit":
+                    return GenerateLayerAction(
+                        prompt=kind.group(2), duration=2.0, loop=False, intent="sound_effect",
+                    )
+                return GenerateLayerAction(prompt=kind.group(2), intent="texture")
             return GenerateLayerAction(prompt=prompt)
 
     return None
@@ -518,6 +546,17 @@ def _match_generative(text: str, entities: ExtractedEntities) -> OramAction | No
 
 def _match_listening(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match listening / analysis commands."""
+    # listen to a layer, then generate a new layer from it:
+    # "generate from layer 2", "summon from this via speculative"
+    from_match = re.match(
+        r"^(?:generate|summon|answer|respond)\s+(?:from|to)\s+(?:layer\s+\w+|it|this|that)"
+        r"(?:\s+(?:via\s+|route\s+)?(spectral|llm|technical|descriptive|speculative|hybrid))?$",
+        text,
+    )
+    if from_match:
+        target = entities.layer if entities.layer is not None else "selected"
+        return GenerateFromAction(target=target, route=from_match.group(1) or "hybrid")
+
     # per-layer listening report through a route: "listen", "listen layer 2",
     # "listen via spectral", "listen --route hybrid"
     listen_match = re.match(

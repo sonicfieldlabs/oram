@@ -37,7 +37,7 @@ def test_daemon_health_state_and_generate_no_secrets(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         health = client.get("/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
@@ -71,7 +71,7 @@ def test_daemon_auth_blocks_mutations(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="daemon-token")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         assert client.get("/health").status_code == 200
         blocked = client.post("/command", json={"text": "select layer 1"})
         assert blocked.status_code == 401
@@ -92,7 +92,7 @@ def test_daemon_dashboard_control_endpoints(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         generated = client.post(
             "/generate",
             json={"prompt": "quiet machine", "duration": 0.5, "model": "local-mock"},
@@ -185,7 +185,7 @@ def test_daemon_settings_restart_audio_and_accept_default_devices(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         resp = client.post(
             "/settings",
             json={"input_device": -1, "output_device": -1, "block_size": 256},
@@ -210,7 +210,7 @@ def test_daemon_upload_layer_imports_audio(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         resp = client.post(
             "/layer/upload?target=3&filename=field_recording.wav",
             content=_wav_bytes(),
@@ -236,7 +236,7 @@ def test_plugin_parse_does_not_mutate_daemon_state(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         before = client.get("/state").json()
         parsed = client.post("/actions/parse", json={"text": "select layer 3"})
         after = client.get("/state").json()
@@ -254,7 +254,7 @@ def test_plugin_generate_writes_library_without_assigning_layer(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         generated = client.post(
             "/plugin/generate",
             json={"prompt": "quiet room tone", "duration": 0.5, "model": "local-mock"},
@@ -279,7 +279,7 @@ def test_daemon_refreshes_stability_engine_from_credential_store(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         providers = client.get("/providers").json()
         ids = {engine["id"] for engine in providers["engines"]}
         assert "stability-stable-audio-25" in ids
@@ -296,8 +296,50 @@ def test_daemon_websocket_streams_state(tmp_path):
         mock_audio=True,
     )
     app = create_app(service, auth_token="")
-    with TestClient(app, raise_server_exceptions=False) as client:
-        with client.websocket_connect("/ws") as ws:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        with client.websocket_connect("ws://127.0.0.1/ws") as ws:
             state = ws.receive_json()
             assert state["version"]
             assert "layers" in state
+
+
+def _daemon(tmp_path):
+    cfg = OramConfig(mock_audio=True, session_dir=tmp_path / "sessions")
+    service = LocalOramService(
+        cfg,
+        library=OramLibrary(tmp_path / "library"),
+        credential_store=MemoryCredentialStore({}),
+        mock_audio=True,
+    )
+    return service, create_app(service, auth_token="")
+
+
+def test_daemon_library_pages_and_deletes(tmp_path):
+    service, app = _daemon(tmp_path)
+    for index in range(3):
+        service.library.store_sound(
+            np.zeros((48, 2), dtype=np.float32), 48000, prompt=f"clip {index}", provider="local", model="m",
+        )
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        page = client.get("/library/sounds", params={"limit": 2}).json()
+        assert page["total"] == 3 and len(page["sounds"]) == 2 and page["offset"] == 0
+        rest = client.get("/library/sounds", params={"limit": 2, "offset": 2}).json()
+        assert len(rest["sounds"]) == 1
+        assert client.get("/library/sounds", params={"q": "clip 1"}).json()["total"] == 1
+        assert client.get("/library").json()["sounds_count"] == 3
+
+        victim = page["sounds"][0]["id"]
+        deleted = client.post(f"/library/sounds/{victim}/delete")
+        assert deleted.status_code == 200 and deleted.json()["status"] == "ok"
+        assert client.post(f"/library/sounds/{victim}/delete").status_code == 404
+        assert client.get("/library").json()["sounds_count"] == 2
+
+
+def test_daemon_pan_route_and_validation(tmp_path):
+    service, app = _daemon(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        response = client.post("/layer/pan", json={"target": 2, "pan": -0.5})
+        assert response.status_code == 200 and response.json()["pan"] == -0.5
+        assert service.layers.layers[1].pan == -0.5
+        assert client.post("/layer/pan", json={"target": 2, "pan": 3}).status_code == 422
+        assert client.post("/layer/volume", json={"target": 99, "volume": 1}).status_code == 400

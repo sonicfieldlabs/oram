@@ -1,11 +1,18 @@
 """oram.agent.llm_adapter — LLM fallback via CLI providers.
 
-uses locally available CLI tools (codex, opencode, or similar)
-that are already authenticated on the system. no API keys needed.
+uses locally available CLI tools that are already authenticated on the
+system. no API keys needed.
+
+ORAM_LLM_BACKEND selects the tool:
+- "codex": `codex exec --sandbox read-only`.
+- "opencode": `opencode run`. opencode has no read-only sandbox flag, so it is
+  only used when named explicitly — never picked up just because it is on PATH.
 
 SAFETY:
 - user transcript is length-capped and sanitized before embedding in prompt.
 - '--' prefixed strings at the start of text are stripped.
+- the CLI runs in an empty temporary working directory, so it never starts
+  inside the user's project or session folders.
 - JSON extraction uses brace-balanced scanning, not greedy regex.
 """
 
@@ -15,6 +22,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 
 from oram.command.schemas import VALID_EFFECTS, OramAction, UnknownAction
 
@@ -62,11 +70,14 @@ Allowed actions and their schemas:
   character(soft/warm/fuzz), bits(2-16), downsample(1-64),
   slice_ms(20-500), repeats(2-16), prob(0.0-1.0), target_db(-24-0),
   density(0.0-1.0), grain_size_ms(10-500), jitter(0.0-1.0)
-- {"action":"remove_effect","target":1,"effect":"last"}  (undo the last effect)
+- {"action":"remove_effect","target":1,"effect":"last"}  (remove the last effect on one layer)
+- {"action":"undo"}  (undo the last change to the session)
+- {"action":"redo"}
 - {"action":"generate_layer","prompt":"...","duration":16}
   The prompt MUST describe a sound effect, texture, or music — NEVER speech or voice.
 - {"action":"analyze_mix"}
 - {"action":"save_session"}
+- {"action":"open_session","name":"oram_0003"}  (name "latest" for the newest)
 - {"action":"export_mix"}
 - {"action":"set_mode","mode":"loop"}  (listen/record/loop/shape/summon/sleep)
 - {"action":"quit"}
@@ -116,16 +127,32 @@ def _extract_json(blob: str) -> str | None:
 class LLMCliAdapter:
     """LLM fallback using CLI tools already available on the system."""
 
-    def __init__(self):
-        # detect available CLI tool
+    def __init__(self, backend: str = "codex"):
+        self._backend = (backend or "codex").strip().lower()
         self._cli_tool = self._detect_tool()
 
     def _detect_tool(self) -> str | None:
-        """detect which CLI LLM tool is available."""
-        for tool in ["codex", "opencode"]:
-            if shutil.which(tool):
-                return tool
-        return None
+        """return the CLI tool to use, or None when it is not installed.
+
+        opencode runs unsandboxed, so it is used only when explicitly chosen.
+        """
+        tool = "opencode" if self._backend == "opencode" else "codex"
+        return tool if shutil.which(tool) else None
+
+    def _command(self, prompt: str) -> list[str]:
+        if self._cli_tool == "codex":
+            return ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt]
+        return [str(self._cli_tool), "run", prompt]
+
+    def _run(self, prompt: str, timeout: float) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory(prefix="oram-llm-") as workdir:
+            return subprocess.run(
+                self._command(prompt),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=workdir,
+            )
 
     @property
     def is_available(self) -> bool:
@@ -149,13 +176,7 @@ class LLMCliAdapter:
         )
 
         try:
-            result = subprocess.run(
-                ([self._cli_tool, "exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt]
-                 if self._cli_tool == "codex" else [self._cli_tool, "run", prompt]),
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            result = self._run(prompt, timeout=15)
 
             if result.returncode != 0:
                 return UnknownAction(reason=f"LLM process exited {result.returncode}")
@@ -194,12 +215,9 @@ class LLMCliAdapter:
             prompt = prompt[:_MAX_PROMPT_LEN * 2]
 
         try:
-            result = subprocess.run(
-                [self._cli_tool, "--quiet", "-p", prompt],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            # same invocation as parse(): the previous `--quiet -p` flags are
+            # not valid for codex or opencode, so completions always failed
+            result = self._run(prompt, timeout=30)
 
             if result.returncode != 0:
                 return None

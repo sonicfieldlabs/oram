@@ -26,7 +26,7 @@ final class ORAMUpdateChecker: ObservableObject {
     private let releasesPage = URL(string: "https://github.com/sonicfieldlabs/oram/releases")!
 
     var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.3"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
 
     private struct GitHubAsset: Decodable {
@@ -69,8 +69,9 @@ final class ORAMUpdateChecker: ObservableObject {
             let decoded = try JSONDecoder().decode(GitHubRelease.self, from: data)
             let version = decoded.tag_name.replacingOccurrences(of: "^v", with: "", options: .regularExpression)
             let assets = decoded.assets ?? []
-            let preferred = assets.first(where: { $0.name.hasSuffix(".app.zip") })
-                ?? assets.first(where: { $0.name.hasSuffix(".dmg") })
+            let preferredName = Self.preferredAssetName(
+                among: assets.map(\.name), architecture: Self.hostArchitecture())
+            let preferred = assets.first(where: { $0.name == preferredName })
             let sums = assets.first(where: { $0.name == "SHA256SUMS" })
             let info = ORAMReleaseInfo(
                 tag: decoded.tag_name,
@@ -91,6 +92,9 @@ final class ORAMUpdateChecker: ObservableObject {
                 let alert = NSAlert()
                 alert.messageText = newer ? "ORAM \(version) is available" : "ORAM is up to date"
                 alert.informativeText = statusMessage
+                if newer && info.assetURL == nil {
+                    alert.informativeText += "\n\nThis release has no download for this Mac (\(Self.hostArchitecture()))."
+                }
                 if newer {
                     alert.addButton(withTitle: info.assetURL != nil ? "Download & Verify" : "Open Release Page")
                     alert.addButton(withTitle: "Later")
@@ -112,7 +116,7 @@ final class ORAMUpdateChecker: ObservableObject {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
                 alert.messageText = "Could not check for updates"
-                alert.informativeText = "\(error.localizedDescription)\n\nYou can also run: sfl-update update oram"
+                alert.informativeText = error.localizedDescription
                 alert.addButton(withTitle: "Open Releases")
                 alert.addButton(withTitle: "OK")
                 if alert.runModal() == .alertFirstButtonReturn {
@@ -139,25 +143,63 @@ final class ORAMUpdateChecker: ObservableObject {
             try? FileManager.default.removeItem(at: dest)
             try FileManager.default.moveItem(at: tmpURL, to: dest)
 
-            if let sumsURL = rel.sha256URL {
-                let (sumsData, _) = try await URLSession.shared.data(from: sumsURL)
-                if let sumsText = String(data: sumsData, encoding: .utf8),
-                   let expected = Self.extractExpectedSHA256(for: name, from: sumsText) {
-                    let fileData = try Data(contentsOf: dest)
-                    let actual = SHA256.hash(data: fileData).map { String(format: "%02x", $0) }.joined()
-                    if actual.lowercased() != expected.lowercased() {
-                        try? FileManager.default.removeItem(at: dest)
-                        throw NSError(domain: "ORAMUpdater", code: 1, userInfo: [
-                            NSLocalizedDescriptionKey: "SHA-256 verification failed for \(name)"
-                        ])
-                    }
+            // fail closed: a download is only kept when SHA256SUMS lists it
+            // and the digest matches
+            do {
+                guard let sumsURL = rel.sha256URL else {
+                    throw Self.verificationError("the release has no SHA256SUMS file")
                 }
+                let (sumsData, sumsResponse) = try await URLSession.shared.data(from: sumsURL)
+                if let http = sumsResponse as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw Self.verificationError("SHA256SUMS could not be downloaded (HTTP \(http.statusCode))")
+                }
+                guard let sumsText = String(data: sumsData, encoding: .utf8),
+                      let expected = Self.extractExpectedSHA256(for: name, from: sumsText) else {
+                    throw Self.verificationError("SHA256SUMS does not list \(name)")
+                }
+                let fileData = try Data(contentsOf: dest)
+                let actual = SHA256.hash(data: fileData).map { String(format: "%02x", $0) }.joined()
+                guard actual.lowercased() == expected.lowercased() else {
+                    throw Self.verificationError("SHA-256 mismatch for \(name)")
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: dest)
+                throw error
             }
             statusMessage = "Verified & saved to Downloads/\(name)"
             NSWorkspace.shared.activateFileViewerSelecting([dest])
         } catch {
             statusMessage = "Download failed: \(error.localizedDescription)"
         }
+    }
+
+    private static func verificationError(_ reason: String) -> NSError {
+        NSError(domain: "ORAMUpdater", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Could not verify the download: \(reason). It was not kept."
+        ])
+    }
+
+    /// The Mac's hardware architecture ("arm64" or "x86_64"), reporting Apple
+    /// Silicon even when this process runs under Rosetta.
+    static func hostArchitecture() -> String {
+        var isARM: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.optional.arm64", &isARM, &size, nil, 0) == 0, isARM == 1 {
+            return "arm64"
+        }
+        return "x86_64"
+    }
+
+    /// Pick the release asset built for `architecture` (or a universal build),
+    /// preferring the zipped app over the disk image. Returns nil when the
+    /// release has no build this Mac can run.
+    static func preferredAssetName(among names: [String], architecture: String) -> String? {
+        func runs(_ name: String) -> Bool {
+            let lowered = name.lowercased()
+            return lowered.contains("-\(architecture)") || lowered.contains("universal")
+        }
+        return names.first(where: { $0.hasSuffix(".app.zip") && runs($0) })
+            ?? names.first(where: { $0.hasSuffix(".dmg") && runs($0) })
     }
 
     static func extractExpectedSHA256(for fileName: String, from manifest: String) -> String? {

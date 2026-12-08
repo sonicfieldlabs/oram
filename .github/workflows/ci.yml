@@ -1,8 +1,12 @@
-# Portable PR checks run once; full platform qualification is deliberate.
+# Portable checks on every PR and on main. macOS Python and the Swift app build
+# run on main (and on a full manual run) to keep macOS minutes low on PRs.
 name: CI
 
 on:
   pull_request:
+    branches:
+    - main
+  push:
     branches:
     - main
   workflow_dispatch:
@@ -79,6 +83,32 @@ jobs:
       - run: uv sync --locked --extra dev
       - run: uv run --locked --extra dev pytest -q
       - run: uv run --locked --extra dev ruff check src tests
+
+  python-macos:
+    if: github.event_name == 'push' || inputs.full
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.14"
+      - run: uv sync --locked --extra dev
+      - run: uv run --locked --extra dev pytest -q
+
+  swift-app:
+    if: github.event_name == 'push' || inputs.full
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - name: Build the macOS app (debug)
+        working-directory: apps/macos
+        run: swift build
 
   dashboard-syntax:
     runs-on: ubuntu-24.04

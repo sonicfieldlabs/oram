@@ -32,7 +32,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             return False
         if not self.sa3_binary().exists():
             self.last_error = (
-                "MLX sa3 binary was not found. Run scripts/install_mlx_provider.sh "
+                "MLX sa3 binary was not found. Run scripts/install_local_engine.sh "
                 "or set GERMINATOR_MLX_REPO_DIR."
             )
             return False

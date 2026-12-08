@@ -4,8 +4,14 @@
 'thinner' -> highpass + slight gain reduction
 'bandpass 800' -> band around a center frequency, optional resonance
 
-without q: 4th-order Butterworth (flat, zero-phase offline).
-with q: RBJ biquad so the cutoff can ring — the resonant sweep sound.
+without q: Butterworth magnitude of the requested order, zero-phase offline.
+  forward-backward filtering squares the response, so a half-order design is
+  run twice: -3 dB at the cutoff and the requested roll-off (24 dB/oct for
+  order 4).
+with q: RBJ biquad run once, so the resonant peak is the designed Q (a
+  forward-backward pass would double it in dB). the filter is primed with the
+  loop's own tail, so the loop seam stays continuous and there is no
+  start-up thump.
 """
 
 from __future__ import annotations
@@ -16,23 +22,67 @@ from scipy.signal import butter, sosfilt, sosfiltfilt
 from oram.dsp.safety import sanitize_signal
 
 
-def _filter_channel(sos: np.ndarray, channel: np.ndarray) -> np.ndarray:
-    """Apply an offline SOS filter without zero-state startup thumps."""
-    if channel.shape[0] < max(16, sos.shape[0] * 9):
-        return sosfilt(sos, channel).astype(np.float32)
-    try:
-        return sosfiltfilt(sos, channel).astype(np.float32)
-    except ValueError:
-        return sosfilt(sos, channel).astype(np.float32)
+def _zero_phase_channel(sos_half: np.ndarray, sos_full: np.ndarray, channel: np.ndarray) -> np.ndarray:
+    """forward-backward with the half-order design; single pass of the full
+    design when the signal is too short for filtfilt padding."""
+    if channel.shape[0] >= max(16, sos_half.shape[0] * 9):
+        try:
+            return sosfiltfilt(sos_half, channel).astype(np.float32)
+        except ValueError:
+            pass
+    return sosfilt(sos_full, channel).astype(np.float32)
 
 
-def _apply_sos(buffer: np.ndarray, sos: np.ndarray, gain: float = 1.0) -> np.ndarray:
+def _looped_channel(sos: np.ndarray, channel: np.ndarray, prime: int) -> np.ndarray:
+    """single causal pass, primed with the end of the loop.
+
+    running the filter over the loop's tail first puts it in the state it
+    would have after the previous loop pass, so sample 0 continues sample -1.
+    """
+    prime = min(prime, channel.shape[0])
+    if prime <= 0:
+        return sosfilt(sos, channel).astype(np.float32)
+    primed = np.concatenate((channel[-prime:], channel))
+    return sosfilt(sos, primed)[prime:].astype(np.float32)
+
+
+def _apply_per_channel(buffer: np.ndarray, fn, gain: float = 1.0) -> np.ndarray:
     if buffer.ndim == 1:
-        return sanitize_signal(_filter_channel(sos, buffer) * gain, peak=1.0)
+        return sanitize_signal(fn(buffer) * gain, peak=1.0)
     result = np.zeros_like(buffer)
     for ch in range(buffer.shape[1]):
-        result[:, ch] = (_filter_channel(sos, buffer[:, ch]) * gain).astype(np.float32)
+        result[:, ch] = (fn(buffer[:, ch]) * gain).astype(np.float32)
     return sanitize_signal(result, peak=1.0)
+
+
+def _forward_backward_cutoff(cutoff_norm: float, half_order: int, btype: str) -> float:
+    """design cutoff for a half-order filter run forward and backward.
+
+    each pass is -3 dB at its own cutoff, so two passes would be -6 dB. move
+    the design cutoff (in the bilinear-prewarped domain) so the combined
+    response is -3 dB at the requested frequency.
+    """
+    omega = np.tan(np.pi * cutoff_norm / 2.0)
+    k = (np.sqrt(2.0) - 1.0) ** (1.0 / (2.0 * half_order))
+    omega = omega / k if btype == "low" else omega * k
+    return float(np.clip(2.0 * np.arctan(omega) / np.pi, 0.001, 0.99))
+
+
+def _apply_butterworth(buffer: np.ndarray, order: int, cutoff_norm: float, btype: str,
+                       gain: float = 1.0) -> np.ndarray:
+    half_order = max(1, order // 2)
+    half = butter(half_order, _forward_backward_cutoff(cutoff_norm, half_order, btype), btype=btype,
+                  output="sos")
+    full = butter(max(1, order), cutoff_norm, btype=btype, output="sos")
+    return _apply_per_channel(buffer, lambda ch: _zero_phase_channel(half, full, ch), gain)
+
+
+def _apply_resonant(buffer: np.ndarray, sos: np.ndarray, freq_hz: float, q: float, sample_rate: int,
+                    gain: float = 1.0) -> np.ndarray:
+    # long enough for the resonance to ring out (~ 8 time constants of Q/(pi f))
+    ring = int(8 * max(q, 0.5) * sample_rate / (np.pi * max(freq_hz, 10.0)))
+    prime = int(min(max(ring, 2048), sample_rate * 2))
+    return _apply_per_channel(buffer, lambda ch: _looped_channel(sos, ch, prime), gain)
 
 
 def _rbj_sos(kind: str, freq_hz: float, q: float, sample_rate: int) -> np.ndarray:
@@ -73,12 +123,11 @@ def lowpass(
     pass q for a resonant biquad instead of the flat Butterworth.
     """
     if q is not None:
-        return _apply_sos(buffer, _rbj_sos("low", cutoff_hz, q, sample_rate))
+        return _apply_resonant(buffer, _rbj_sos("low", cutoff_hz, q, sample_rate), cutoff_hz, q, sample_rate)
 
     nyquist = sample_rate / 2
     cutoff_norm = max(0.001, min(cutoff_hz / nyquist, 0.99))
-    sos = butter(order, cutoff_norm, btype="low", output="sos")
-    return _apply_sos(buffer, sos)
+    return _apply_butterworth(buffer, order, cutoff_norm, "low")
 
 
 def highpass(
@@ -91,12 +140,12 @@ def highpass(
 ) -> np.ndarray:
     """apply a highpass filter. makes things 'thinner'."""
     if q is not None:
-        return _apply_sos(buffer, _rbj_sos("high", cutoff_hz, q, sample_rate), gain_reduction)
+        return _apply_resonant(buffer, _rbj_sos("high", cutoff_hz, q, sample_rate), cutoff_hz, q, sample_rate,
+                               gain_reduction)
 
     nyquist = sample_rate / 2
     cutoff_norm = max(0.001, min(cutoff_hz / nyquist, 0.99))
-    sos = butter(order, cutoff_norm, btype="high", output="sos")
-    return _apply_sos(buffer, sos, gain_reduction)
+    return _apply_butterworth(buffer, order, cutoff_norm, "high", gain_reduction)
 
 
 def bandpass(
@@ -106,4 +155,4 @@ def bandpass(
     sample_rate: int = 44100,
 ) -> np.ndarray:
     """isolate a band around center_hz; higher q = narrower and more vocal."""
-    return _apply_sos(buffer, _rbj_sos("band", center_hz, q, sample_rate))
+    return _apply_resonant(buffer, _rbj_sos("band", center_hz, q, sample_rate), center_hz, q, sample_rate)

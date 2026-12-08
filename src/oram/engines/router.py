@@ -27,6 +27,15 @@ from oram.engines.registry import EngineRegistry
 log = logging.getLogger(__name__)
 
 
+class EngineUnavailableError(RuntimeError):
+    """An explicitly requested engine or provider cannot run right now.
+
+    ORAM never substitutes another engine for an explicit choice: doing so
+    could send a prompt (and source audio) to a cloud provider the user did
+    not pick, or quietly return procedural mock audio.
+    """
+
+
 @dataclass
 class RoutingDecision:
     """transparent engine selection result."""
@@ -80,6 +89,9 @@ class EngineRouter:
         1. explicit engine_id override
         2. explicit provider override
         3. intent-based auto-selection
+
+        explicit choices (1, 2) are never rerouted: if they cannot run,
+        EngineUnavailableError is raised instead.
         """
 
         # 1. explicit engine override
@@ -92,8 +104,7 @@ class EngineRouter:
                     reason=f"user selected engine {request.engine_id}",
                     confidence=1.0,
                 )
-            # engine requested but not available — try alternatives
-            log.warning("requested engine %s not available, routing by intent", request.engine_id)
+            raise EngineUnavailableError(f"requested engine {request.engine_id} is not available")
 
         # 2. explicit provider override
         if request.provider:
@@ -122,16 +133,17 @@ class EngineRouter:
             )
 
         if not adapter.is_available():
-            # try alternatives
+            # try alternatives from the same provider only — never move a
+            # request from a local engine to a cloud one (or between clouds)
             for alt_id in decision.alternatives:
                 alt = self._registry.get(alt_id)
-                if alt and alt.is_available():
+                if alt and alt.spec.provider == adapter.spec.provider and alt.is_available():
                     log.info("falling back to alternative engine: %s", alt_id)
                     adapter = alt
                     break
             else:
-                raise RuntimeError(
-                    f"engine {decision.engine_id} and all alternatives unavailable"
+                raise EngineUnavailableError(
+                    f"engine {decision.engine_id} and all same-provider alternatives unavailable"
                 )
 
         log.info(
@@ -195,8 +207,7 @@ class EngineRouter:
         available = [e for e in engines if self._eligible_for_auto(e) and e.is_available()]
 
         if not available:
-            # fallback to any available engine for this intent
-            return self._route_by_intent(intent)
+            raise EngineUnavailableError(f"no {provider.value} engine is available")
 
         # prefer engines that match the intent
         matching = [e for e in available if e.spec.supports_intent(intent)]

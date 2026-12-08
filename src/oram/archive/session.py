@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime
 from pathlib import Path
 
@@ -18,8 +18,15 @@ from oram.audio.export import export_mix, export_stem
 from oram.audio.layer import LayerManager
 from oram.ears.analyzer import analyze_session
 from oram.ears.report import save_report
-from oram.types import ADSREnvelope, LayerMode, LooperParams, OramSession, SamplerParams, SourceType
+from oram.types import LayerMode, LooperParams, OramSession, SamplerParams, SourceType
 from oram_security import redact_text
+
+
+def _dataclass_from(cls, values):
+    """Build a dataclass from saved values, skipping keys it no longer has."""
+    names = {item.name for item in fields(cls)}
+    return cls(**{key: value for key, value in dict(values or {}).items() if key in names})
+
 
 
 def _next_session_id(session_dir: Path) -> str:
@@ -191,6 +198,155 @@ def refresh_session_folder(folder: Path) -> Path:
         return _refresh_session(folder)
 
 
+MAX_LISTED_SESSIONS = 200
+
+
+def list_sessions(session_dir: Path, limit: int = MAX_LISTED_SESSIONS) -> list[dict]:
+    """Saved sessions in ``session_dir``, newest first.
+
+    Folders without a readable session.json (and hidden staging folders) are
+    skipped.
+    """
+    session_dir = Path(session_dir)
+    if not session_dir.is_dir():
+        return []
+    found = []
+    for folder in session_dir.iterdir():
+        if folder.name.startswith(".") or folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            data = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        layers = data.get("layers") if isinstance(data.get("layers"), list) else []
+        found.append({
+            "name": folder.name,
+            "scene": str(data.get("scene") or folder.name),
+            "date": str(data.get("date") or ""),
+            "sample_rate": data.get("sample_rate"),
+            "layers": len(layers),
+            "duration_seconds": round(max(
+                (float(meta.get("duration_seconds") or 0.0) for meta in layers if isinstance(meta, dict)),
+                default=0.0,
+            ), 3),
+            "path": str(folder),
+            "_mtime": (folder / "session.json").stat().st_mtime,
+        })
+    found.sort(key=lambda item: (item["date"], item["_mtime"]), reverse=True)
+    for item in found:
+        del item["_mtime"]
+    return found[:max(0, int(limit))]
+
+
+def resolve_session_folder(session_dir: Path, name: str) -> Path:
+    """The archive called ``name`` directly inside ``session_dir``.
+
+    ``latest`` (or ``last``) picks the newest one. Anything that would leave
+    the session folder is refused.
+    """
+    session_dir = Path(session_dir)
+    name = (name or "").strip()
+    if name.lower() in ("latest", "last"):
+        sessions = list_sessions(session_dir, limit=1)
+        if not sessions:
+            raise FileNotFoundError("no saved sessions")
+        name = sessions[0]["name"]
+    if not name or name != safe_segment(name, fallback="") or name.startswith("."):
+        raise ValueError("invalid session name")
+    folder = session_dir / name
+    if folder.is_symlink() or not folder.resolve().parent == session_dir.resolve():
+        raise ValueError("invalid session name")
+    if not (folder / "session.json").is_file():
+        raise FileNotFoundError(f"no saved session named {name}")
+    return folder
+
+
+def load_session_folder(folder: Path, manager: LayerManager, *, resample: bool = False) -> dict:
+    """Read an archive's stems and layer settings into ``manager``.
+
+    ``manager`` should be fresh. Stems recorded at a different rate than the
+    manager's are resampled when ``resample`` is set and refused otherwise.
+    Returns the archive's session metadata (``session``, ``scene``, ``bpm``,
+    ``date``, ``sample_rate``, ``layers``).
+    """
+    folder = Path(folder)
+    session_json = folder / "session.json"
+    if not session_json.exists():
+        raise FileNotFoundError(f"missing session.json: {session_json}")
+
+    data = json.loads(session_json.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("invalid session.json")
+    sample_rate = int(manager.sample_rate)
+    stems_dir = folder / "stems"
+    loaded = 0
+    for meta in data.get("layers") or []:
+        slot_number = meta.get("id")
+        if not isinstance(slot_number, int) or not 1 <= slot_number <= len(manager.layers):
+            raise ValueError("invalid archive layer slot")
+
+        # locate this layer's stem: recorded filename first, then the
+        # current naming scheme, then the legacy layer_N pattern
+        candidates = []
+        if meta.get("stem"):
+            candidates.append(stems_dir / str(meta["stem"]))
+        if meta.get("name"):
+            candidates.append(
+                stems_dir / f"{safe_segment(str(meta['name']), fallback=f'layer_{slot_number}')}.wav"
+            )
+        candidates.append(stems_dir / f"layer_{slot_number}.wav")
+        stem = candidates[0] if meta.get("stem") else next((c for c in candidates if c.exists()), None)
+        if stem is None or not stem.is_file():
+            raise FileNotFoundError(f"missing stem for layer {slot_number}")
+        if not stem.resolve().is_relative_to(folder.resolve() / "stems"):
+            raise ValueError("stem outside archive")
+
+        audio, sr = sf.read(str(stem), dtype="float32", always_2d=True)
+        if int(sr) != sample_rate:
+            if not resample:
+                raise ValueError(f"stem sample rate mismatch: {stem}")
+            from oram.audio.resample import ensure_stereo_float32
+
+            audio = ensure_stereo_float32(audio, int(sr), sample_rate, normalize_peak=False)
+        layer = manager.layers[slot_number - 1]
+        manager.assign_buffer(layer, audio)
+        if meta.get("name"):
+            layer.name = str(meta["name"])
+        playback = meta.get("playback", {})
+        layer.id = meta.get("layer_id", layer.id)
+        for key in ("volume", "pan", "solo", "speed", "reverse"):
+            if key in playback:
+                setattr(layer, key, playback[key])
+        layer.layer_mode = LayerMode(playback.get("layer_mode", layer.layer_mode.value))
+        layer.looper = _dataclass_from(LooperParams, playback.get("looper", {}))
+        # older sessions also carry sampler fields ORAM never used
+        # (mode, adsr, polyphony...): ignore unknown keys
+        layer.sampler = _dataclass_from(SamplerParams, playback.get("sampler", {}))
+        layer.muted = bool(meta.get("muted", False))
+        layer.effects_applied = list(meta.get("effects", []))
+        # restore source type from stored metadata
+        st = meta.get("source_type", "recorded")
+        try:
+            layer.source_type = SourceType(st)
+        except ValueError:
+            layer.source_type = SourceType.RECORDED
+        layer.is_generated = layer.source_type == SourceType.GENERATED
+        layer.parent_layer_id = meta.get("parent_layer_id")
+        layer.generation_depth = int(meta.get("generation_depth", 0))
+        layer.generation_prompt = meta.get("generation_prompt")
+        loaded += 1
+    return {
+        "session": data.get("session") or folder.name,
+        "scene": data.get("scene") or folder.name,
+        "bpm": data.get("bpm"),
+        "date": data.get("date"),
+        "sample_rate": int(data.get("sample_rate") or sample_rate),
+        "layers": loaded,
+    }
+
+
 def _refresh_session(folder: Path) -> Path:
     """rebuild derived files for an existing session archive.
 
@@ -204,68 +360,16 @@ def _refresh_session(folder: Path) -> Path:
 
     data = json.loads(session_json.read_text(encoding="utf-8"))
     sample_rate = int(data.get("sample_rate") or 44100)
-    session = OramSession(
-        id=data.get("session") or folder.name,
-        scene=data.get("scene") or folder.name,
-        sample_rate=sample_rate,
-        bpm=data.get("bpm"),
-    )
-
     manager = LayerManager(sample_rate=sample_rate, channels=2)
-
-    stems_dir = folder / "stems"
-    if data.get("date"):
-        session.created_at = datetime.fromisoformat(data["date"])
-    if data.get("layers"):
-        for meta in data.get("layers", []):
-            slot_number = meta.get("id")
-            if not isinstance(slot_number, int) or not 1 <= slot_number <= len(manager.layers):
-                raise ValueError("invalid archive layer slot")
-
-            # locate this layer's stem: recorded filename first, then the
-            # current naming scheme, then the legacy layer_N pattern
-            candidates = []
-            if meta.get("stem"):
-                candidates.append(stems_dir / str(meta["stem"]))
-            if meta.get("name"):
-                candidates.append(
-                    stems_dir / f"{safe_segment(str(meta['name']), fallback=f'layer_{slot_number}')}.wav"
-                )
-            candidates.append(stems_dir / f"layer_{slot_number}.wav")
-            stem = candidates[0] if meta.get("stem") else next((c for c in candidates if c.exists()), None)
-            if stem is None or not stem.is_file():
-                raise FileNotFoundError(f"missing stem for layer {slot_number}")
-            if not stem.resolve().is_relative_to(folder.resolve() / "stems"):
-                raise ValueError("stem outside archive")
-
-            audio, sr = sf.read(str(stem), dtype="float32", always_2d=True)
-            if int(sr) != sample_rate:
-                raise ValueError(f"stem sample rate mismatch: {stem}")
-            layer = manager.layers[slot_number - 1]
-            manager.assign_buffer(layer, audio)
-            if meta.get("name"):
-                layer.name = str(meta["name"])
-            playback = meta.get("playback", {})
-            layer.id = meta.get("layer_id", layer.id)
-            for key in ("volume", "pan", "solo", "speed", "reverse"):
-                if key in playback:
-                    setattr(layer, key, playback[key])
-            layer.layer_mode = LayerMode(playback.get("layer_mode", layer.layer_mode.value))
-            layer.looper = LooperParams(**playback.get("looper", {}))
-            sampler = dict(playback.get("sampler", {}))
-            layer.sampler = SamplerParams(adsr=ADSREnvelope(**sampler.pop("adsr", {})), **sampler)
-            layer.muted = bool(meta.get("muted", False))
-            layer.effects_applied = list(meta.get("effects", []))
-            # restore source type from stored metadata
-            st = meta.get("source_type", "recorded")
-            try:
-                layer.source_type = SourceType(st)
-            except ValueError:
-                layer.source_type = SourceType.RECORDED
-            layer.is_generated = layer.source_type == SourceType.GENERATED
-            layer.parent_layer_id = meta.get("parent_layer_id")
-            layer.generation_depth = int(meta.get("generation_depth", 0))
-            layer.generation_prompt = meta.get("generation_prompt")
+    meta = load_session_folder(folder, manager)
+    session = OramSession(
+        id=meta["session"],
+        scene=meta["scene"],
+        sample_rate=sample_rate,
+        bpm=meta["bpm"],
+    )
+    if meta["date"]:
+        session.created_at = datetime.fromisoformat(meta["date"])
 
     session.layers = manager.layers
     with tempfile.TemporaryDirectory(dir=folder) as scratch:

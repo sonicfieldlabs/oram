@@ -1,6 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(ORAM_PLUGIN VERSION 0.4.3)
+# the release version lives in the repository's pyproject.toml only
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../../pyproject.toml" ORAM_VERSION_LINE
+     REGEX "^version = \"[0-9]+\\.[0-9]+\\.[0-9]+\"" LIMIT_COUNT 1)
+string(REGEX REPLACE "^version = \"([0-9.]+)\".*" "\\1" ORAM_VERSION "${ORAM_VERSION_LINE}")
+if (NOT ORAM_VERSION)
+    message(FATAL_ERROR "could not read the ORAM version from pyproject.toml")
+endif()
+
+project(ORAM_PLUGIN VERSION ${ORAM_VERSION})
 
 if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
     add_subdirectory(JUCE)
@@ -58,9 +66,20 @@ if (ORAM_BUILD_TESTS)
     enable_testing()
     add_executable(ORAMCoreTests Tests/CoreTests.cpp Source/OramAudioCore.cpp)
     target_compile_features(ORAMCoreTests PRIVATE cxx_std_17)
-    target_compile_definitions(ORAMCoreTests PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0)
+    # ORAM_LOCK_AUDIT instruments every audio-lock critical section (hold time and
+    # heap activity) so the tests can prove nothing allocates under that lock.
+    target_compile_definitions(ORAMCoreTests PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 ORAM_LOCK_AUDIT=1)
     target_link_libraries(ORAMCoreTests PRIVATE juce::juce_audio_basics)
     add_test(NAME native_audio_core COMMAND ORAMCoreTests)
+
+    # Drives the real OramAudioProcessor (undo/redo, host state) from the
+    # plugin's shared-code library, without loading a plugin format.
+    add_executable(ORAMProcessorTests Tests/ProcessorTests.cpp)
+    target_compile_features(ORAMProcessorTests PRIVATE cxx_std_17)
+    target_include_directories(ORAMProcessorTests PRIVATE $<TARGET_PROPERTY:ORAMPlugin,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(ORAMProcessorTests PRIVATE $<TARGET_PROPERTY:ORAMPlugin,COMPILE_DEFINITIONS>)
+    target_link_libraries(ORAMProcessorTests PRIVATE ORAMPlugin)
+    add_test(NAME plugin_processor COMMAND ORAMProcessorTests)
     if (APPLE)
         add_executable(ORAMAUSmoke Tests/AudioUnitSmoke.cpp)
         target_compile_features(ORAMAUSmoke PRIVATE cxx_std_17)

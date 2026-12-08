@@ -22,7 +22,7 @@ struct WelcomeView: View {
                 GridRow {
                     WelcomeStatus(label: "Sample Rate", value: "\(store.state?.sampleRate ?? 44100) Hz")
                     WelcomeStatus(label: "Layers", value: "\(store.state?.layers.count ?? 4)")
-                    WelcomeStatus(label: "Sounds", value: "\(store.sounds.count)")
+                    WelcomeStatus(label: "Sounds", value: "\(store.soundsTotal)")
                 }
             }
 

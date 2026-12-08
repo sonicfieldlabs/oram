@@ -32,7 +32,9 @@ src/output/
 src/oram_sa3_server/output/
 src/oram_sa3_server/vendor/
 
-# macOS app build artifacts
+# build artifacts
+/dist/
+/build/
 apps/macos/.build/
 apps/macos/dist/
 plugins/oram-plugin/JUCE/

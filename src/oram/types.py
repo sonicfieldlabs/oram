@@ -83,16 +83,6 @@ class GenerationEngine(str, Enum):
 
 
 @dataclass
-class ADSREnvelope:
-    """attack-decay-sustain-release envelope for sampler."""
-
-    attack: float = 0.01
-    decay: float = 0.1
-    sustain: float = 0.8
-    release: float = 0.3
-
-
-@dataclass
 class LooperParams:
     """per-layer looper parameters."""
 
@@ -112,16 +102,11 @@ class LooperParams:
 class SamplerParams:
     """per-layer sampler parameters."""
 
-    root_note: int = 60  # MIDI note C3
-    mode: str = "one_shot"  # one_shot / gate / loop
-    adsr: ADSREnvelope = field(default_factory=ADSREnvelope)
     start_point: int = 0
     end_point: int = 0  # 0 means end of buffer
     reverse: bool = False
     transpose: int = 0
     fine_tune: float = 0.0
-    polyphony: int = 4
-    velocity_sensitivity: bool = True
 
 
 @dataclass
@@ -200,6 +185,11 @@ class Layer:
         # int(playhead) stays the public integer view; the mixer resyncs
         # _phase whenever control code rewrites playhead directly.
         object.__setattr__(self, "_phase", 0.0)
+        # (source buffer, speed key, band-limited copy) read by the mixer above
+        # unity speed; built off the audio thread, never serialized
+        object.__setattr__(self, "_aa_cache", None)
+        # one-shot crossfade from the previous buffer after a swap (mixer-owned)
+        object.__setattr__(self, "_swap_fade", None)
 
     @property
     def is_empty(self) -> bool:

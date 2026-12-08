@@ -51,8 +51,13 @@ memory stores.
   bearer tokens, dashboard tokens, and provider token names before writing logs.
 - API key appears in archives: session JSON, command logs, listening reports,
   and generated library metadata store prompts and provider names but not keys.
-- Browser or website controls the daemon: daemon binds to `127.0.0.1` by default
-  and supports a local bearer token for mutation endpoints.
+- Browser or website controls the daemon: daemon binds to `127.0.0.1` by default,
+  requires its per-run bearer token on every route except `/health`, and rejects
+  non-loopback `Host` and `Origin` headers (DNS rebinding), including on the
+  WebSocket. The dashboard applies the same `Host` check unless LAN mode (which
+  requires a token) is on.
+- Deleted key keeps working: deleting a key in the app also calls the daemon's
+  `/credentials/delete`, which clears it from every store the daemon reads.
 - LAN exposure: dashboard LAN mode requires an explicit token. Daemon LAN mode
   is not a default path.
 - Packaged artifact leaks local secrets: build scripts and release checklists

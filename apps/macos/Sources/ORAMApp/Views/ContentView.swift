@@ -244,11 +244,10 @@ struct ContentView: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 10) {
-                MeterDots(
+                LiveMeterDots(
+                    meters: store.meters,
                     theme: lightTheme,
-                    running: store.state?.audioRunning == true,
-                    inputLevel: store.state?.inputLevel ?? 0,
-                    outputLevel: store.state?.outputLevel ?? 0
+                    running: store.state?.audioRunning == true
                 )
                     .onHoverHint("in / out level", $hint)
 
@@ -308,7 +307,7 @@ struct ContentView: View {
 
     private var masterRecordHint: String {
         if store.state?.masterRecording == true {
-            return String(format: "stop master recording — %.1fs captured", store.state?.masterRecordingSeconds ?? 0)
+            return String(format: "stop master recording — %.1fs captured", store.meters.masterRecordingSeconds)
         }
         return "record master output — click to start a custom-length capture"
     }
@@ -346,6 +345,11 @@ struct ContentView: View {
                     systemLabel: "system output",
                     theme: lightTheme
                 )
+                Button("rescan") {
+                    Task { await store.rescanDevices() }
+                }
+                .buttonStyle(ApplyButtonStyle(theme: lightTheme))
+                .onHoverHint("re-read audio hardware (also automatic when a device is plugged in or out)", $hint)
                 Spacer(minLength: 0)
             }
 
@@ -416,6 +420,10 @@ struct ContentView: View {
                 .disabled(runtimeMode == "local")
                 .opacity(runtimeMode == "local" ? 0.58 : 1)
                 SettingBlock(title: "library", value: store.state?.libraryDir ?? "ORAM Library", theme: lightTheme)
+                SessionMenu(sessions: store.sessions, theme: lightTheme) { name in
+                    Task { await store.openSession(name) }
+                }
+                .onHoverHint("open a saved session — replaces the layers (undo brings them back)", $hint)
                 Spacer(minLength: 0)
             }
 
@@ -489,6 +497,7 @@ struct ContentView: View {
             ForEach(visibleLayers) { layer in
                 DashboardLayerRow(
                     layer: layer,
+                    meters: store.meters,
                     waveform: store.waveforms[layer.slot],
                     selected: layer.slot == store.state?.selectedLayer,
                     theme: lightTheme,
@@ -511,6 +520,9 @@ struct ContentView: View {
                     },
                     onClear: {
                         Task { await store.clearLayer(layer.slot) }
+                    },
+                    onVolumeLive: { value in
+                        store.setVolumeLive(layer: layer.slot, volume: value)
                     },
                     onVolume: { value in
                         Task { await store.setVolume(layer: layer.slot, volume: value) }
@@ -837,6 +849,7 @@ struct ContentView: View {
 
 private struct DashboardLayerRow: View {
     let layer: LayerState
+    let meters: LiveMeters
     let waveform: WaveformPeaks?
     let selected: Bool
     let theme: Bool
@@ -846,6 +859,7 @@ private struct DashboardLayerRow: View {
     let onGenerate: () -> Void
     let onExport: () -> Void
     let onClear: () -> Void
+    let onVolumeLive: (Double) -> Void
     let onVolume: (Double) -> Void
     let onReversePlayback: () -> Void
     let onLoopRegion: (Double, Double, Bool) -> Void
@@ -883,7 +897,7 @@ private struct DashboardLayerRow: View {
                     }
 
                     EffectChips(effects: layer.effects ?? [], theme: theme)
-                    VolumeStrip(value: layer.volume, theme: theme, onCommit: onVolume)
+                    VolumeStrip(value: layer.volume, theme: theme, onChange: onVolumeLive, onCommit: onVolume)
                         .frame(width: 8, height: 58)
                 }
                 .frame(width: 88, alignment: .trailing)
@@ -991,12 +1005,14 @@ private struct DashboardLayerRow: View {
                 }
 
                 if layer.state != "empty" {
-                    Rectangle()
-                        .fill(DashboardTheme.text(theme).opacity(0.62))
-                        .frame(width: 1.4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .offset(x: geo.size.width * CGFloat(visualPlayheadPct / 100))
-                        .allowsHitTesting(false)
+                    PlayheadLine(
+                        meters: meters,
+                        slot: layer.slot,
+                        reversed: layer.playbackReverse == true,
+                        loopRange: persistedLoopRange,
+                        width: geo.size.width,
+                        theme: theme
+                    )
                 }
             }
             .contentShape(Rectangle())
@@ -1068,15 +1084,6 @@ private struct DashboardLayerRow: View {
     private var fadeOutHandlePct: Double {
         guard let range = persistedLoopRange else { return 100 }
         return max(range.start, range.end - currentFadeOutPct)
-    }
-
-    private var visualPlayheadPct: Double {
-        let raw = min(max(layer.playheadPct ?? 0, 0), 100)
-        guard layer.playbackReverse == true else { return raw }
-        if let range = persistedLoopRange {
-            return min(max(range.start + range.end - raw, range.start), range.end)
-        }
-        return 100 - raw
     }
 
     private func fadeGesture(kind: FadeHandle.Kind, width: CGFloat) -> some Gesture {
@@ -1565,6 +1572,49 @@ private struct SettingBlock: View {
     }
 }
 
+private struct SessionMenu: View {
+    let sessions: [SavedSession]
+    let theme: Bool
+    let open: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("open session")
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .tracking(1)
+                .textCase(.uppercase)
+                .foregroundStyle(DashboardTheme.dim(theme))
+            Menu {
+                if sessions.isEmpty {
+                    Text("no saved sessions")
+                }
+                ForEach(sessions) { session in
+                    Button(label(for: session)) { open(session.name) }
+                }
+            } label: {
+                Text(sessions.isEmpty ? "none saved" : "\(sessions.count) saved")
+                    .font(.system(size: 11, design: .monospaced))
+            }
+            .menuStyle(.borderlessButton)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DashboardTheme.inset(theme), in: RoundedRectangle(cornerRadius: 4))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(DashboardTheme.border(theme), lineWidth: 1)
+            )
+        }
+        .frame(minWidth: 110)
+    }
+
+    private func label(for session: SavedSession) -> String {
+        let scene = session.scene == session.name ? "" : " · \(session.scene)"
+        let day = session.date.prefix(16).replacingOccurrences(of: "T", with: " ")
+        return "\(session.name)\(scene) — \(session.layers) layers — \(day)"
+    }
+}
+
 private struct SettingMenu: View {
     let title: String
     @Binding var selection: Int
@@ -1957,6 +2007,47 @@ private struct ApplyButtonStyle: ButtonStyle {
     }
 }
 
+/// The moving playhead of one layer. It observes the live meters on its own so
+/// the rest of the layer row is not redrawn 12 times a second.
+private struct PlayheadLine: View {
+    @ObservedObject var meters: LiveMeters
+    let slot: Int
+    let reversed: Bool
+    let loopRange: (start: Double, end: Double)?
+    let width: CGFloat
+    let theme: Bool
+
+    var body: some View {
+        Rectangle()
+            .fill(DashboardTheme.text(theme).opacity(0.62))
+            .frame(width: 1.4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .offset(x: width * CGFloat(visualPct / 100))
+            .allowsHitTesting(false)
+    }
+
+    private var visualPct: Double {
+        let raw = min(max(meters.playheads[slot] ?? 0, 0), 100)
+        guard reversed else { return raw }
+        if let range = loopRange {
+            return min(max(range.start + range.end - raw, range.start), range.end)
+        }
+        return 100 - raw
+    }
+}
+
+/// Observes the live meters directly, so level changes redraw two dots and
+/// not the whole dashboard.
+private struct LiveMeterDots: View {
+    @ObservedObject var meters: LiveMeters
+    let theme: Bool
+    let running: Bool
+
+    var body: some View {
+        MeterDots(theme: theme, running: running, inputLevel: meters.inputLevel, outputLevel: meters.outputLevel)
+    }
+}
+
 private struct MeterDots: View {
     let theme: Bool
     let running: Bool
@@ -1992,6 +2083,8 @@ private struct MeterDots: View {
 private struct VolumeStrip: View {
     let value: Double
     let theme: Bool
+    /// called while dragging; the store throttles what it sends
+    let onChange: (Double) -> Void
     let onCommit: (Double) -> Void
     @State private var draftValue: Double?
 
@@ -2012,7 +2105,9 @@ private struct VolumeStrip: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
-                        draftValue = valueFor(y: gesture.location.y, height: geo.size.height)
+                        let next = valueFor(y: gesture.location.y, height: geo.size.height)
+                        draftValue = next
+                        onChange(next)
                     }
                     .onEnded { gesture in
                         let next = valueFor(y: gesture.location.y, height: geo.size.height)
@@ -2167,7 +2262,8 @@ private struct CommandPaletteOverlay: View {
         "add distant metallic rain",
         "add low drone",
         "add synthetic forest",
-        "save session"
+        "save session",
+        "open last session"
     ]
 
     var body: some View {

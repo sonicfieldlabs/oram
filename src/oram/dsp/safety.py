@@ -42,9 +42,41 @@ def coerce_audio_buffer(buffer: np.ndarray) -> np.ndarray:
     return sanitize_signal(arr)
 
 
-def _smoothstep(length: int) -> np.ndarray:
+def smoothstep(length: int) -> np.ndarray:
+    """0 → 1 S-curve of *length* samples (zero slope at both ends)."""
     x = np.linspace(0.0, 1.0, length, dtype=np.float32)
     return x * x * (3.0 - 2.0 * x)
+
+
+_smoothstep = smoothstep
+
+
+def join_loop_seam(
+    buffer: np.ndarray,
+    sample_rate: int = 44100,
+    blend_ms: float = 4.0,
+) -> np.ndarray:
+    """Make the loop boundary (last sample → first sample) continuous.
+
+    Instead of fading both ends to silence (which dips the level at every
+    loop pass and compounds with each effect), split the jump between the two
+    sides with short smooth offsets: the tail bends up/down to meet the head
+    halfway. A loop that is already continuous is left untouched, and the
+    length never changes.
+    """
+    arr = coerce_audio_buffer(buffer)
+    length = arr.shape[0]
+    if length < 8 or sample_rate <= 0 or blend_ms <= 0.0:
+        return arr
+    blend = min(max(2, int(sample_rate * blend_ms / 1000.0)), length // 2)
+    jump = arr[0] - arr[-1]  # per channel
+    if not np.any(np.abs(jump) > 1e-6):
+        return arr
+    ramp = smoothstep(blend)[:, np.newaxis]
+    half = (jump * 0.5)[np.newaxis, :]
+    arr[-blend:] += half * ramp           # tail rises/falls toward the midpoint
+    arr[:blend] -= half * (1.0 - ramp)    # head starts at the midpoint
+    return arr
 
 
 def smooth_edges(
@@ -104,6 +136,11 @@ def prepare_dsp_output(
     sample_rate: int = 44100,
     fade_edges: bool = True,
 ) -> np.ndarray:
-    """Final validation pass for buffers returned by offline effects."""
-    arr = smooth_edges(buffer, sample_rate=sample_rate) if fade_edges else coerce_audio_buffer(buffer)
+    """Final validation pass for buffers returned by offline effects.
+
+    fade_edges joins the loop seam (see join_loop_seam) rather than fading
+    the ends to silence; pass False for effects whose edges are the point
+    (fade in/out).
+    """
+    arr = join_loop_seam(buffer, sample_rate=sample_rate) if fade_edges else coerce_audio_buffer(buffer)
     return sanitize_signal(arr)

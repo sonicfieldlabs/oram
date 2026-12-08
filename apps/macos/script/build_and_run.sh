@@ -61,9 +61,6 @@ cp "$REPO_ROOT/LICENSE" "$PYTHON_RESOURCE_DIR/LICENSE"
 if [[ -f "$REPO_ROOT/uv.lock" ]]; then
   cp "$REPO_ROOT/uv.lock" "$PYTHON_RESOURCE_DIR/uv.lock"
 fi
-if [[ -f "$REPO_ROOT/engines.yaml" ]]; then
-  cp "$REPO_ROOT/engines.yaml" "$PYTHON_RESOURCE_DIR/engines.yaml"
-fi
 if [[ -f "$ROOT_DIR/Sources/ORAMApp/Resources/logo-oram.png" ]]; then
   sips -Z 768 "$ROOT_DIR/Sources/ORAMApp/Resources/logo-oram.png" --out "$RESOURCES_DIR/logo-oram.png" >/dev/null
 fi

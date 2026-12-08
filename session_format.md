@@ -27,7 +27,7 @@ oram_sessions/
   "session": "oram_0001",
   "date": "2026-05-14T11:17:00-05:00",
   "scene": "grey_chapel",
-  "sample_rate": 48000,
+  "sample_rate": 44100,
   "bpm": 72,
   "inputs": ["microphone"],
   "layers": [
