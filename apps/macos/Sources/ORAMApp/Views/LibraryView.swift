@@ -2,30 +2,52 @@ import SwiftUI
 
 struct LibraryView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var search = ""
+    @State private var pendingDelete: SoundRecord?
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         HSplitView {
-            List(selection: $store.selectedSoundID) {
-                ForEach(store.sounds) { sound in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(sound.prompt)
-                                .lineLimit(1)
-                            if sound.favorite {
-                                Image(systemName: "star.fill")
-                                    .foregroundStyle(.primary.opacity(0.75))
-                            }
+            VStack(spacing: 0) {
+                TextField("Search prompts, tags, providers", text: $search)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(8)
+                    .onChange(of: search) { value in
+                        // wait for typing to pause before asking the daemon
+                        searchTask?.cancel()
+                        searchTask = Task {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            guard !Task.isCancelled else { return }
+                            await store.searchSounds(value)
                         }
-                        Text("\(sound.provider) / \(sound.model) / \(String(format: "%.1fs", sound.durationSeconds))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
-                    .tag(sound.id)
-                    .onDrag {
-                        let url = URL(fileURLWithPath: sound.path)
-                        return NSItemProvider(contentsOf: url) ?? NSItemProvider(object: sound.path as NSString)
+
+                List(selection: $store.selectedSoundID) {
+                    ForEach(store.sounds) { sound in
+                        row(for: sound)
+                    }
+                    if store.hasMoreSounds {
+                        Button {
+                            Task { await store.loadMoreSounds() }
+                        } label: {
+                            Text("Load more (\(store.sounds.count) of \(store.soundsTotal))")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderless)
+                        .onAppear {
+                            Task { await store.loadMoreSounds() }
+                        }
                     }
                 }
+                .onDeleteCommand {
+                    pendingDelete = store.selectedSound
+                }
+
+                Text(countText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
             }
             .frame(minWidth: 320)
 
@@ -39,12 +61,14 @@ struct LibraryView: View {
                             Label("Reveal", systemImage: "finder")
                         }
                         Button {
-                            Task {
-                                _ = try? await store.client.favorite(soundID: sound.id, favorite: !sound.favorite)
-                                await store.refreshAll()
-                            }
+                            Task { await store.toggleFavorite(soundID: sound.id) }
                         } label: {
                             Label(sound.favorite ? "Unfavorite" : "Favorite", systemImage: sound.favorite ? "star.slash" : "star")
+                        }
+                        Button(role: .destructive) {
+                            pendingDelete = sound
+                        } label: {
+                            Label("Delete", systemImage: "trash")
                         }
                     }
                     Text(sound.tags.joined(separator: ", "))
@@ -65,6 +89,60 @@ struct LibraryView: View {
             }
             .padding(24)
             .frame(minWidth: 420)
+        }
+        .confirmationDialog(
+            "Delete this sound?",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            presenting: pendingDelete
+        ) { sound in
+            Button("Delete", role: .destructive) {
+                Task { await store.deleteSound(soundID: sound.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { sound in
+            Text("“\(sound.prompt)” and its audio file are removed from the ORAM Library. This cannot be undone.")
+        }
+        .onAppear {
+            search = store.soundsQuery
+        }
+    }
+
+    private var countText: String {
+        if store.soundsQuery.isEmpty {
+            return "\(store.soundsTotal) sounds"
+        }
+        return "\(store.soundsTotal) matching"
+    }
+
+    private func row(for sound: SoundRecord) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(sound.prompt)
+                    .lineLimit(1)
+                if sound.favorite {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(.primary.opacity(0.75))
+                }
+            }
+            Text("\(sound.provider) / \(sound.model) / \(String(format: "%.1fs", sound.durationSeconds))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .tag(sound.id)
+        .onDrag {
+            let url = URL(fileURLWithPath: sound.path)
+            return NSItemProvider(contentsOf: url) ?? NSItemProvider(object: sound.path as NSString)
+        }
+        .contextMenu {
+            Button(sound.favorite ? "Unfavorite" : "Favorite") {
+                Task { await store.toggleFavorite(soundID: sound.id) }
+            }
+            Button("Delete…", role: .destructive) {
+                pendingDelete = sound
+            }
         }
     }
 }

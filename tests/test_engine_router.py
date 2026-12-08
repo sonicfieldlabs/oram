@@ -13,7 +13,7 @@ from oram.engines.capabilities import (
     SonicIntent,
 )
 from oram.engines.registry import EngineRegistry
-from oram.engines.router import EngineRouter, resolve_intent
+from oram.engines.router import EngineRouter, EngineUnavailableError, resolve_intent
 
 # ── fixtures ──
 
@@ -157,8 +157,9 @@ class TestRouting:
         assert decision.engine_id == "test-sfx"
         assert decision.confidence == 1.0
 
-    def test_explicit_engine_unavailable_falls_back(self):
-        """when explicit engine is unavailable, fall back to intent-based routing."""
+    def test_explicit_engine_unavailable_is_not_rerouted(self):
+        """an explicit engine that cannot run raises instead of silently
+        switching to another engine (possibly across local/cloud)."""
         reg = EngineRegistry()
         reg.register(_sfx_engine(available=False))
         reg.register(_local_sfx(available=True))
@@ -168,8 +169,47 @@ class TestRouting:
             intent=SonicIntent.SOUND_EFFECT,
             engine_id="test-sfx",
         )
-        decision = router.route(req)
-        assert decision.engine_id == "local-sfx"
+        with pytest.raises(EngineUnavailableError, match="test-sfx"):
+            router.route(req)
+
+    def test_explicit_local_engine_never_falls_back_to_cloud(self):
+        reg = EngineRegistry()
+        reg.register(_local_sfx(available=False))
+        reg.register(_sfx_engine(available=True))
+        router = EngineRouter(reg)
+        req = GenerationRequest(prompt="test", engine_id="local-sfx")
+        with pytest.raises(EngineUnavailableError):
+            router.execute(req)
+        assert reg.get("test-sfx").call_count == 0
+
+    def test_explicit_provider_unavailable_is_not_rerouted(self):
+        reg = EngineRegistry()
+        reg.register(_sfx_engine(available=False))
+        reg.register(_local_sfx(available=True))
+        router = EngineRouter(reg)
+        req = GenerationRequest(prompt="test", provider=EngineProvider.ELEVENLABS)
+        with pytest.raises(EngineUnavailableError, match="elevenlabs"):
+            router.route(req)
+
+    def test_execute_alternatives_stay_with_same_provider(self):
+        from oram.engines.router import RoutingDecision
+
+        local = _local_sfx(available=False)
+        cloud = _sfx_engine(available=True)
+        reg = EngineRegistry()
+        reg.register(local)
+        reg.register(cloud)
+        router = EngineRouter(reg)
+        decision = RoutingDecision(
+            engine_id="local-sfx",
+            provider="local",
+            reason="test",
+            confidence=1.0,
+            alternatives=["test-sfx"],
+        )
+        with pytest.raises(EngineUnavailableError):
+            router.execute(GenerationRequest(prompt="test"), decision=decision)
+        assert cloud.call_count == 0
 
     def test_intent_voice_routes_to_sfx(self):
         # VOICE now maps to TEXT_TO_SOUND_EFFECT — routes to SFX, not TTS

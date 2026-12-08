@@ -81,7 +81,7 @@ class TestLayerState:
         assert not mgr.layers[0].solo
         assert mgr.layers[1].solo
 
-    def test_clear_and_undo(self):
+    def test_clear(self):
         mgr = LayerManager()
         layer = mgr.layers[0]
         buf = np.random.randn(48000, 2).astype(np.float32)
@@ -90,12 +90,7 @@ class TestLayerState:
         mgr.clear(layer)
         assert layer.state == LayerState.EMPTY
         assert layer.is_empty
-
-        # undo
-        result = mgr.undo_clear(layer)
-        assert result
-        assert layer.state == LayerState.ACTIVE
-        assert not layer.is_empty
+        assert layer.waveform_data == []
 
     def test_overdub(self):
         mgr = LayerManager()

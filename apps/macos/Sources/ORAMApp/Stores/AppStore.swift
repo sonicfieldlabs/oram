@@ -1,5 +1,62 @@
 import Foundation
 
+/// Values that change on almost every state frame. Kept out of `AppStore.state`
+/// so the main views only re-render when something structural changes; the
+/// small views that draw meters and playheads observe this object instead.
+@MainActor
+final class LiveMeters: ObservableObject {
+    @Published private(set) var inputLevel = 0.0
+    @Published private(set) var outputLevel = 0.0
+    @Published private(set) var masterRecordingSeconds = 0.0
+    @Published private(set) var playheads: [Int: Double] = [:]
+
+    func update(from state: EngineState) {
+        let input = state.inputLevel ?? 0
+        let output = state.outputLevel ?? 0
+        let master = state.masterRecordingSeconds ?? 0
+        var heads: [Int: Double] = [:]
+        for layer in state.layers {
+            heads[layer.slot] = layer.playheadPct ?? 0
+        }
+        // @Published fires on every assignment; only assign real changes
+        if input != inputLevel { inputLevel = input }
+        if output != outputLevel { outputLevel = output }
+        if master != masterRecordingSeconds { masterRecordingSeconds = master }
+        if heads != playheads { playheads = heads }
+    }
+}
+
+/// A decoded WebSocket frame plus a fingerprint of everything except meters.
+private struct StateFrame {
+    let state: EngineState
+    let structure: Data
+
+    private static let meterKeys = ["input_level", "output_level", "master_recording_seconds"]
+    private static let layerMeterKeys = ["playhead_pct", "output_level"]
+
+    /// Runs off the main actor: decoding a frame 12 times a second is not UI work.
+    static func decode(_ data: Data) -> StateFrame? {
+        guard let state = try? JSONDecoder().decode(EngineState.self, from: data) else { return nil }
+        guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return StateFrame(state: state, structure: data)
+        }
+        for key in meterKeys {
+            object.removeValue(forKey: key)
+        }
+        if let layers = object["layers"] as? [[String: Any]] {
+            object["layers"] = layers.map { layer in
+                var layer = layer
+                for key in layerMeterKeys {
+                    layer.removeValue(forKey: key)
+                }
+                return layer
+            }
+        }
+        let structure = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? data
+        return StateFrame(state: state, structure: structure)
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var connectionStatus = "starting"
@@ -9,22 +66,41 @@ final class AppStore: ObservableObject {
     @Published var devices: DevicesResponse?
     @Published var credentials: [String: CredentialStatus] = [:]
     @Published var sounds: [SoundRecord] = []
+    @Published var soundsTotal = 0
+    @Published var soundsQuery = ""
+    @Published var sessions: [SavedSession] = []
     @Published var waveforms: [Int: WaveformPeaks] = [:]
     @Published var selectedSoundID: SoundRecord.ID?
     @Published var errorMessage: String?
     @Published var isGenerating = false
 
+    let meters = LiveMeters()
     let client = DaemonClient()
     private let daemonManager = DaemonManager()
     private var retryTask: Task<Void, Never>?
     private var wsTask: URLSessionWebSocketTask?
     private var wsRetryTask: Task<Void, Never>?
+    private var lastFrameAt: Date?
+    private var stateStructure: Data?
     private var waveformCacheKeys: [Int: String] = [:]
     private var waveformFetches: Set<String> = []
     private var isShuttingDown = false
+    private var liveVolumeTasks: [Int: Task<Void, Never>] = [:]
+    private var pendingVolume: [Int: Double] = [:]
+    private var volumeSentAt: [Int: Date] = [:]
+    private var deviceWatcher: DeviceWatcher?
+
+    static let libraryPageSize = 100
+    /// the daemon sends a frame at least every 10 s even when nothing changed
+    private static let frameTimeout: TimeInterval = 12
+    private static let liveVolumeInterval: TimeInterval = 0.06
 
     var selectedSound: SoundRecord? {
         sounds.first { $0.id == selectedSoundID }
+    }
+
+    var hasMoreSounds: Bool {
+        sounds.count < soundsTotal
     }
 
     private var hasBootstrapped = false
@@ -35,28 +111,42 @@ final class AppStore: ObservableObject {
         isShuttingDown = false
         connectionStatus = await daemonManager.launchIfNeeded(client: client)
         await refreshAll()
+        if deviceWatcher == nil {
+            deviceWatcher = DeviceWatcher { [weak self] in
+                Task { await self?.rescanDevices() }
+            }
+        }
     }
 
+    /// Full reload: at launch and when reconnecting. Actions use the targeted
+    /// refreshes below instead.
     func refreshAll() async {
         do {
             _ = try client.loadMetadata()
             health = try await client.health()
             let nextState = try await client.state()
-            state = nextState
+            apply(state: nextState)
             if wsTask == nil { connectWebSocket() }
             if let next = try? await client.providers() { providers = next.engines }
             if let next = try? await client.devices() { devices = next }
             if let next = try? await client.credentialStatus() { credentials = next }
-            if let next = try? await client.sounds() { sounds = next.sounds }
+            await refreshLibrary()
+            await refreshSessions()
             await refreshWaveforms(for: nextState)
             connectionStatus = "connected"
             errorMessage = nil
             retryTask?.cancel()
             retryTask = nil
         } catch {
-            connectionStatus = "offline"
-            errorMessage = error.localizedDescription
-            // L12: Auto-reconnect after 5 seconds on failure
+            if daemonManager.launchedDaemonIsRunning && health == nil {
+                // still installing or starting up: not an error yet
+                connectionStatus = DaemonManager.startingStatus
+                errorMessage = nil
+            } else {
+                connectionStatus = "offline"
+                errorMessage = error.localizedDescription
+            }
+            // Auto-reconnect after 5 seconds on failure
             retryTask?.cancel()
             retryTask = Task {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -65,6 +155,78 @@ final class AppStore: ObservableObject {
             }
         }
     }
+
+    // ── targeted refreshes ──
+
+    /// The WebSocket already pushes every change; poll only when it is quiet.
+    func refreshStateIfStale() async {
+        if let lastFrameAt, Date().timeIntervalSince(lastFrameAt) < Self.frameTimeout {
+            return
+        }
+        if let next = try? await client.state() {
+            apply(state: next)
+            await refreshWaveforms(for: next)
+        }
+    }
+
+    /// Reload the first page of the library (keeps the current search).
+    func refreshLibrary() async {
+        guard let page = try? await client.sounds(offset: 0, limit: Self.libraryPageSize, query: soundsQuery) else {
+            return
+        }
+        sounds = page.sounds
+        soundsTotal = page.total ?? page.sounds.count
+    }
+
+    func loadMoreSounds() async {
+        guard hasMoreSounds else { return }
+        do {
+            let page = try await client.sounds(offset: sounds.count, limit: Self.libraryPageSize, query: soundsQuery)
+            let known = Set(sounds.map(\.id))
+            sounds.append(contentsOf: page.sounds.filter { !known.contains($0.id) })
+            soundsTotal = page.total ?? sounds.count
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func searchSounds(_ query: String) async {
+        soundsQuery = query
+        await refreshLibrary()
+    }
+
+    func refreshSessions() async {
+        if let next = try? await client.sessions() {
+            sessions = next.sessions
+        }
+    }
+
+    private func refreshDevices() async {
+        if let next = try? await client.devices() { devices = next }
+    }
+
+    private func refreshProviders() async {
+        if let next = try? await client.providers() { providers = next.engines }
+        if let next = try? await client.credentialStatus() { credentials = next }
+    }
+
+    /// Run an action, show the daemon's refusal if any, then refresh what it touched.
+    private func perform(
+        library: Bool = false,
+        sessions: Bool = false,
+        _ body: () async throws -> Void
+    ) async {
+        do {
+            try await body()
+            await refreshStateIfStale()
+            if library { await refreshLibrary() }
+            if sessions { await refreshSessions() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // ── generation ──
 
     func generate(prompt: String, duration: Double, provider: String, model: String, tags: [String]) async {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -80,10 +242,9 @@ final class AppStore: ObservableObject {
                 tags: tags
             )
             let response = try await client.generate(payload)
-            if let sound = response.sound {
-                selectedSoundID = sound.id
-            }
-            await refreshAll()
+            handleGenerated(response)
+            await refreshStateIfStale()
+            await refreshLibrary()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -95,181 +256,153 @@ final class AppStore: ObservableObject {
         defer { isGenerating = false }
         do {
             let response = try await client.stableAudioRender(payload)
-            if let sound = response.sound {
-                selectedSoundID = sound.id
-            }
-            await refreshAll()
+            handleGenerated(response)
+            await refreshStateIfStale()
+            await refreshLibrary()
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    func startRecording() async {
-        do {
-            try await client.recordStart()
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
+    private func handleGenerated(_ response: GenerateResponse) {
+        if response.status == "error" {
+            errorMessage = response.message ?? "generation failed"
         }
-    }
-
-    func stopRecording() async {
-        do {
-            try await client.recordStop()
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func toggleMasterRecording() async {
-        do {
-            let action = state?.masterRecording == true ? "stop" : "start"
-            try await client.masterRecord(action: action)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func sendCommand(_ text: String) async {
-        do {
-            try await client.sendCommand(text)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func undo() async {
-        do {
-            try await client.undo()
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func redo() async {
-        do {
-            try await client.redo()
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func clearLayer(_ target: Int) async {
-        do {
-            try await client.clearLayer(target)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func exportLayer(_ target: Int) async {
-        do {
-            try await client.exportLayer(target)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
+        if let sound = response.sound {
+            selectedSoundID = sound.id
         }
     }
 
     func generateFromLayer(_ target: Int, engine: String = "auto") async {
-        do {
-            try await client.generateFromLayer(target, engine: engine)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await perform(library: true) { try await client.generateFromLayer(target, engine: engine) }
+    }
+
+    // ── transport and commands ──
+
+    func startRecording() async {
+        await perform { try await client.recordStart() }
+    }
+
+    func stopRecording() async {
+        await perform { try await client.recordStop() }
+    }
+
+    func toggleMasterRecording() async {
+        let action = state?.masterRecording == true ? "stop" : "start"
+        await perform { try await client.masterRecord(action: action) }
+    }
+
+    func sendCommand(_ text: String) async {
+        // a typed command can generate (library) or save a session
+        await perform(library: true, sessions: true) { try await client.sendCommand(text) }
+    }
+
+    func undo() async {
+        await perform { try await client.undo() }
+    }
+
+    func redo() async {
+        await perform { try await client.redo() }
+    }
+
+    func killAll() async {
+        await perform { try await client.killAll() }
+    }
+
+    // ── layers ──
+
+    func clearLayer(_ target: Int) async {
+        await perform { try await client.clearLayer(target) }
+    }
+
+    func exportLayer(_ target: Int) async {
+        await perform { try await client.exportLayer(target) }
     }
 
     func setLoopRegion(layer target: Int, startPct: Double, endPct: Double, enabled: Bool) async {
-        do {
+        await perform {
             try await client.setLoopRegion(layer: target, startPct: startPct, endPct: endPct, enabled: enabled)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
     func setLoopFades(layer target: Int, fadeInPct: Double, fadeOutPct: Double) async {
-        do {
-            try await client.setLoopFades(layer: target, fadeInPct: fadeInPct, fadeOutPct: fadeOutPct)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await perform { try await client.setLoopFades(layer: target, fadeInPct: fadeInPct, fadeOutPct: fadeOutPct) }
     }
 
     func setInpaintRegions(layer target: Int, regions: [InpaintRegionPayload]) async {
-        do {
-            try await client.setInpaintRegions(layer: target, regions: regions)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await perform { try await client.setInpaintRegions(layer: target, regions: regions) }
     }
 
     func togglePlaybackReverse(layer target: Int, enabled: Bool? = nil) async {
-        do {
-            try await client.setPlaybackReverse(layer: target, enabled: enabled)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
+        await perform { try await client.setPlaybackReverse(layer: target, enabled: enabled) }
+    }
+
+    /// While a fader moves: send at most one update per interval per layer.
+    /// The daemon folds a whole drag into one undo step.
+    func setVolumeLive(layer target: Int, volume: Double) {
+        pendingVolume[target] = volume
+        guard liveVolumeTasks[target] == nil else { return }
+        let elapsed = Date().timeIntervalSince(volumeSentAt[target] ?? .distantPast)
+        let wait = max(0, Self.liveVolumeInterval - elapsed)
+        liveVolumeTasks[target] = Task { [weak self] in
+            if wait > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+            guard let self else { return }
+            if let value = self.pendingVolume.removeValue(forKey: target) {
+                self.volumeSentAt[target] = Date()
+                try? await self.client.setVolume(layer: target, volume: value)
+            }
+            self.liveVolumeTasks[target] = nil
+            if let next = self.pendingVolume[target] {
+                self.setVolumeLive(layer: target, volume: next)
+            }
         }
     }
 
+    /// The fader was released: send the final value after any update in flight.
     func setVolume(layer target: Int, volume: Double) async {
-        do {
-            try await client.setVolume(layer: target, volume: volume)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
+        pendingVolume[target] = nil
+        if let inFlight = liveVolumeTasks[target] {
+            await inFlight.value
         }
+        volumeSentAt[target] = Date()
+        await perform { try await client.setVolume(layer: target, volume: volume) }
     }
 
-    func killAll() async {
-        do {
-            try await client.killAll()
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+    // ── sessions ──
+
+    /// Replace the layers with a saved session (undoable in the daemon).
+    func openSession(_ name: String) async {
+        await perform { _ = try await client.openSession(name: name) }
     }
+
+    // ── settings ──
 
     func shutdown() async {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        deviceWatcher = nil
         retryTask?.cancel()
         retryTask = nil
         wsRetryTask?.cancel()
         wsRetryTask = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
+        // stop the daemon this app launched so loops and the microphone stop
+        // with the app (a daemon started from a terminal is left running)
+        await daemonManager.stop(client: client)
         connectionStatus = "stopped"
     }
 
     func cycleInputMode() async {
         let current = modeKey
         let next = current == "prompt" ? "audio" : (current == "audio" ? "listen" : "prompt")
-        do {
-            try await client.setInputMode(next)
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await perform { try await client.setInputMode(next) }
     }
 
     func toggleAutoListen() async {
-        do {
-            try await client.toggleAutoListen()
-            await refreshAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await perform { try await client.toggleAutoListen() }
     }
 
     func updateAudioSettings(
@@ -280,7 +413,7 @@ final class AppStore: ObservableObject {
         bitDepth: Int? = nil,
         recFormat: String? = nil
     ) async {
-        do {
+        await perform {
             try await client.updateSettings(
                 sampleRate: sampleRate,
                 blockSize: blockSize,
@@ -289,16 +422,31 @@ final class AppStore: ObservableObject {
                 bitDepth: bitDepth,
                 recFormat: recFormat
             )
-            await refreshAll()
+        }
+        await refreshDevices()
+    }
+
+    /// Re-read the audio hardware after a device was plugged in or out.
+    func rescanDevices() async {
+        guard !isShuttingDown, client.isConfigured else { return }
+        do {
+            devices = try await client.rescanDevices()
+            await refreshStateIfStale()
+        } catch DaemonError.refused(let message) {
+            // busy recording: keep the current devices; the user can rescan later
+            errorMessage = message
+            await refreshDevices()
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
+    // ── credentials ──
+
     func testCredential(provider: String) async -> String {
         do {
             let response = try await client.testCredential(provider: provider)
-            await refreshAll()
+            await refreshProviders()
             return response.status
         } catch {
             errorMessage = error.localizedDescription
@@ -311,11 +459,30 @@ final class AppStore: ObservableObject {
     func pushCredential(provider: String, value: String) async -> Bool {
         do {
             try await client.setCredential(provider: provider, value: value)
-            await refreshAll()
+            await refreshProviders()
             return true
         } catch {
             errorMessage = error.localizedDescription
             return false
+        }
+    }
+
+    /// Remove a provider key from the daemon. Returns nil on success, or a
+    /// user-facing reason the daemon still holds the key.
+    func removeCredential(provider: String) async -> String? {
+        do {
+            let response = try await client.deleteCredential(provider: provider)
+            await refreshProviders()
+            if response.status != "ok" {
+                return response.message ?? "the daemon could not delete the key"
+            }
+            if response.configured == true {
+                return "the key is still set in the daemon's environment"
+            }
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            return error.localizedDescription
         }
     }
 
@@ -325,6 +492,8 @@ final class AppStore: ObservableObject {
         }
         return state?.inputMode == "audio" ? "audio" : "prompt"
     }
+
+    // ── library ──
 
     func revealSelectedSound() async {
         guard let selectedSoundID else { return }
@@ -338,11 +507,35 @@ final class AppStore: ObservableObject {
     func toggleFavorite(soundID: String) async {
         guard let sound = sounds.first(where: { $0.id == soundID }) else { return }
         do {
-            _ = try await client.favorite(soundID: soundID, favorite: !sound.favorite)
-            await refreshAll()
+            let updated = try await client.favorite(soundID: soundID, favorite: !sound.favorite)
+            if let index = sounds.firstIndex(where: { $0.id == soundID }) {
+                sounds[index] = updated
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    func deleteSound(soundID: String) async {
+        do {
+            try await client.deleteSound(soundID: soundID)
+            sounds.removeAll { $0.id == soundID }
+            soundsTotal = max(0, soundsTotal - 1)
+            if selectedSoundID == soundID {
+                selectedSoundID = nil
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // ── live state ──
+
+    private func apply(state next: EngineState) {
+        meters.update(from: next)
+        state = next
+        // the next WebSocket frame is compared against this one afresh
+        stateStructure = nil
     }
 
     func connectWebSocket() {
@@ -366,28 +559,28 @@ final class AppStore: ObservableObject {
 
     private func receiveWSMessage(_ task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
+            // decode on URLSession's queue, not the main actor
+            let frame: StateFrame?
+            let failed: Bool
+            switch result {
+            case .success(.string(let text)):
+                frame = text.data(using: .utf8).flatMap(StateFrame.decode)
+                failed = false
+            case .success(.data(let data)):
+                frame = StateFrame.decode(data)
+                failed = false
+            case .success:
+                frame = nil
+                failed = false
+            case .failure:
+                frame = nil
+                failed = true
+            }
             Task { @MainActor in
                 guard let self, !self.isShuttingDown, self.wsTask === task else { return }
-                switch result {
-                case .success(let message):
-                    switch message {
-                    case .string(let text):
-                        if let data = text.data(using: .utf8),
-                           let newState = try? JSONDecoder().decode(EngineState.self, from: data) {
-                            self.state = newState
-                            await self.refreshWaveforms(for: newState)
-                        }
-                    case .data(let data):
-                        if let newState = try? JSONDecoder().decode(EngineState.self, from: data) {
-                            self.state = newState
-                            await self.refreshWaveforms(for: newState)
-                        }
-                    @unknown default:
-                        break
-                    }
-                    self.receiveWSMessage(task)
-                case .failure:
+                if failed {
                     self.wsTask = nil
+                    self.lastFrameAt = nil
                     // Reconnect after delay
                     self.wsRetryTask?.cancel()
                     self.wsRetryTask = Task {
@@ -395,9 +588,24 @@ final class AppStore: ObservableObject {
                         guard !Task.isCancelled else { return }
                         self.connectWebSocket()
                     }
+                    return
+                }
+                // keep receiving while this frame's waveforms load
+                self.receiveWSMessage(task)
+                if let frame {
+                    self.receive(frame)
                 }
             }
         }
+    }
+
+    private func receive(_ frame: StateFrame) {
+        lastFrameAt = Date()
+        meters.update(from: frame.state)
+        guard frame.structure != stateStructure else { return }
+        stateStructure = frame.structure
+        state = frame.state
+        Task { await self.refreshWaveforms(for: frame.state) }
     }
 
     private func refreshWaveforms(for state: EngineState) async {

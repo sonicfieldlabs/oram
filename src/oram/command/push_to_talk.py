@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 
-from oram.audio.recorder import Recorder
-
 
 class PushToTalk:
     """manages push-to-talk command capture.
@@ -14,8 +12,7 @@ class PushToTalk:
     captured audio goes to STT, then parser, then router.
     """
 
-    def __init__(self, sample_rate: int = 44100, max_duration: float = 10.0):
-        self._recorder = Recorder(sample_rate=sample_rate, channels=1)
+    def __init__(self, max_duration: float = 10.0):
         self._max_duration = max_duration
         self._active = False
 
@@ -23,7 +20,7 @@ class PushToTalk:
     def is_active(self) -> bool:
         return self._active
 
-    def toggle(self, engine=None) -> np.ndarray | None:
+    def toggle(self, engine) -> np.ndarray | None:
         """toggle push-to-talk state.
 
         if starting: returns None, begins capture.
@@ -31,24 +28,13 @@ class PushToTalk:
         """
         if not self._active:
             # start capturing
-            if engine is not None and hasattr(engine, "start_command_capture"):
-                engine.start_command_capture(max_duration_seconds=self._max_duration)
-            else:
-                self._recorder.start(max_duration_seconds=self._max_duration)
+            engine.start_command_capture(max_duration_seconds=self._max_duration)
             self._active = True
             return None
         else:
             # stop and return captured audio
             self._active = False
-            if engine is not None and hasattr(engine, "stop_command_capture"):
-                buffer = engine.stop_command_capture()
-            else:
-                buffer = self._recorder.stop()
+            buffer = engine.stop_command_capture()
             if buffer.shape[0] == 0:
                 return None
             return buffer
-
-    def feed(self, block: np.ndarray) -> None:
-        """feed an audio block during capture."""
-        if self._active:
-            self._recorder.feed(block)

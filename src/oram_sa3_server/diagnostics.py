@@ -19,14 +19,12 @@ def provider_install_commands(settings: Settings) -> dict[str, list[str]]:
     return {
         "mock": ["No install needed."],
         "stable_audio_mlx": [
-            "cd " + str(settings.project_root),
-            "./scripts/install_mlx_provider.sh",
-            "./launch_germinator.command",
+            "cd <your ORAM checkout>",
+            "scripts/install_local_engine.sh",
         ],
         "stable_audio_python": [
-            "cd " + str(settings.project_root),
-            "./scripts/install_python_provider.sh",
-            "./launch_germinator.command",
+            "cd <your ORAM checkout>",
+            "scripts/install_local_engine.sh --provider python",
         ],
         "stability_api": [
             "Future provider stub. Local testing does not need STABILITY_API_KEY.",

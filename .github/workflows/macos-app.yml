@@ -35,9 +35,10 @@ jobs:
         run: |
           git clone --depth 1 --branch 8.0.17-security https://github.com/juce-framework/JUCE.git plugins/oram-plugin/JUCE
           cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DCMAKE_BUILD_TYPE=Release -DORAM_BUILD_TESTS=ON
-          cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMAUSmoke ORAMPlugin_All --parallel 3
+          cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests ORAMAUSmoke ORAMPlugin_All --parallel 3
           ctest --test-dir plugins/oram-plugin/build --output-on-failure
-      - name: Package zip, dmg, SHA256SUMS, and appcast.xml
+      - name: Package zip, dmg and SHA256SUMS
+        # the app checks GitHub's latest-release API for updates; no appcast feed is needed
         id: pkg
         run: |
           VERSION="$(awk -F'"' '/^version = / {print $2; exit}' pyproject.toml)"
@@ -49,23 +50,6 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent apps/macos/dist/ORAM.app "$ZIP"
           hdiutil create -volname "ORAM ${VERSION}" -srcfolder apps/macos/dist/ORAM.app -ov -format UDZO "$DMG"
           (cd dist-release && shasum -a 256 "$(basename "$ZIP")" "$(basename "$DMG")" > SHA256SUMS)
-          ZIP_SIZE="$(stat -f%z "$ZIP")"
-          PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
-          cat > dist-release/appcast.xml <<EOF
-          <?xml version="1.0" encoding="utf-8"?>
-          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-            <channel>
-              <title>ORAM Releases</title>
-              <item>
-                <title>ORAM ${VERSION}</title>
-                <pubDate>${PUB_DATE}</pubDate>
-                <sparkle:version>${VERSION}</sparkle:version>
-                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
-                <enclosure url="https://github.com/sonicfieldlabs/oram/releases/download/${TAG}/$(basename "$ZIP")" length="${ZIP_SIZE}" type="application/octet-stream" />
-              </item>
-            </channel>
-          </rss>
-          EOF
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
       - name: Upload ORAM release artifacts

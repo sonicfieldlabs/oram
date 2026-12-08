@@ -132,10 +132,11 @@ recorder → looper → sampler → engine router → local archive
   chorus, delay, flanger, phaser, distortion, bitcrush, stutter, granular,
   normalize, trim, fades, and spatial transforms.
 - Listens back — spectral analysis of pitch, BPM, key, harmonics, and frequency
-  character through local FFT, LLM-based interpretation, or hybrid routes.
-- Generates sound through local audio routing by default when the local service is
-  available, or summons textures through BYOK providers (ElevenLabs, Stability
-  AI, fal Stable Audio).
+  character on the machine, with optional descriptive and speculative
+  interpretation through a local LLM CLI.
+- Generates sound with Stable Audio 3 running on your Mac (a one-time install,
+  see [docs/setup/local-engine.md](docs/setup/local-engine.md)), with BYOK
+  providers (ElevenLabs, Stability AI, fal), or with a procedural mock engine.
 - Writes generated sounds into `~/Music/ORAM Library`.
 - Archives sessions as traces of a state: mix/stem WAVs, command logs, metadata,
   waveform text, and listening reports.
@@ -146,8 +147,8 @@ recorder → looper → sampler → engine router → local archive
 | --- | --- |
 | `reverse` | full buffer reverse |
 | `pitch` | phase-vocoder pitch shift ±12 semitones, duration preserved (loops stay in time) |
-| `speed` | anti-aliased varispeed (tape-style: pitch follows speed) |
-| `lowpass` / `highpass` | 4th-order Butterworth, or resonant biquad when a `q` is given |
+| `speed` | anti-aliased varispeed (tape-style: pitch follows speed; above 1× the layer plays from a band-limited copy) |
+| `lowpass` / `highpass` | zero-phase 4th-order Butterworth magnitude (−3 dB at the cutoff), or a resonant biquad when a `q` is given (peak = Q, loop-continuous) |
 | `bandpass` | resonant band around a center frequency |
 | `reverb` | Freeverb-style 8-comb + 4-allpass network, loop-aware tail |
 | `chorus` | three detuned modulated voices |
@@ -169,13 +170,19 @@ ORAM treats listening as an active circuit, not passive reception. The body is
 also a resonator, a filter, a modulation system — a circuit that becomes
 activated by external vibrations.
 
-Three listening routes:
+Four listening routes:
 
-| Route | Engine | Description |
-| --- | --- | --- |
-| `spectral` | local FFT | frequency content, waveform statistics, amplitude dynamics |
-| `llm` | BYOK provider | spectral data sent to an LLM for natural language interpretation |
-| `hybrid` | both | combines spectral and LLM analysis into a unified listening report |
+| Route | Alias | Listens like | Engine |
+| --- | --- | --- | --- |
+| `technical` | `spectral` | an audio engineer: spectrum, pitch, BPM, key, dynamics, speech/voice detection | local analysis |
+| `descriptive` | `llm` | a sound designer: materials, space, source | `ORAM_LLM_BACKEND` CLI, or a feature-based description without one |
+| `speculative` | | a poet: images and associations | `ORAM_LLM_BACKEND` CLI, or feature-based without one |
+| `hybrid` (default) | | all three, plus a generation instruction for listen-and-generate | both |
+
+The LLM routes run a local CLI (`codex` in a read-only sandbox, or `opencode`
+when chosen explicitly); with `ORAM_LLM_BACKEND=none` (the default) they fall
+back to descriptions built from the measured features. Nothing is sent to a
+cloud service for listening unless that CLI does so.
 
 Listening produces `listening_report.md` files with layer-by-layer analysis,
 frequency content, amplitude/dynamics statistics, waveform visualization, and
@@ -183,18 +190,24 @@ optional natural language interpretation.
 
 ### Generation (Summoning)
 
-Generation is always non-vocal — ORAM produces sound textures, effects, and
-music, never speech. Available engines:
+ORAM generates sound textures, effects and music. Listen-and-generate steers
+away from speech even when the source contains voice; ElevenLabs' voice
+engines are used only when asked for by name. Engines:
 
-| Engine | Type | Description |
+| Engine id | Provider | Needs |
 | --- | --- | --- |
-| `mock` | local | test tones, noise, or silence for development |
-| `elevenlabs` | BYOK | sound generation via ElevenLabs API |
-| `stability` | BYOK | audio generation via Stability AI API |
-| `fal` | BYOK | Stable Audio generation via fal |
+| `stable-audio-3-local` (default, alias `local`) | Stable Audio 3 on this Mac | [one-time install](docs/setup/local-engine.md) |
+| `local-mock` (alias `mock`) | procedural tones and noise | nothing |
+| `stability-stable-audio-3`, `stability-stable-audio-25` | Stability AI | `STABILITY_API_KEY` |
+| `stable-audio-25` | Stable Audio 2.5 via fal | `FAL_KEY` |
+| `elevenlabs-sfx`, `elevenlabs-music`, `elevenlabs-tts`, … | ElevenLabs | `ELEVENLABS_API_KEY` |
 
-Prompt types: `generate [prompt]`, `generate bed [prompt]`,
-`generate texture [prompt]`, `generate hit [prompt]`, `regenerate`.
+`auto` picks among the available engines by intent. An engine you name is
+never replaced by another one: if it is unavailable the request fails.
+
+Prompt types: `generate [prompt]`, `generate bed [prompt]` and
+`generate texture [prompt]` (looping texture), `generate hit [prompt]` (a short
+one-shot), `regenerate`.
 
 ### Session Archive (Trace of a State)
 
@@ -206,14 +219,16 @@ session_name/
 ├── commands.log          # chronological command log
 ├── mix.wav               # stereo mixdown
 ├── stems/
-│   ├── layer_1.wav
-│   ├── layer_2.wav
-│   ├── layer_3.wav
-│   └── layer_4.wav
-├── generated/            # generated audio files
+│   ├── layer_1.wav       # one per non-empty layer
+│   └── layer_2.wav
+├── lineage.json          # which layer was generated or forked from which
+├── usage.json            # provider usage, when a provider was used
 ├── listening_report.md   # analysis report
 └── waveform.txt          # ASCII waveform visualization
 ```
+
+Generated sounds themselves live in the ORAM Library, not in the session
+folder. `open session NAME` loads an archive back into the layers.
 
 ## Command Grammar
 
@@ -224,36 +239,42 @@ to validated operations.
 ### Recording and Transport
 
 ```text
-record [layer N]          # capture into layer
+record [layer N]          # capture into layer (also: record for 4 seconds / 2 bars)
 overdub [layer N]         # layer new audio over existing
-stop                      # stop recording / transport
-play / pause              # transport controls
-arm / disarm              # arm layer for recording
+stop                      # stop recording
+kill / silence            # hard-silence all audio
+select layer N
+fork [layer N]            # copy a layer into an empty slot
+undo / redo
 ```
 
 ### Layer Control
 
 ```text
-mute layer N              # mute a circuit
+mute layer N / mute all   # mute a circuit (unmute … to undo)
 solo layer N              # isolate a circuit
-clear layer N             # erase layer audio
-set layer N volume 0.8    # set amplitude
-set layer N pan -0.5      # set stereo position
+clear layer N             # erase layer audio (say it twice to confirm)
+set layer N volume 0.8    # set amplitude (0–2)
+set layer N pan -0.5      # set stereo position (-1 left … 1 right)
+louder / softer           # all layers up or down
 ```
 
 ### Effects (Tension-Shaping)
 
 ```text
 reverse layer N           # reverse audio buffer
-set speed N ratio         # time-stretch / speed
-filter layer N lowpass 800 # filter with frequency
-reverb layer N            # reverb wash
+speed 0.5                 # tape-style varispeed (also: make it slower / faster)
+pitch up 3                # pitch shift in semitones, duration kept
+filter layer N lowpass 800 # filter with frequency (also: darker / thinner)
+reverb layer N            # reverb wash (also: wash it in reverb)
 chorus / delay / flanger / phaser
 distortion / bitcrush     # saturation / reduction
-stutter / granular        # glitch / granular synthesis
-trim / fade in / fade out
+stutter / granular        # glitch / granular synthesis (also: granulate softly)
+stretch until it breathes # slow time-stretch
+trim start / trim end / fade in / fade out
 normalize
-spatial:far / spatial:near / spatial:wide
+near / far / wide         # spatial placement (also: make it far away)
+undo effect               # remove the last effect on the layer
 ```
 
 ### Generation (Summoning)
@@ -264,27 +285,33 @@ generate bed [prompt]     # summon a bed layer
 generate texture [prompt] # summon a texture
 generate hit [prompt]     # summon a percussive hit
 regenerate                # re-summon with last prompt
+generate from layer N     # listen to layer N, then generate a new layer from it
+generate from layer N via speculative   # pick the listening route
 ```
 
 ### Listening (Listening Back)
 
 ```text
-listen                    # analyze current state
+listen                    # listen to the selected layer (hybrid route)
 listen layer N            # listen to a specific circuit
-listen mix                # listen to the full mix
-describe                  # describe what's sounding
-listen --route hybrid|spectral|llm
+listen spectral|llm|speculative|hybrid
+listen mix / describe     # analyze the full mix
 ```
 
 ### Session and System
 
 ```text
-save / export / archive   # persist the trace
+save / archive            # write the session archive
+export                    # write the session archive and mix
 name [session_name]       # name the session
-load session [name]       # recall a previous state
-credentials set|status|test [provider]
-mode [mode_name] / status / help / quit
+open session [name]       # replace the layers with a saved session (undoable)
+open last session         # the newest saved session
+mode record|listen|loop|shape|summon|sleep
+quit
 ```
+
+Provider keys are managed from the shell (`oram credentials …`) or the app,
+not by command.
 
 ## Local-First Model
 
@@ -294,11 +321,18 @@ workstation." That is the intended boundary:
 - No ORAM cloud account is required.
 - The app talks to a localhost daemon.
 - Provider keys are stored in macOS Keychain for the packaged app.
-- Local audio generation is the default local path; Local Mock remains available
-  only as an explicit fallback.
-- Telemetry is off by default.
+- Local Stable Audio 3 is the default engine once installed; the procedural
+  mock engine is used only when chosen.
+- ORAM has no telemetry. Every network connection it can make is listed in
+  [docs/security/local-first-privacy.md](docs/security/local-first-privacy.md).
 - Generated sounds and archives stay in the local ORAM Library.
-- Daemon mutation routes use a local bearer token when auth is enabled.
+- Every daemon route except `/health` requires the local bearer token when auth
+  is enabled, and all local servers reject non-loopback `Host`/`Origin` headers
+  (DNS-rebinding protection), even with `--no-auth`.
+- An explicitly chosen engine or provider is never swapped for another one: if it
+  is unavailable the request fails instead of falling back to a different
+  (possibly cloud) engine. The status log names the engine that produced each
+  sound.
 
 ## Install
 
@@ -342,22 +376,35 @@ oram --no-stt                     # keyboard only, no voice
 oram dashboard                    # browser dashboard with real audio by default
 oram dashboard --mock-audio       # browser dashboard without audio hardware
 oram daemon --mock-audio          # local app/plugin daemon on 127.0.0.1
-oram export ./oram_sessions/oram_0001
+oram export ./oram_sessions/oram_0001   # re-render an archive's mix and report
+oram doctor                       # check audio, engines, local model, daemon
+```
+
+For local generation, install Stable Audio 3 once:
+
+```bash
+scripts/install_local_engine.sh   # Apple Silicon; see docs/setup/local-engine.md
 ```
 
 ## Keyboard Controls
 
 ```text
-space     push-to-talk
-r         record selected layer
+space     push-to-talk (in audio input mode: record / stop)
+/         type a command
+r         record selected layer (again to stop)
 o         overdub selected layer
 1-4       select layer
 m         mute selected layer
 M         solo selected layer
 x         clear selected layer (repeat to confirm)
+u / U     undo / redo
+l         listen to the selected layer
+a         analyze the mix (listening report)
+g         listen and generate a new layer
+f         fork the selected layer into an empty slot
+d         cycle layer mode (recorder → looper → sampler)
 s         save session
 e         export mix
-l         generate listening report
 k         hard-silence audio
 i         toggle prompt/audio input mode
 tab       cycle mode
@@ -387,7 +434,10 @@ granulate, and normalize.
 
 Layer corners: top-left select/mute (right-click: solo), top-right export,
 bottom-left generate, bottom-right clear. Waveform drag sets loop region.
-Volume strip supports drag, scroll, double-click for unity.
+Volume strip supports drag, scroll, double-click for unity. Volume and pan move
+the sound while you drag, and one undo reverts the whole drag. The settings
+panel has a rescan button for audio devices; the dashboard also rescans by
+itself when the browser sees a device plugged in or out.
 
 Keyboard shortcuts in the dashboard:
 
@@ -415,7 +465,12 @@ daemon. It launches or discovers `oram daemon`, stores provider keys in macOS
 Keychain, controls recording/generation/listening/library workflows, and writes
 generated sounds to the ORAM Library.
 
-Views: Record, Generate, Listen, Library, Settings, About.
+The main window holds the four layers, the fx panel, the command palette (⌘K)
+and the audio/engine settings (devices, sample rate, saved sessions). Sheets
+open the Library, provider setup and privacy notes; Settings has the update
+check. The app needs a one-time [local engine install](docs/setup/local-engine.md)
+for local generation; its first launch downloads Python and the locked packages,
+which can take a few minutes.
 
 Build and run locally:
 
@@ -516,7 +571,8 @@ oram credentials test elevenlabs
 oram credentials test stability
 ```
 
-Mock mode remains the default. ElevenLabs and Stability AI are optional. See:
+Provider keys are optional: without them ORAM uses local Stable Audio 3 (once
+installed) or the mock engine when you choose it. See:
 
 - [docs/providers/elevenlabs.md](docs/providers/elevenlabs.md)
 - [docs/providers/stability.md](docs/providers/stability.md)
@@ -525,24 +581,33 @@ Mock mode remains the default. ElevenLabs and Stability AI are optional. See:
 
 Environment variables:
 
+Environment variables (shown with their defaults):
+
 ```text
-ORAM_SAMPLE_RATE=48000
+ORAM_SAMPLE_RATE=44100          # 22050 | 44100 | 48000 | 96000
 ORAM_BLOCK_SIZE=512
-ORAM_INPUT_DEVICE=
+ORAM_BIT_DEPTH=24               # 16 | 24 | 32
+ORAM_REC_FORMAT=wav             # wav | aiff | flac
+ORAM_INPUT_DEVICE=              # device index or name; empty = system default
 ORAM_OUTPUT_DEVICE=
-ORAM_SESSION_DIR=./oram_sessions
-ORAM_STT_BACKEND=off
-ORAM_GENERATOR_BACKEND=local
-ORAM_LLM_BACKEND=none
+ORAM_SESSION_DIR=./oram_sessions  # the daemon and app use ~/Music/ORAM Library/Sessions
+ORAM_LIBRARY_DIR=~/Music/ORAM Library
+ORAM_STT_BACKEND=off            # off | whisper | elevenlabs | mock
+ORAM_GENERATOR_BACKEND=local    # local | mock | elevenlabs | auto (mock: auto may use procedural audio; elevenlabs/auto: legacy ElevenLabs gateway)
+ORAM_LLM_BACKEND=none           # none | codex (read-only sandbox) | opencode (unsandboxed, opt-in)
 ORAM_AUTO_LISTEN=false
 ORAM_DEFAULT_LISTENING_ROUTE=hybrid
-ORAM_DEFAULT_ENGINE=auto
+ORAM_DEFAULT_ENGINE=stable-audio-3-local
 ORAM_DASHBOARD_TOKEN=
+ORAM_NETWORK_ALLOWLIST=         # replaces (does not extend) the provider host list
 ELEVENLABS_API_KEY=
 STABILITY_API_KEY=
+FAL_KEY=
 ```
 
-Precedence: CLI args > env vars > config file > defaults.
+Precedence: command-line options > environment (including `.env` in the
+project root or the working directory) > defaults. There is no config file.
+An invalid value stops ORAM with a message naming the variable.
 
 Safe defaults: `generator_backend=local`, `llm_backend=none`,
 `auto_listen=false`. Cloud credentials are never required for the core looper.
@@ -563,8 +628,10 @@ export ORAM_DASHBOARD_TOKEN=<local-token>
 oram dashboard --allow-lan
 ```
 
-- Token authentication: when `ORAM_DASHBOARD_TOKEN` is set, all POST endpoints
-  require `Authorization: Bearer <token>`.
+- Host checking: a loopback-only dashboard answers only requests whose `Host`
+  is `127.0.0.1`, `localhost` or `[::1]`, which blocks DNS rebinding.
+- Token authentication: when `ORAM_DASHBOARD_TOKEN` is set, all `/api/` endpoints
+  require `Authorization: Bearer <token>` or the session cookie.
 - WebSocket auth: when a token is set, WebSocket connections must include
   `?token=<token>` in the URL.
 - Origin checking: WebSocket connections from non-localhost origins are rejected
@@ -627,12 +694,19 @@ of relation.
 ## Development Checks
 
 ```bash
-uv run ruff check src/oram_daemon/server.py tests/test_daemon_api.py
-uv run pytest
+uv run --locked --extra dev ruff check src tests
+uv run --locked --extra dev pytest -q
+node --check src/oram/web/static/app.js
+(cd apps/macos && swift build)
 plugins/oram-plugin/scripts/build.sh
 plugins/oram-plugin/scripts/validate_macos.sh
 plugins/oram-plugin/scripts/package_macos.sh
 ```
+
+CI runs the Python tests, ruff and the dashboard syntax check on Linux
+(Python 3.11) for every pull request and push to `main`. Pushes to `main` also
+run the Python tests on macOS (Python 3.14) and build the macOS app. The plugin
+core is built and tested whenever the plugin changes.
 
 The current debug plugin artifacts are produced under:
 
@@ -650,7 +724,8 @@ plugins/oram-plugin/build/ORAMPlugin_artefacts/Debug/
 6. Press `2`, record a second layer
 7. Mute layer 1
 8. Reverse layer 2
-9. Generate a mock bed
+9. Type `/` then `generate bed low drone` (with `--mock-audio` and
+   `ORAM_GENERATOR_BACKEND=mock`, or after installing the local engine)
 10. Export session
 11. Open exported WAV
 12. Inspect `session.json`, `commands.log`, and `listening_report.md`

@@ -90,7 +90,7 @@ def test_stable_audio_morph_uses_source_layer_and_params(tmp_path):
     )
     app = create_app(service, auth_token="")
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         response = client.post(
             "/stable-audio/render",
             json={
@@ -129,7 +129,7 @@ def test_stable_audio_inpaint_uses_loop_region_when_no_range_given(tmp_path):
     service.layers.set_loop_region(layer, start_sample=sr // 4, end_sample=sr // 2, enabled=True)
     app = create_app(service, auth_token="")
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         response = client.post(
             "/stable-audio/render",
             json={
@@ -152,7 +152,7 @@ def test_stable_audio_inpaint_preserves_source_duration_when_request_is_shorter(
     service.layers.assign_buffer(layer, np.zeros((12 * service.session.sample_rate, 2), dtype=np.float32))
     app = create_app(service, auth_token="")
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         response = client.post(
             "/stable-audio/render",
             json={
@@ -177,7 +177,7 @@ def test_plugin_stable_audio_render_does_not_assign_daemon_layer(tmp_path):
     service, fake = _service_with_fake_sa3(tmp_path)
     app = create_app(service, auth_token="")
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         response = client.post(
             "/plugin/stable-audio/render",
             json={
@@ -201,7 +201,7 @@ def test_stable_audio_morph_requires_source_audio(tmp_path):
     service, _fake = _service_with_fake_sa3(tmp_path)
     app = create_app(service, auth_token="")
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         response = client.post(
             "/stable-audio/render",
             json={
@@ -232,7 +232,7 @@ def test_stable_audio_local_runtime_fields_are_forwarded(tmp_path):
     service, fake = _service_with_fake_sa3(tmp_path)
     app = create_app(service, auth_token="")
 
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         response = client.post(
             "/stable-audio/render",
             json={

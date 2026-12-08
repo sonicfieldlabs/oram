@@ -38,6 +38,19 @@ with the same AU installed, set `ORAM_RUN_AUVAL=1` to validate its registered co
 plugins/oram-plugin/scripts/validate_macos.sh
 ```
 
+To build and run the native regression tests (audio core, processor
+undo/recall, and an Audio Unit smoke test against the staged bundle):
+
+```bash
+cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DORAM_BUILD_TESTS=ON
+cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests ORAMAUSmoke
+ctest --test-dir plugins/oram-plugin/build --output-on-failure
+```
+
+The core tests are built with `ORAM_LOCK_AUDIT`, which fails them if anything
+allocates, frees or holds the audio lock for more than a few milliseconds. Pull
+requests that touch the plugin run the core and processor tests in CI.
+
 To create release zips and checksums:
 
 ```bash
@@ -60,12 +73,21 @@ notarytool keychain profile when making distributable builds.
   WAV files imported into native layers.
 - State serialization for parameters and layer audio.
 - Basic plugin-side DSP actions: reverse, varispeed, lowpass/highpass,
-  reverb/spatial-far, fade in/out, and trim.
+  reverb/spatial-far, fade in/out, and trim. Varispeed, imports and host
+  sample-rate changes share one band-limited windowed-sinc resampler that wraps
+  at the loop boundary, and the lowpass/highpass cutoff is the -3 dB point.
 
 ## Runtime Boundary
 
 - The audio callback records host input, advances layer playheads, and mixes
-  native layer buffers only.
+  native layer buffers only. It only ever try-locks the layer state; every
+  other thread holds that lock just long enough to swap buffer pointers, and
+  never allocates or frees memory while holding it. Recording buffers, edits,
+  imports, rate conversion, undo steps and host saves are prepared off the lock.
+- Undo/redo keep per-layer steps (the touched layer's previous buffer), not
+  copies of the whole session, and swapping a step back in is O(1).
+- Restored host state is range-checked (volume, pan, loop points, selection)
+  before it reaches the audio thread.
 - The editor/control thread may call the daemon over localhost.
 - Generated audio is returned as an ORAM Library WAV path and imported into a
   native plugin layer outside the render callback.

@@ -24,13 +24,21 @@ SECRET_KEYWORDS = {
     "replicate_api_token",
 }
 
+# Key-shaped tokens must start at a word boundary and be long enough that
+# ordinary words ("brisk-sounding", "model_not_found") never match.
+_KEY_START = r"(?<![A-Za-z0-9_-])"
+
 PATTERNS = [
     re.compile(r"(?i)(xi-api-key\s*[:=]\s*)([^\s,;]+)"),
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)([^\s,;]+)"),
     re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})"),
     re.compile(r"(?i)((?:api[_-]?key|token|secret)\s*[:=]\s*)([^\s,;]+)"),
-    re.compile(r"(sk-[A-Za-z0-9_-]{8,})"),
-    re.compile(r"(el_[A-Za-z0-9_-]{8,})"),
+    # Stability-style keys: sk-<20+ alphanumerics>
+    re.compile(_KEY_START + r"(sk-[A-Za-z0-9]{20,})"),
+    # ElevenLabs keys: sk_<hex>; legacy el_ prefix
+    re.compile(_KEY_START + r"((?:sk|el)_[A-Za-z0-9]{20,})"),
+    # Hugging Face and Replicate tokens
+    re.compile(_KEY_START + r"((?:hf|r8)_[A-Za-z0-9]{20,})"),
 ]
 
 

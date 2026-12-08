@@ -9,6 +9,8 @@ import sqlite3
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +29,13 @@ def default_library_root() -> Path:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+_COLUMNS = (
+    "id, created_at, provider, model, prompt, duration_seconds, "
+    "sample_rate, format, source, tags_json, session_id, favorite, path"
+)
+MAX_PAGE = 500
 
 
 def _sound_id() -> str:
@@ -82,7 +91,7 @@ class OramLibrary:
     def ensure(self) -> None:
         for path in (self.sessions_dir, self.sounds_dir, self.database_dir, self.exports_dir):
             path.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+        with self._db() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sounds (
@@ -102,10 +111,49 @@ class OramLibrary:
                 )
                 """
             )
-            conn.commit()
+            conn.execute("CREATE INDEX IF NOT EXISTS sounds_created ON sounds (created_at DESC)")
+            self._migrate_paths(conn)
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path)
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        """A connection that commits on success and is always closed."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    # ── paths ──
+    #
+    # Rows store paths relative to the library root so the whole library can
+    # be moved or synced. Older rows hold absolute paths; they are rewritten
+    # on open, and any that still point elsewhere are rebased onto Sounds/.
+
+    def _relative_path(self, path: str | Path) -> str:
+        path = Path(path)
+        if not path.is_absolute():
+            return path.as_posix()
+        try:
+            return path.relative_to(self.root).as_posix()
+        except ValueError:
+            pass
+        parts = path.parts
+        if "Sounds" in parts:
+            index = len(parts) - 1 - parts[::-1].index("Sounds")
+            return Path(*parts[index:]).as_posix()
+        return str(path)
+
+    def _absolute_path(self, stored: str) -> Path:
+        path = Path(stored)
+        return path if path.is_absolute() else self.root / path
+
+    def _migrate_paths(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute("SELECT id, path FROM sounds WHERE path LIKE '/%'").fetchall()
+        for sound_id, stored in rows:
+            relative = self._relative_path(stored)
+            if relative != stored:
+                conn.execute("UPDATE sounds SET path = ? WHERE id = ?", (relative, sound_id))
 
     def _folder_for(self, sound_id: str, created_at: datetime) -> Path:
         return self.sounds_dir / f"{created_at.year:04d}" / f"{created_at.month:02d}" / sound_id
@@ -165,7 +213,7 @@ class OramLibrary:
         return record
 
     def _upsert(self, record: SoundRecord) -> None:
-        with self._connect() as conn:
+        with self._db() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO sounds
@@ -186,50 +234,84 @@ class OramLibrary:
                     json.dumps(record.tags),
                     record.session_id,
                     1 if record.favorite else 0,
-                    record.path,
+                    self._relative_path(record.path),
                 ),
             )
-            conn.commit()
 
-    def list_sounds(self, limit: int = 200) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+    @staticmethod
+    def _filter(query: str | None, favorites: bool) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        text = (query or "").strip()
+        if text:
+            pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            clauses.append(
+                "(prompt LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\'"
+                " OR provider LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern] * 4)
+        if favorites:
+            clauses.append("favorite = 1")
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    def list_sounds(
+        self,
+        limit: int = 200,
+        offset: int = 0,
+        *,
+        query: str | None = None,
+        favorites: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Newest first, one page at a time."""
+        limit = max(1, min(MAX_PAGE, int(limit)))
+        offset = max(0, int(offset))
+        where, params = self._filter(query, favorites)
+        with self._db() as conn:
             rows = conn.execute(
-                """
-                SELECT id, created_at, provider, model, prompt, duration_seconds,
-                       sample_rate, format, source, tags_json, session_id, favorite, path
-                FROM sounds
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                (int(limit),),
+                f"SELECT {_COLUMNS} FROM sounds{where} ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
+                (*params, limit, offset),
             ).fetchall()
         return [self._row_to_record(row).as_dict() for row in rows]
 
+    def count_sounds(self, *, query: str | None = None, favorites: bool = False) -> int:
+        where, params = self._filter(query, favorites)
+        with self._db() as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM sounds{where}", params).fetchone()[0])
+
     def get_sound(self, sound_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT id, created_at, provider, model, prompt, duration_seconds,
-                       sample_rate, format, source, tags_json, session_id, favorite, path
-                FROM sounds
-                WHERE id = ?
-                """,
-                (sound_id,),
-            ).fetchone()
+        with self._db() as conn:
+            row = conn.execute(f"SELECT {_COLUMNS} FROM sounds WHERE id = ?", (sound_id,)).fetchone()
         return self._row_to_record(row).as_dict() if row else None
 
+    def delete_sound(self, sound_id: str) -> bool:
+        """Remove a sound's row and its folder. Returns False if it was not found.
+
+        Only a folder inside Sounds/ is ever deleted, whatever the row says.
+        """
+        record = self.get_sound(sound_id)
+        if record is None:
+            return False
+        with self._db() as conn:
+            conn.execute("DELETE FROM sounds WHERE id = ?", (sound_id,))
+        folder = Path(record["path"]).parent
+        try:
+            folder.resolve().relative_to(self.sounds_dir.resolve())
+        except (OSError, ValueError):
+            return True
+        if folder.resolve() != self.sounds_dir.resolve() and folder.is_dir():
+            shutil.rmtree(folder, ignore_errors=True)
+        return True
+
     def set_favorite(self, sound_id: str, favorite: bool) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._db() as conn:
             conn.execute("UPDATE sounds SET favorite = ? WHERE id = ?", (1 if favorite else 0, sound_id))
-            conn.commit()
         self._sync_metadata(sound_id)
         return self.get_sound(sound_id)
 
     def set_tags(self, sound_id: str, tags: list[str]) -> dict[str, Any] | None:
         normalized = sorted({tag.strip() for tag in tags if tag.strip()})
-        with self._connect() as conn:
+        with self._db() as conn:
             conn.execute("UPDATE sounds SET tags_json = ? WHERE id = ?", (json.dumps(normalized), sound_id))
-            conn.commit()
         self._sync_metadata(sound_id)
         return self.get_sound(sound_id)
 
@@ -268,10 +350,10 @@ class OramLibrary:
         if not record:
             return
         metadata_path = Path(record["path"]).parent / "metadata.json"
-        metadata_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        if metadata_path.parent.is_dir():
+            metadata_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
 
-    @staticmethod
-    def _row_to_record(row) -> SoundRecord:
+    def _row_to_record(self, row) -> SoundRecord:
         return SoundRecord(
             id=row[0],
             created_at=row[1],
@@ -285,7 +367,7 @@ class OramLibrary:
             tags=json.loads(row[9] or "[]"),
             session_id=row[10],
             favorite=bool(row[11]),
-            path=row[12],
+            path=str(self._absolute_path(row[12])),
         )
 
 

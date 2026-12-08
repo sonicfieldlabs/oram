@@ -14,16 +14,19 @@ final class DaemonClient {
     }
 
     nonisolated func loadMetadata() throws -> DaemonMetadata {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/ORAM/oram-daemon.json")
-        let data = try Data(contentsOf: url)
+        let data = try Data(contentsOf: Self.metadataURL)
         let decoded = try JSONDecoder().decode(DaemonMetadata.self, from: data)
         metadata = decoded
         return decoded
     }
 
+    nonisolated static var metadataURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/ORAM/oram-daemon.json")
+    }
+
     /// Pure read of a daemon metadata file — no shared-state mutation, safe to
-    /// call from the lifecycle path (e.g. DaemonManager.stop()).
+    /// call from the lifecycle path (e.g. DaemonManager.stop(client:)).
     nonisolated static func readMetadataFile(at url: URL) throws -> DaemonMetadata {
         let data = try Data(contentsOf: url)
         return try JSONDecoder().decode(DaemonMetadata.self, from: data)
@@ -57,12 +60,52 @@ final class DaemonClient {
     /// a separately-signed binary that cannot read the app's Keychain items, so
     /// this is how a saved key actually reaches generation.
     func setCredential(provider: String, value: String) async throws {
-        let _: EmptyResponse = try await post(
-            "/credentials/set", payload: ["provider": provider, "value": value])
+        try await action("/credentials/set", payload: ["provider": provider, "value": value])
     }
 
-    func sounds() async throws -> SoundsResponse {
-        try await get("/library/sounds")
+    /// Remove a provider key from the daemon's credential store, so a key the
+    /// app reports as deleted is no longer used for generation.
+    func deleteCredential(provider: String) async throws -> CredentialDeleteResponse {
+        try await post("/credentials/delete", payload: ["provider": provider])
+    }
+
+    /// Ask the daemon to stop audio and exit (used when the app quits).
+    func requestShutdown() async throws {
+        let _: DaemonStatusResponse = try await post("/shutdown", payload: EmptyPayload())
+    }
+
+    func sounds(offset: Int = 0, limit: Int = 100, query: String = "") async throws -> SoundsResponse {
+        var components = URLComponents()
+        components.path = "/library/sounds"
+        components.queryItems = [
+            URLQueryItem(name: "offset", value: String(offset)),
+            URLQueryItem(name: "limit", value: String(limit)),
+        ]
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            components.queryItems?.append(URLQueryItem(name: "q", value: trimmed))
+        }
+        return try await get(components.string ?? "/library/sounds")
+    }
+
+    func deleteSound(soundID: String) async throws {
+        try await action("/library/sounds/\(soundID)/delete", payload: EmptyPayload())
+    }
+
+    func sessions() async throws -> SessionsResponse {
+        try await get("/sessions")
+    }
+
+    func openSession(name: String) async throws -> ActionResult {
+        try await action("/sessions/open", payload: ["name": name])
+    }
+
+    func rescanDevices() async throws -> DevicesResponse {
+        var request = try request(path: "/devices/rescan", method: "POST")
+        request.httpBody = try JSONEncoder().encode(EmptyPayload())
+        let (data, response) = try await session.data(for: request)
+        try validate(response: response, data: data)
+        return try JSONDecoder().decode(DevicesResponse.self, from: data)
     }
 
     func waveform(target: Int, points: Int = 512) async throws -> WaveformPeaks {
@@ -71,15 +114,15 @@ final class DaemonClient {
 
     func sendCommand(_ text: String) async throws {
         let payload = ["text": text]
-        let _: EmptyResponse = try await post("/command", payload: payload)
+        try await action("/command", payload: payload)
     }
 
     func undo() async throws {
-        let _: EmptyResponse = try await post("/undo", payload: EmptyPayload())
+        try await action("/undo", payload: EmptyPayload())
     }
 
     func redo() async throws {
-        let _: EmptyResponse = try await post("/redo", payload: EmptyPayload())
+        try await action("/redo", payload: EmptyPayload())
     }
 
     func generate(_ payload: GeneratePayload) async throws -> GenerateResponse {
@@ -92,28 +135,28 @@ final class DaemonClient {
 
     func recordStart() async throws {
         let payload = ["target": "selected"]
-        let _: EmptyResponse = try await post("/record/start", payload: payload)
+        try await action("/record/start", payload: payload)
     }
 
     func recordStop() async throws {
-        let _: EmptyResponse = try await post("/record/stop", payload: EmptyPayload())
+        try await action("/record/stop", payload: EmptyPayload())
     }
 
     func masterRecord(action: String) async throws {
-        let _: EmptyResponse = try await post("/master-record", payload: MasterRecordPayload(action: action))
+        try await self.action("/master-record", payload: MasterRecordPayload(action: action))
     }
 
     func clearLayer(_ target: Int) async throws {
-        let _: EmptyResponse = try await post("/layer/clear", payload: TargetPayload(target: target))
+        try await action("/layer/clear", payload: TargetPayload(target: target))
     }
 
     func exportLayer(_ target: Int) async throws {
-        let _: EmptyResponse = try await post("/layer/export", payload: TargetPayload(target: target))
+        try await action("/layer/export", payload: TargetPayload(target: target))
     }
 
     func generateFromLayer(_ target: Int, engine: String = "auto") async throws {
         let payload = GenerateFromPayload(target: target, route: "hybrid", engine: engine, duration: nil)
-        let _: EmptyResponse = try await post("/layer/generate", payload: payload)
+        try await action("/layer/generate", payload: payload)
     }
 
     func setLoopRegion(layer target: Int, startPct: Double, endPct: Double, enabled: Bool) async throws {
@@ -123,7 +166,7 @@ final class DaemonClient {
             endPct: endPct,
             enabled: enabled
         )
-        let _: EmptyResponse = try await post("/layer/loop-region", payload: payload)
+        try await action("/layer/loop-region", payload: payload)
     }
 
     func setLoopFades(layer target: Int, fadeInPct: Double, fadeOutPct: Double) async throws {
@@ -132,34 +175,39 @@ final class DaemonClient {
             fadeInPct: fadeInPct,
             fadeOutPct: fadeOutPct
         )
-        let _: EmptyResponse = try await post("/layer/loop-fades", payload: payload)
+        try await action("/layer/loop-fades", payload: payload)
     }
 
     func setInpaintRegions(layer target: Int, regions: [InpaintRegionPayload]) async throws {
         let payload = InpaintRegionsPayload(target: target, regions: regions)
-        let _: EmptyResponse = try await post("/layer/inpaint-regions", payload: payload)
+        try await action("/layer/inpaint-regions", payload: payload)
     }
 
     func setPlaybackReverse(layer target: Int, enabled: Bool?) async throws {
         let payload = PlaybackReversePayload(target: target, enabled: enabled)
-        let _: EmptyResponse = try await post("/layer/playback-reverse", payload: payload)
+        try await action("/layer/playback-reverse", payload: payload)
     }
 
     func setVolume(layer target: Int, volume: Double) async throws {
         let payload = VolumePayload(target: target, volume: volume)
-        let _: EmptyResponse = try await post("/layer/volume", payload: payload)
+        try await action("/layer/volume", payload: payload)
+    }
+
+    func setPan(layer target: Int, pan: Double) async throws {
+        let payload = PanPayload(target: target, pan: pan)
+        try await action("/layer/pan", payload: payload)
     }
 
     func killAll() async throws {
-        let _: EmptyResponse = try await post("/kill", payload: EmptyPayload())
+        try await action("/kill", payload: EmptyPayload())
     }
 
     func setInputMode(_ mode: String) async throws {
-        let _: EmptyResponse = try await post("/input-mode", payload: InputModePayload(mode: mode))
+        try await action("/input-mode", payload: InputModePayload(mode: mode))
     }
 
     func toggleAutoListen() async throws {
-        let _: EmptyResponse = try await post("/auto-listen", payload: EmptyPayload())
+        try await action("/auto-listen", payload: EmptyPayload())
     }
 
     func updateSettings(
@@ -178,12 +226,12 @@ final class DaemonClient {
             bitDepth: bitDepth,
             recFormat: recFormat
         )
-        let _: EmptyResponse = try await post("/settings", payload: payload)
+        try await action("/settings", payload: payload)
     }
 
     func reveal(soundID: String) async throws {
         let payload = ["sound_id": soundID]
-        let _: EmptyResponse = try await post("/library/reveal", payload: payload)
+        try await action("/library/reveal", payload: payload)
     }
 
     func favorite(soundID: String, favorite: Bool) async throws -> SoundRecord {
@@ -200,6 +248,20 @@ final class DaemonClient {
         let (data, response) = try await session.data(for: request)
         try validate(response: response, data: data)
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// POST an action and fail with the daemon's own message when it refused.
+    @discardableResult
+    private func action<Payload: Encodable>(_ path: String, payload: Payload) async throws -> ActionResult {
+        var request = try request(path: path, method: "POST")
+        request.httpBody = try JSONEncoder().encode(payload)
+        let (data, response) = try await session.data(for: request)
+        try validate(response: response, data: data)
+        let result = (try? JSONDecoder().decode(ActionResult.self, from: data)) ?? ActionResult(status: nil, message: nil)
+        if result.status == "error" {
+            throw DaemonError.refused(result.message ?? "the daemon refused the request")
+        }
+        return result
     }
 
     private func post<T: Decodable, Payload: Encodable>(_ path: String, payload: Payload) async throws -> T {
@@ -235,6 +297,9 @@ final class DaemonClient {
     private func validate(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200..<300).contains(http.statusCode) else {
+            if let message = (try? JSONDecoder().decode(ActionResult.self, from: data))?.message, !message.isEmpty {
+                throw DaemonError.refused(message)
+            }
             let body = String(data: data, encoding: .utf8) ?? ""
             throw DaemonError.http(status: http.statusCode, body: body)
         }
@@ -311,6 +376,11 @@ private struct VolumePayload: Encodable {
     let volume: Double
 }
 
+private struct PanPayload: Encodable {
+    let target: Int
+    let pan: Double
+}
+
 private struct InputModePayload: Encodable {
     let mode: String
 }
@@ -337,9 +407,12 @@ enum DaemonError: Error, LocalizedError {
     case missingMetadata
     case http(status: Int, body: String)
     case invalidResponse(String)
+    case refused(String)
 
     var errorDescription: String? {
         switch self {
+        case let .refused(message):
+            return message
         case .missingMetadata:
             return "Daemon metadata was not found."
         case let .http(status, body):

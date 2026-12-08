@@ -15,10 +15,12 @@ from oram.command.schemas import (
     OverdubAction,
     QuitAction,
     RecordAction,
+    RedoAction,
     SaveSessionAction,
     SelectLayerAction,
     SoloLayerAction,
     StopRecordingAction,
+    UndoAction,
 )
 
 # key -> action mapping
@@ -36,6 +38,8 @@ KEY_MAP: dict[str, OramAction] = {
     "e": ExportMixAction(),
     "a": AnalyzeMixAction(),
     "k": KillAudioAction(),
+    "u": UndoAction(),
+    "U": RedoAction(),
     "q": QuitAction(),
 }
 

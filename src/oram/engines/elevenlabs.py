@@ -418,39 +418,33 @@ class ElevenLabsVoiceDesignEngine:
         # parse previews response
         data = response.json()
         previews = data.get("previews", [])
+        from oram.gateway.base import GenerationFailedError
+
         if not previews:
-            return GenerationResult(
-                audio=np.zeros((0, 2), dtype=np.float32),
-                sample_rate=48000,
-                engine_id=self.spec.id,
-                provider=self.spec.provider.value,
-                prompt_used=request.prompt,
-                metadata={"error": "no previews generated"},
-            )
+            raise GenerationFailedError(prompt=request.prompt, status=response.status_code, body="no previews generated")
 
         # decode the first preview
         preview = previews[0]
         audio_b64 = preview.get("audio_base64", "")
         generated_voice_id = preview.get("generated_voice_id", "")
 
-        if audio_b64:
-            import base64
+        if not audio_b64:
+            raise GenerationFailedError(prompt=request.prompt, status=response.status_code, body="voice preview had no audio")
 
-            import soundfile as sf
+        import base64
+        import binascii
 
-            audio_bytes = base64.b64decode(audio_b64)
-            buf = io.BytesIO(audio_bytes)
-            try:
-                audio, sr = sf.read(buf)
-                if audio.ndim == 1:
-                    audio = np.column_stack([audio, audio])
-                audio = audio.astype(np.float32)
-            except Exception:
-                audio = np.zeros((0, 2), dtype=np.float32)
-                sr = 48000
-        else:
-            audio = np.zeros((0, 2), dtype=np.float32)
-            sr = 48000
+        import soundfile as sf
+
+        try:
+            audio, sr = sf.read(io.BytesIO(base64.b64decode(audio_b64)))
+        except (binascii.Error, ValueError, RuntimeError, sf.LibsndfileError) as exc:
+            raise GenerationFailedError(
+                prompt=request.prompt, status=response.status_code, body=f"could not decode voice preview: {exc}"
+            ) from exc
+        if audio.ndim == 1:
+            audio = np.column_stack([audio, audio])
+        audio = audio.astype(np.float32)
 
         return GenerationResult(
             audio=audio,

@@ -130,7 +130,6 @@ private struct ProviderCredentialPanel: View {
                 statusText = ok
                     ? "Stored — daemon updated."
                     : "Saved locally, but the daemon did not accept the key."
-                await store.refreshAll()
             }
         } catch {
             statusText = error.localizedDescription
@@ -140,11 +139,20 @@ private struct ProviderCredentialPanel: View {
     private func deleteKey() {
         do {
             try KeychainStore.shared.deleteSecret(provider: provider)
-            apiKey = ""
-            statusText = "Deleted from macOS Keychain."
-            Task { await store.refreshAll() }
         } catch {
             statusText = error.localizedDescription
+            return
+        }
+        apiKey = ""
+        statusText = "Deleting…"
+        // the daemon keeps its own copy of the key; remove that too, or
+        // generation would keep using a key the UI says is gone
+        Task {
+            if let problem = await store.removeCredential(provider: provider) {
+                statusText = "Deleted from the app's Keychain, but not from the daemon: \(problem)"
+            } else {
+                statusText = "Deleted from the app and the daemon."
+            }
         }
     }
 

@@ -54,6 +54,30 @@
     }
   }
 
+  // live mixer moves: throttled per layer and parameter while dragging, then
+  // flushed on release. The server applies them directly and folds one drag
+  // into a single undo step.
+  const _faders = {};
+  function sendFader(layer, param, value, flush) {
+    const key = param + ':' + layer;
+    const entry = _faders[key] || (_faders[key] = { last: 0, timer: null, value: 0 });
+    entry.value = Number(value);
+    const send = () => {
+      entry.timer = null;
+      entry.last = performance.now();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'fader', layer: Number(layer), param: param, value: entry.value }));
+      }
+    };
+    if (flush) {
+      clearTimeout(entry.timer);
+      send();
+      return;
+    }
+    if (entry.timer) return;
+    entry.timer = setTimeout(send, Math.max(0, 50 - (performance.now() - entry.last)));
+  }
+
   async function apiPost(endpoint, body = {}) {
     try {
       const headers = { 'Content-Type': 'application/json' };
@@ -985,6 +1009,23 @@
     });
   }
 
+  async function rescanDevices() {
+    const result = await apiPost('/api/devices/rescan');
+    if (result && result.message) addLog(result.message, result.status === 'error' ? 'error' : 'system', '›');
+    if (settingsPanel && !settingsPanel.classList.contains('hidden')) await loadDevices();
+  }
+  const btnRescan = document.getElementById('btn-rescan-devices');
+  if (btnRescan) btnRescan.addEventListener('click', rescanDevices);
+  // hot-plug: the browser sees the same hardware change the server needs to
+  // pick up; the server ignores repeats from several clients
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    let deviceChangeTimer = null;
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      clearTimeout(deviceChangeTimer);
+      deviceChangeTimer = setTimeout(rescanDevices, 1000);
+    });
+  }
+
   async function loadDevices() {
     const data = await apiGetDevices();
     if (!data) return;
@@ -1381,8 +1422,7 @@
 
   function commitStripValue(strip) {
     const val = stripValue(strip);
-    const vol = formatVolume(stripPosToVolume(val));
-    sendCommand('set volume layer ' + strip.dataset.target + ' ' + vol);
+    sendFader(strip.dataset.target, 'volume', formatVolume(stripPosToVolume(val)), true);
   }
 
   document.querySelectorAll('.vol-strip').forEach(strip => {
@@ -1439,6 +1479,7 @@
       strip.dataset.value = newVal;
       updateVolStripVisual(strip);
       strip.dataset.showValue = '1';
+      sendFader(strip.dataset.target, 'volume', formatVolume(stripPosToVolume(newVal)));
     });
 
     strip.addEventListener('pointerup', () => {
@@ -2325,7 +2366,7 @@
   function setupMixerFader(fader, fill, dbLabel, target) {
     keyboardSlider(fader, 'Layer ' + target + ' volume', 0, 200, 1,
       () => Math.round(layerVolume(state.layers?.[target - 1]) * 100),
-      value => sendCommand('set volume layer ' + target + ' ' + formatVolume(value / 100)));
+      value => sendFader(target, 'volume', formatVolume(value / 100), true));
     let startY = 0, startVal = 0;
 
     function startCooldown() {
@@ -2354,14 +2395,14 @@
       const vol = stripPosToVolume(newVal);
       dbLabel.textContent = volumeLabel(vol);
       fader._currentVal = newVal;
+      sendFader(target, 'volume', formatVolume(vol));
     });
 
     fader.addEventListener('pointerup', () => {
       if (!fader._dragging) return;
       fader._dragging = false;
       if (fader._currentVal != null) {
-        const vol = formatVolume(stripPosToVolume(fader._currentVal));
-        sendCommand('set volume layer ' + target + ' ' + vol);
+        sendFader(target, 'volume', formatVolume(stripPosToVolume(fader._currentVal)), true);
         startCooldown();
         // sync the corresponding layer vol-strip
         const strip = document.querySelector(`.vol-strip[data-target="${target}"]`);
@@ -2378,8 +2419,7 @@
       if (fader._dragging) {
         fader._dragging = false;
         if (fader._currentVal != null) {
-          const vol = formatVolume(stripPosToVolume(fader._currentVal));
-          sendCommand('set volume layer ' + target + ' ' + vol);
+          sendFader(target, 'volume', formatVolume(stripPosToVolume(fader._currentVal)), true);
           startCooldown();
         }
       }
@@ -2389,7 +2429,7 @@
   function setupMixerPan(track, thumb, target) {
     keyboardSlider(track, 'Layer ' + target + ' pan', -1, 1, 0.05,
       () => Number(state.layers?.[target - 1]?.pan || 0),
-      value => sendCommand('set pan layer ' + target + ' ' + value.toFixed(2)));
+      value => sendFader(target, 'pan', value.toFixed(2), true));
     let dragging = false;
 
     function updatePan(clientX) {
@@ -2411,15 +2451,14 @@
 
     track.addEventListener('pointermove', (e) => {
       if (!dragging) return;
-      updatePan(e.clientX);
+      sendFader(target, 'pan', updatePan(e.clientX));
     });
 
     track.addEventListener('pointerup', (e) => {
       if (!dragging) return;
       dragging = false;
       track._dragging = false;
-      const pan = updatePan(e.clientX);
-      sendCommand('set pan layer ' + target + ' ' + pan);
+      sendFader(target, 'pan', updatePan(e.clientX), true);
     });
 
     track.addEventListener('lostpointercapture', () => {
@@ -2507,13 +2546,13 @@
       const sensitivity = e.shiftKey ? 0.3 : 0.8;
       currentVal = Math.max(0, Math.min(200, Math.round(startFaderVal + dy * sensitivity)));
       updateVisual();
+      sendFader(target, 'volume', formatVolume(stripPosToVolume(currentVal)));
     });
 
     fader.addEventListener('pointerup', () => {
       if (!isDragging) return;
       isDragging = false;
-      const vol = formatVolume(stripPosToVolume(currentVal));
-      sendCommand('set volume layer ' + target + ' ' + vol);
+      sendFader(target, 'volume', formatVolume(stripPosToVolume(currentVal)), true);
       // sync back to layer strip
       strip.dataset.value = currentVal;
       strip._cooldown = true;

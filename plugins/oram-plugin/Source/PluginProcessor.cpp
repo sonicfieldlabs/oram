@@ -10,16 +10,16 @@ namespace
 {
 constexpr uint32_t processorStateMagic = 0x4f525053; // ORPS
 constexpr uint32_t processorStateVersion = 1;
-constexpr int controlsMagic = 0x4f524354;
 constexpr size_t historyLimit = 48;
-void limitHistory (std::vector<juce::MemoryBlock>& stack)
+constexpr size_t historyByteLimit = 256u * 1024u * 1024u;
+void limitHistory (std::vector<OramAudioCore::HistoryEntry>& stack)
 {
     size_t bytes = 0;
     size_t keep = 0;
     for (auto it = stack.rbegin(); it != stack.rend(); ++it)
     {
-        bytes += it->getSize();
-        if (keep >= historyLimit || (keep > 0 && bytes > 256u * 1024u * 1024u))
+        bytes += it->bytes();
+        if (keep >= historyLimit || (keep > 0 && bytes > historyByteLimit))
             break;
         ++keep;
     }
@@ -242,8 +242,13 @@ void OramAudioProcessor::selectLayer (int oneBasedLayer)
 
 void OramAudioProcessor::startRecordingSelected (bool shouldOverdub, double duration)
 {
-    pushUndo (shouldOverdub ? "overdub" : "record");
-    core.startRecordingSelected (shouldOverdub, duration);
+    OramAudioCore::HistoryEntry entry;
+    if (! core.startRecordingSelected (shouldOverdub, duration, &entry))
+    {
+        setStatus ("already recording");
+        return;
+    }
+    pushUndo (std::move (entry));
     setStatus (shouldOverdub ? "overdubbing layer " + juce::String (core.selectedLayer())
                              : "recording layer " + juce::String (core.selectedLayer()));
 }
@@ -256,59 +261,68 @@ void OramAudioProcessor::stopRecording()
 
 void OramAudioProcessor::clearSelectedLayer()
 {
-    pushUndo ("clear layer");
-    core.clearSelectedLayer();
+    OramAudioCore::HistoryEntry entry;
+    if (! core.clearSelectedLayer (&entry))
+    {
+        setStatus ("layer " + juce::String (core.selectedLayer()) + " is already empty");
+        return;
+    }
+    pushUndo (std::move (entry));
     setStatus ("cleared layer " + juce::String (core.selectedLayer()));
 }
 
 void OramAudioProcessor::undo()
 {
-    juce::MemoryBlock snapshot;
+    const juce::ScopedLock lock (historyLock);
+    if (undoStack.empty())
     {
-        const juce::ScopedLock lock (historyLock);
-        if (undoStack.empty())
-        {
-            setStatus ("nothing to undo");
-            return;
-        }
-        snapshot = std::move(undoStack.back());
-        undoStack.pop_back();
-        redoStack.push_back (inverseSnapshot(snapshot));
-        limitHistory (redoStack);
+        setStatus ("nothing to undo");
+        return;
     }
-    restoreCoreSnapshot (snapshot);
+    auto entry = std::move (undoStack.back());
+    undoStack.pop_back();
+    // applying swaps the entry with the live state: it now holds the redo step
+    if (! core.applyHistory (entry))
+    {
+        setStatus ("undo failed");
+        return;
+    }
+    redoStack.push_back (std::move (entry));
+    limitHistory (redoStack);
     setStatus ("undo");
 }
 
 void OramAudioProcessor::redo()
 {
-    juce::MemoryBlock snapshot;
+    const juce::ScopedLock lock (historyLock);
+    if (redoStack.empty())
     {
-        const juce::ScopedLock lock (historyLock);
-        if (redoStack.empty())
-        {
-            setStatus ("nothing to redo");
-            return;
-        }
-        snapshot = std::move(redoStack.back());
-        redoStack.pop_back();
-        undoStack.push_back (inverseSnapshot(snapshot));
-        limitHistory (undoStack);
+        setStatus ("nothing to redo");
+        return;
     }
-    restoreCoreSnapshot (snapshot);
+    auto entry = std::move (redoStack.back());
+    redoStack.pop_back();
+    if (! core.applyHistory (entry))
+    {
+        setStatus ("redo failed");
+        return;
+    }
+    undoStack.push_back (std::move (entry));
+    limitHistory (undoStack);
     setStatus ("redo");
 }
 
 void OramAudioProcessor::resetAll()
 {
-    pushUndo ("nuke reset");
-    core.resetAll();
+    OramAudioCore::HistoryEntry entry;
+    if (core.resetAll (&entry))
+        pushUndo (std::move (entry));
     setStatus ("reset plugin audio");
 }
 
 void OramAudioProcessor::toggleReversePlaybackSelected()
 {
-    pushUndo ("reverse playback", true);
+    pushControlsUndo();
     const auto enabled = ! core.selectedPlaybackReverse();
     core.setSelectedPlaybackReverse (enabled);
     setStatus (enabled ? "reverse playback on" : "reverse playback off");
@@ -316,7 +330,7 @@ void OramAudioProcessor::toggleReversePlaybackSelected()
 
 void OramAudioProcessor::setSelectedLoopFades (float fadeInPct, float fadeOutPct)
 {
-    pushUndo ("loop fades", true);
+    pushControlsUndo();
     core.setSelectedLoopFades (fadeInPct, fadeOutPct);
     setStatus ("set loop fades");
 }
@@ -405,7 +419,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "mute_layer")
     {
-        pushUndo ("mute layer", true);
+        pushControlsUndo();
         const auto desired = action.getProperty("state", {});
         if (desired.isVoid() || (bool) desired != core.snapshot()[(size_t) core.selectedLayer() - 1].muted)
             core.toggleMuteSelected();
@@ -415,7 +429,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "solo_layer")
     {
-        pushUndo ("solo layer", true);
+        pushControlsUndo();
         core.toggleSoloSelected();
         setStatus ("toggled solo on layer " + juce::String (core.selectedLayer()));
         return true;
@@ -423,7 +437,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "set_volume")
     {
-        pushUndo ("set volume", true);
+        pushControlsUndo();
         const auto volume = action.getProperty("volume", {});
         const auto delta = (float)(double)action.getProperty("delta", 0.0);
         const float current = core.snapshot()[(size_t) core.selectedLayer() - 1].volume;
@@ -434,7 +448,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "set_pan")
     {
-        pushUndo ("set pan", true);
+        pushControlsUndo();
         core.setSelectedPan ((float) (double) action.getProperty ("pan", juce::var (0.0)));
         setStatus ("set pan on layer " + juce::String (core.selectedLayer()));
         return true;
@@ -458,7 +472,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "set_loop_region")
     {
-        pushUndo ("loop region", true);
+        pushControlsUndo();
         const auto startPct = (float) (double) action.getProperty ("start_pct", juce::var (0.0));
         const auto endPct = (float) (double) action.getProperty ("end_pct", juce::var (100.0));
         const auto enabled = (bool) action.getProperty ("enabled", juce::var (true));
@@ -478,12 +492,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
         const auto parameters = action.getProperty ("parameters", juce::var());
 
         if (effect == "reverse")
-        {
-            pushUndo ("reverse effect");
-            core.reverseSelected();
-            setStatus ("reversed layer " + juce::String (core.selectedLayer()));
-            return true;
-        }
+            return applyAudioEdit ("reverse", [this] (auto* entry) { return core.reverseSelected (entry); });
         if (effect == "pitch")
         {
             setStatus ("duration-preserving pitch is unavailable in the native engine");
@@ -491,44 +500,32 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
         }
         if (effect == "speed")
         {
-            pushUndo (effect);
             const auto speed = (float) (double) parameters.getProperty ("speed", juce::var (1.0));
-            core.changeSelectedSpeed (speed);
-            setStatus (effect + " layer " + juce::String (core.selectedLayer()));
-            return true;
+            return applyAudioEdit (effect, [this, speed] (auto* entry) { return core.changeSelectedSpeed (speed, entry); });
         }
         if (effect == "lowpass" || effect == "highpass")
         {
-            pushUndo (effect);
             const auto cutoff = (float) (double) parameters.getProperty ("cutoff_hz", juce::var (effect == "lowpass" ? 2000.0 : 4000.0));
-            core.filterSelected (effect == "highpass", cutoff);
-            setStatus (effect + " layer " + juce::String (core.selectedLayer()));
-            return true;
+            const auto highpass = effect == "highpass";
+            return applyAudioEdit (effect, [this, highpass, cutoff] (auto* entry) { return core.filterSelected (highpass, cutoff, entry); });
         }
         if (effect == "reverb" || effect == "spatial_far")
         {
-            pushUndo (effect);
             const auto wet = (float) (double) parameters.getProperty ("wet", juce::var (effect == "spatial_far" ? 0.65 : 0.4));
-            core.reverbSelected (wet);
-            setStatus (effect + " layer " + juce::String (core.selectedLayer()));
-            return true;
+            return applyAudioEdit (effect, [this, wet] (auto* entry) { return core.reverbSelected (wet, entry); });
         }
         if (effect == "fade_in" || effect == "fade_out")
         {
-            pushUndo (effect);
             const auto seconds = (double) parameters.getProperty ("fade_seconds", juce::var (1.0));
-            core.fadeSelected (effect == "fade_in", seconds);
-            setStatus (effect + " layer " + juce::String (core.selectedLayer()));
-            return true;
+            const auto fadeIn = effect == "fade_in";
+            return applyAudioEdit (effect, [this, fadeIn, seconds] (auto* entry) { return core.fadeSelected (fadeIn, seconds, entry); });
         }
         if (effect == "trim_start" || effect == "trim_end")
         {
-            pushUndo (effect);
             const auto seconds = (double) parameters.getProperty (
                 "trim_seconds", parameters.getProperty ("seconds", juce::var (0.25)));
-            core.trimSelected (effect == "trim_start", seconds);
-            setStatus (effect + " layer " + juce::String (core.selectedLayer()));
-            return true;
+            const auto trimStart = effect == "trim_start";
+            return applyAudioEdit (effect, [this, trimStart, seconds] (auto* entry) { return core.trimSelected (trimStart, seconds, entry); });
         }
 
         return false;
@@ -563,57 +560,48 @@ bool OramAudioProcessor::importAudioFile (const juce::String& path, int& assigne
     if (reader == nullptr)
         return false;
 
-    if (reader->sampleRate <= 0 || reader->lengthInSamples <= 0 || reader->lengthInSamples > reader->sampleRate * 120.0 || reader->numChannels > 32)
+    if (reader->sampleRate <= 0 || reader->lengthInSamples <= 0 || (double) reader->lengthInSamples > reader->sampleRate * OramAudioCore::maxRecordSeconds || reader->numChannels > 32)
         return false;
     juce::AudioBuffer<float> imported ((int) reader->numChannels, (int) reader->lengthInSamples);
     if (! reader->read (&imported, 0, (int) reader->lengthInSamples, 0, true, true))
         return false;
-    pushUndo ("import generated audio");
-    assignedLayer = core.loadAudioToFirstEmpty (imported, reader->sampleRate);
+    OramAudioCore::HistoryEntry entry;
+    assignedLayer = core.loadAudioToFirstEmpty (imported, reader->sampleRate, &entry);
+    if (assignedLayer > 0)
+        pushUndo (std::move (entry));
     return assignedLayer > 0;
 }
 
-juce::MemoryBlock OramAudioProcessor::coreSnapshot() const
+template <typename Edit>
+bool OramAudioProcessor::applyAudioEdit (const juce::String& label, Edit&& edit)
 {
-    juce::MemoryBlock block;
-    juce::MemoryOutputStream stream (block, false);
-    core.writeStateToStream (stream);
-    return block;
-}
-
-juce::MemoryBlock OramAudioProcessor::controlSnapshot() const
-{
-    juce::MemoryBlock result;
-    juce::MemoryOutputStream stream(result, false);
-    stream.writeInt(controlsMagic);
-    core.writeControls(stream);
-    return result;
-}
-
-juce::MemoryBlock OramAudioProcessor::inverseSnapshot(const juce::MemoryBlock& entry) const
-{
-    juce::MemoryInputStream input(entry, false);
-    return input.readInt() == controlsMagic ? controlSnapshot() : coreSnapshot();
-}
-
-void OramAudioProcessor::restoreCoreSnapshot (const juce::MemoryBlock& snapshot)
-{
-    juce::MemoryInputStream stream (snapshot.getData(), snapshot.getSize(), false);
-    if (stream.readInt() == controlsMagic)
-        core.readControls(stream);
-    else
+    // the core hands back the touched layer's previous buffer, so the undo
+    // step costs nothing extra and nothing is kept when the edit was a no-op
+    OramAudioCore::HistoryEntry entry;
+    const auto layer = juce::String (core.selectedLayer());
+    if (! edit (&entry))
     {
-        stream.setPosition(0);
-        core.readStateFromStream(stream);
+        setStatus (label + ": layer " + layer + " is empty, recording or changed meanwhile");
+        return true;
     }
+    pushUndo (std::move (entry));
+    setStatus (label + " layer " + layer);
+    return true;
 }
 
-void OramAudioProcessor::pushUndo (const juce::String&, bool controlsOnly)
+void OramAudioProcessor::pushUndo (OramAudioCore::HistoryEntry entry)
 {
+    if (entry.isEmpty())
+        return;
     const juce::ScopedLock lock (historyLock);
-    undoStack.push_back (controlsOnly ? controlSnapshot() : coreSnapshot());
+    undoStack.push_back (std::move (entry));
     limitHistory (undoStack);
     redoStack.clear();
+}
+
+void OramAudioProcessor::pushControlsUndo()
+{
+    pushUndo (core.captureControls());
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

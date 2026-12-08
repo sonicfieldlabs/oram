@@ -351,8 +351,13 @@ class LocalStableAudio3Engine:
 
         base_url = str(request.parameters.get("service_url") or self._base_url).rstrip("/")
         if base_url == "embedded":
-            from oram.engines.sa3_launcher import start_sa3_server
+            from oram.engines.sa3_launcher import SETUP_HINT, embedded_runtime_available, start_sa3_server
+
+            if not embedded_runtime_available():
+                raise RuntimeError(f"local Stable Audio 3 is not installed: {SETUP_HINT}")
             base_url = start_sa3_server()
+            if not base_url:
+                raise RuntimeError("local Stable Audio 3 server did not start; see the daemon log")
         if not base_url:
             raise RuntimeError("ORAM_STABLE_AUDIO_SERVICE_URL is not configured")
         if not _local_or_allowlisted_url(base_url):
@@ -854,8 +859,8 @@ def _post_local_mode_render(client, base_url: str, payload: dict[str, Any]):
         for path in temporary_paths:
             try:
                 path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except OSError:
+                log.debug("could not remove temporary file %s", path)
 
 
 def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any], list[Path]]:

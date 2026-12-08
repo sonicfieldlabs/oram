@@ -1,0 +1,44 @@
+# Native plugin regression tests, run only when the plugin changes.
+# Builds the audio core and processor tests (not the AU/VST3 bundles, which the
+# full macOS App qualification covers) so realtime-safety and undo/recall
+# regressions are caught in review.
+name: Plugin
+
+on:
+  pull_request:
+    branches:
+    - main
+    paths:
+    - plugins/oram-plugin/**
+    - .github/workflows/plugin.yml
+  push:
+    branches:
+    - main
+    paths:
+    - plugins/oram-plugin/**
+    - .github/workflows/plugin.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-tests:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - name: Fetch JUCE 8.0.17
+        run: git clone --depth 1 --branch 8.0.17-security https://github.com/juce-framework/JUCE.git plugins/oram-plugin/JUCE
+      - name: Configure
+        run: cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DCMAKE_BUILD_TYPE=Release -DORAM_BUILD_TESTS=ON
+      - name: Build tests
+        run: cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests --parallel 3
+      - name: Run tests
+        run: ctest --test-dir plugins/oram-plugin/build --output-on-failure -R "native_audio_core|plugin_processor"

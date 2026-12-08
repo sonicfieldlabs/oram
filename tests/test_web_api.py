@@ -29,7 +29,7 @@ def client():
     import oram.web.server as srv
     srv._DASHBOARD_TOKEN = ""
     srv.app.state.mock_audio = True
-    with TestClient(srv.app, raise_server_exceptions=False) as c:
+    with TestClient(srv.app, base_url="http://127.0.0.1", raise_server_exceptions=False) as c:
         yield c
 
 
@@ -88,12 +88,12 @@ class TestExportLayerEndpoint:
     """POST /api/export-layer."""
 
     def test_export_empty_layer(self, client):
+        import oram.web.server as srv
+
+        srv._runtime.reset_audio_state()
         resp = client.post("/api/export-layer", json={"target": 1})
-        assert resp.status_code == 200
-        data = resp.json()
-        # may be "not initialized" or "empty" depending on test context
-        if "error" in data:
-            assert data["error"] in ("not initialized", "empty")
+        assert resp.status_code == 400
+        assert resp.json()["error"] == "empty"
 
 
 class TestKillEndpoint:
@@ -148,8 +148,8 @@ class TestUploadLayerEndpoint:
         assert layer["source_type"] == "imported"
         assert layer["duration"] > 0
 
-        assert srv._layer_manager is not None
-        srv._layer_manager.clear(srv._layer_manager.layers[1])
+        assert srv._runtime is not None
+        srv._runtime.layers.clear(srv._runtime.layers.layers[1])
 
 
 class TestTokenAuthOnPost:
@@ -160,7 +160,7 @@ class TestTokenAuthOnPost:
 
         import oram.web.server as srv
         srv._DASHBOARD_TOKEN = "secret123"
-        c = TestClient(srv.app, raise_server_exceptions=False)
+        c = TestClient(srv.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
         resp = c.post("/api/kill", json={})
         assert resp.status_code == 401
         srv._DASHBOARD_TOKEN = ""
@@ -170,7 +170,7 @@ class TestTokenAuthOnPost:
 
         import oram.web.server as srv
         srv._DASHBOARD_TOKEN = "secret123"
-        c = TestClient(srv.app, raise_server_exceptions=False)
+        c = TestClient(srv.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
         resp = c.post(
             "/api/kill",
             json={},
@@ -206,15 +206,15 @@ class TestLoopRegionEndpoint:
 
         import oram.web.server as srv
 
-        assert srv._layer_manager is not None
-        layer = srv._layer_manager.layers[0]
-        srv._layer_manager.assign_buffer(layer, np.zeros((48000, 2), dtype=np.float32))
+        assert srv._runtime is not None
+        layer = srv._runtime.layers.layers[0]
+        srv._runtime.layers.assign_buffer(layer, np.zeros((48000, 2), dtype=np.float32))
         resp = client.post("/api/loop-region", json={"target": 1, "start_pct": 90, "end_pct": 10})
         data = resp.json()
         assert resp.status_code == 400
         assert data.get("status") == "error"
         assert "invalid loop region" in data.get("message", "")
-        srv._layer_manager.clear(layer)
+        srv._runtime.layers.clear(layer)
 
 
 class TestLoopFadesEndpoint:
@@ -223,12 +223,11 @@ class TestLoopFadesEndpoint:
     def test_loop_fades_set_and_clear(self, client):
         import oram.web.server as srv
 
-        assert srv._layer_manager is not None
-        assert srv._session is not None
-        sr = srv._session.sample_rate
-        layer = srv._layer_manager.layers[0]
-        srv._layer_manager.assign_buffer(layer, np.zeros((sr, 2), dtype=np.float32))
-        srv._layer_manager.set_loop_region(layer, sr // 4, 3 * sr // 4)
+        assert srv._runtime is not None
+        sr = srv._runtime.session.sample_rate
+        layer = srv._runtime.layers.layers[0]
+        srv._runtime.layers.assign_buffer(layer, np.zeros((sr, 2), dtype=np.float32))
+        srv._runtime.layers.set_loop_region(layer, sr // 4, 3 * sr // 4)
 
         resp = client.post(
             "/api/loop-fades",
@@ -245,7 +244,7 @@ class TestLoopFadesEndpoint:
         state = client.get("/api/state").json()
         assert state["layers"][0]["loop_fade_in_seconds"] == 0.0
         assert state["layers"][0]["loop_fade_out_seconds"] == 0.0
-        srv._layer_manager.clear(layer)
+        srv._runtime.layers.clear(layer)
 
 
 class TestInpaintAndReverseEndpoints:
@@ -254,11 +253,10 @@ class TestInpaintAndReverseEndpoints:
     def test_inpaint_regions_and_reverse_state(self, client):
         import oram.web.server as srv
 
-        assert srv._layer_manager is not None
-        assert srv._session is not None
-        sr = srv._session.sample_rate
-        layer = srv._layer_manager.layers[0]
-        srv._layer_manager.assign_buffer(layer, np.zeros((sr, 2), dtype=np.float32))
+        assert srv._runtime is not None
+        sr = srv._runtime.session.sample_rate
+        layer = srv._runtime.layers.layers[0]
+        srv._runtime.layers.assign_buffer(layer, np.zeros((sr, 2), dtype=np.float32))
 
         inpaint = client.post(
             "/api/inpaint-regions",
@@ -276,17 +274,15 @@ class TestInpaintAndReverseEndpoints:
         assert layer_state["inpaint_regions"][0]["start_seconds"] == 0.25
         assert layer_state["inpaint_regions"][0]["end_seconds"] == 0.5
         assert layer_state["playback_reverse"] is True
-        srv._layer_manager.clear(layer)
+        srv._runtime.layers.clear(layer)
 
     def test_stable_audio_inpaint_render_uses_source_duration(self, client, monkeypatch):
         import oram.web.server as srv
 
-        assert srv._layer_manager is not None
-        assert srv._router is not None
-        assert srv._session is not None
-        srv._reset_to_initial_audio_state()
-        layer = srv._layer_manager.layers[0]
-        srv._layer_manager.assign_buffer(layer, np.zeros((12 * srv._session.sample_rate, 2), dtype=np.float32))
+        assert srv._runtime is not None
+        srv._runtime.reset_audio_state()
+        layer = srv._runtime.layers.layers[0]
+        srv._runtime.layers.assign_buffer(layer, np.zeros((12 * srv._runtime.session.sample_rate, 2), dtype=np.float32))
 
         captured = {}
 
@@ -296,7 +292,7 @@ class TestInpaintAndReverseEndpoints:
             captured["source_layer"] = source_layer
             return np.zeros((4800, 2), dtype=np.float32)
 
-        monkeypatch.setattr(srv._router, "_call_engine", fake_call_engine)
+        monkeypatch.setattr(srv._runtime.router, "_call_engine", fake_call_engine)
         response = client.post(
             "/api/stable-audio/render",
             json={
@@ -316,7 +312,7 @@ class TestInpaintAndReverseEndpoints:
         assert captured["duration"] == 12.0
         assert captured["source_layer"] is layer
         assert captured["parameters"]["inpaint_ranges"] == [{"start": 8.5, "end": 10.0}]
-        srv._reset_to_initial_audio_state()
+        srv._runtime.reset_audio_state()
 
 
 class TestUndoRedoAndResetEndpoints:
@@ -325,12 +321,11 @@ class TestUndoRedoAndResetEndpoints:
     def test_undo_redo_reverse_playback(self, client):
         import oram.web.server as srv
 
-        assert srv._layer_manager is not None
-        srv._reset_to_initial_audio_state()
-        srv._undo_stack.clear()
-        srv._redo_stack.clear()
-        layer = srv._layer_manager.layers[0]
-        srv._layer_manager.assign_buffer(layer, np.zeros((48000, 2), dtype=np.float32))
+        assert srv._runtime is not None
+        srv._runtime.reset_audio_state()
+        srv._runtime.history.clear()
+        layer = srv._runtime.layers.layers[0]
+        srv._runtime.layers.assign_buffer(layer, np.zeros((48000, 2), dtype=np.float32))
 
         reverse = client.post("/api/playback-reverse", json={"target": 1, "enabled": True})
         assert reverse.status_code == 200
@@ -346,26 +341,23 @@ class TestUndoRedoAndResetEndpoints:
         assert redo.status_code == 200
         assert redo.json()["status"] == "ok"
         assert client.get("/api/state").json()["layers"][0]["playback_reverse"] is True
-        srv._reset_to_initial_audio_state()
-        srv._undo_stack.clear()
-        srv._redo_stack.clear()
+        srv._runtime.reset_audio_state()
+        srv._runtime.history.clear()
 
     def test_kill_resets_audio_state_and_is_undoable(self, client):
         import oram.web.server as srv
 
-        assert srv._layer_manager is not None
-        assert srv._session is not None
-        srv._reset_to_initial_audio_state()
-        srv._undo_stack.clear()
-        srv._redo_stack.clear()
-        layer = srv._layer_manager.layers[0]
-        sr = srv._session.sample_rate
-        srv._layer_manager.assign_buffer(layer, np.ones((sr, 2), dtype=np.float32))
-        srv._layer_manager.set_loop_region(layer, sr // 4, 3 * sr // 4)
-        srv._layer_manager.set_loop_fades(layer, int(0.05 * sr), int(0.05 * sr))
+        assert srv._runtime is not None
+        srv._runtime.reset_audio_state()
+        srv._runtime.history.clear()
+        layer = srv._runtime.layers.layers[0]
+        sr = srv._runtime.session.sample_rate
+        srv._runtime.layers.assign_buffer(layer, np.ones((sr, 2), dtype=np.float32))
+        srv._runtime.layers.set_loop_region(layer, sr // 4, 3 * sr // 4)
+        srv._runtime.layers.set_loop_fades(layer, int(0.05 * sr), int(0.05 * sr))
         layer.volume = 0.5
-        srv._layer_manager.mute(layer)
-        srv._layer_manager.selected = 2
+        srv._runtime.layers.mute(layer)
+        srv._runtime.layers.selected = 2
 
         reset = client.post("/api/kill", json={})
         assert reset.status_code == 200
@@ -443,15 +435,15 @@ class TestWaveformEndpoint:
 def test_closing_one_socket_preserves_other_clients_take(client):
     import oram.web.server as srv
 
-    layer = srv._layer_manager.layers[0]
-    srv._layer_manager.assign_buffer(layer, np.full((1024, 2), 0.25, dtype=np.float32))
-    with client.websocket_connect("/ws") as first:
+    layer = srv._runtime.layers.layers[0]
+    srv._runtime.layers.assign_buffer(layer, np.full((1024, 2), 0.25, dtype=np.float32))
+    with client.websocket_connect("ws://127.0.0.1/ws") as first:
         first.receive_json()
-        with client.websocket_connect("/ws") as second:
+        with client.websocket_connect("ws://127.0.0.1/ws") as second:
             second.receive_json()
         assert client.get("/api/state").json()["layers"][0]["duration"] > 0
         np.testing.assert_array_equal(layer.buffer, 0.25)
-    srv._layer_manager.clear(layer)
+    srv._runtime.layers.clear(layer)
 
 
 def test_slow_socket_does_not_block_other_state_updates(monkeypatch):
@@ -473,9 +465,11 @@ def test_slow_socket_does_not_block_other_state_updates(monkeypatch):
                 self.frames += 1
 
         fast, slow = Socket(False), Socket(True)
+        frames = iter(range(100))
         monkeypatch.setattr(srv, "_connections", [fast, slow])
         monkeypatch.setattr(srv, "_state_sends", {})
-        monkeypatch.setattr(srv, "_get_state_snapshot", lambda: {"version": 1})
+        monkeypatch.setattr(srv, "_state_gates", {})
+        monkeypatch.setattr(srv, "_get_state_snapshot", lambda: {"version": next(frames)})
         for _ in range(2):
             await srv._broadcast_state()
             await srv._state_sends[fast]
@@ -485,3 +479,46 @@ def test_slow_socket_does_not_block_other_state_updates(monkeypatch):
         assert slow.frames == 1
 
     asyncio.run(exercise())
+
+
+def test_unchanged_state_is_not_rebroadcast(monkeypatch):
+    import asyncio
+
+    import oram.web.server as srv
+
+    async def exercise():
+        class Socket:
+            def __init__(self):
+                self.sent = []
+
+            async def send_text(self, data):
+                self.sent.append(data)
+
+        sock = Socket()
+        snapshot = {"version": 1}
+        monkeypatch.setattr(srv, "_connections", [sock])
+        monkeypatch.setattr(srv, "_state_sends", {})
+        monkeypatch.setattr(srv, "_state_gates", {})
+        monkeypatch.setattr(srv, "_get_state_snapshot", lambda: dict(snapshot))
+        for _ in range(3):
+            await srv._broadcast_state()
+            if sock in srv._state_sends:
+                await srv._state_sends[sock]
+        assert len(sock.sent) == 1
+        snapshot["version"] = 2
+        await srv._broadcast_state()
+        await srv._state_sends[sock]
+        assert len(sock.sent) == 2
+
+    asyncio.run(exercise())
+
+
+def test_frame_gate_sends_heartbeat_for_unchanged_frames():
+    from oram.service.frames import FrameGate
+
+    gate = FrameGate(heartbeat=10.0)
+    assert gate.should_send("a", now=0.0)
+    assert not gate.should_send("a", now=5.0)
+    assert gate.should_send("b", now=6.0)
+    assert not gate.should_send("b", now=15.0)
+    assert gate.should_send("b", now=16.5)

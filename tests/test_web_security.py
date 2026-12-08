@@ -26,7 +26,7 @@ def _make_client():
     # force reimport to pick up token change
     import oram.web.server as srv
     srv._DASHBOARD_TOKEN = os.environ.get("ORAM_DASHBOARD_TOKEN", "")
-    return TestClient(srv.app, raise_server_exceptions=False)
+    return TestClient(srv.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
 
 
 class TestTokenAuth:
@@ -76,7 +76,7 @@ class TestStateSecrets:
         resp = client.get("/api/state")
         data = resp.json()
         text = str(data)
-        configured_key = srv._config.elevenlabs_api_key if srv._config else ""
+        configured_key = srv._runtime.config.elevenlabs_api_key if srv._runtime else ""
         if configured_key:
             assert configured_key not in text
         assert "api_key" not in text
@@ -89,7 +89,7 @@ class TestWebSocketOrigin:
     def test_localhost_origin_allowed(self, _no_token):
         client = _make_client()
         with client.websocket_connect(
-            "/ws", headers={"origin": "http://localhost:3333"}
+            "ws://127.0.0.1/ws", headers={"origin": "http://localhost:3333"}
         ) as ws:
             data = ws.receive_json()
             assert "version" in data or "error" in data
@@ -109,7 +109,7 @@ class TestWebSocketOrigin:
     def test_ws_token_required(self, _with_token):
         client = _make_client()
         try:
-            with client.websocket_connect("/ws") as ws:
+            with client.websocket_connect("ws://127.0.0.1/ws") as ws:
                 ws.receive_json()
                 pytest.fail("should have been rejected without token")
         except Exception:
@@ -117,6 +117,6 @@ class TestWebSocketOrigin:
 
     def test_ws_token_accepted(self, _with_token):
         client = _make_client()
-        with client.websocket_connect(f"/ws?token={os.environ['ORAM_DASHBOARD_TOKEN']}") as ws:
+        with client.websocket_connect(f"ws://127.0.0.1/ws?token={os.environ['ORAM_DASHBOARD_TOKEN']}") as ws:
             data = ws.receive_json()
             assert "version" in data or "error" in data

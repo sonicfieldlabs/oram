@@ -25,7 +25,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         available = importlib.util.find_spec("stable_audio_3") is not None
         if not available:
             self.last_error = (
-                "stable_audio_3 is not importable. Run scripts/install_python_provider.sh."
+                "stable_audio_3 is not importable. Run scripts/install_local_engine.sh --provider python."
             )
         else:
             self.last_error = None

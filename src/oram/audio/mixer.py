@@ -11,15 +11,54 @@ v0.4 engine quality:
 - region reads interpolate with 4-point Catmull-Rom instead of linear
 - the output limiter ramps its gain across the block instead of stepping it,
   so limiting no longer clicks at block boundaries
+
+v0.4.4:
+- read positions are split into an integer base and a small fractional part
+  (float64), so varispeed stays accurate deep into long layers and past
+  2**24 samples, where float32 can no longer represent every index
+- above unity speed the mixer reads a band-limited copy of the layer
+  (built off the audio thread by LayerManager.refresh_antialias_caches), so
+  speeding up no longer folds high partials back down as aliases
+- the limiter ramps to its target before the first over-threshold sample
+  (no flat-topped clipping while attacking) and releases with a time
+  constant in seconds, independent of the audio block size
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 
 from oram.types import LoopLayer
+
+# limiter release time constant (seconds): the gain recovers ~63% of the way
+# back to unity per LIMITER_RELEASE_SECONDS of below-threshold audio
+LIMITER_RELEASE_SECONDS = 0.15
+
+
+def antialias_key(speed: float) -> float | None:
+    """quantized speed used to key band-limited playback copies.
+
+    rounded up, so the copy is always filtered for at least the speed used.
+    None means no band-limiting is needed (speed at or below unity).
+    """
+    if speed <= 1.0 + 1e-3:
+        return None
+    return math.ceil(speed * 20.0) / 20.0
+
+
+def playback_source(layer: LoopLayer, buf: np.ndarray, speed: float) -> np.ndarray:
+    """the buffer the mixer should read for *speed*: the band-limited copy
+    when one has been built for this exact buffer and speed, else *buf*."""
+    key = antialias_key(speed)
+    if key is None:
+        return buf
+    cache = getattr(layer, "_aa_cache", None)
+    if cache is not None and cache[0] is buf and cache[1] == key:
+        return cache[2]
+    return buf
 
 
 @dataclass
@@ -38,8 +77,9 @@ class MixerWorkspace:
     poly_a: np.ndarray   # (max_block, channels), float32 — cubic temp
     poly_b: np.ndarray   # (max_block, channels), float32 — cubic temp
     frame_offsets: np.ndarray  # (max_block,), float32
-    positions: np.ndarray  # (max_block,), float32
-    fractions: np.ndarray  # (max_block,), float32
+    positions: np.ndarray  # (max_block,), float64 — block-relative read positions
+    fractions: np.ndarray  # (max_block,), float64 — floor of positions / fade temp
+    interp: np.ndarray  # (max_block,), float32 — Catmull-Rom fraction t
     gains: np.ndarray  # (max_block,), float32
     indices: np.ndarray  # (max_block,), intp
     prev_indices: np.ndarray   # (max_block,), intp
@@ -63,8 +103,9 @@ class MixerWorkspace:
             poly_a=_f2(),
             poly_b=_f2(),
             frame_offsets=np.arange(max_block, dtype=np.float32),
-            positions=np.zeros(max_block, dtype=np.float32),
-            fractions=np.zeros(max_block, dtype=np.float32),
+            positions=np.zeros(max_block, dtype=np.float64),
+            fractions=np.zeros(max_block, dtype=np.float64),
+            interp=np.zeros(max_block, dtype=np.float32),
             gains=np.zeros(max_block, dtype=np.float32),
             indices=_idx(),
             prev_indices=_idx(),
@@ -127,6 +168,7 @@ class Mixer:
                 continue
 
             block = self._pull_block(layer, block_size)
+            self._apply_swap_fade(layer, block)
             self._apply_volume_inplace(block, layer.volume)
             self._apply_pan_inplace(block, layer.pan)
             layer.output_level = max(float(block.max()), -float(block.min()))
@@ -220,10 +262,12 @@ class Mixer:
             self._store_position(layer, 0.0)
             return None
         if (any_solo and not layer.solo) or (not any_solo and layer.muted):
+            layer._swap_fade = None
             self.advance_playhead(layer, block_size)
             return None
 
         block = self._pull_block(layer, block_size, workspace=workspace)
+        self._apply_swap_fade(layer, block)
         volume = float(layer.volume)
         pan = float(layer.pan)
         self.advance_playhead(layer, block_size)
@@ -249,6 +293,7 @@ class Mixer:
 
         pos = self._effective_position(layer) % length
         speed = max(0.01, float(getattr(layer, "speed", 1.0) or 1.0))
+        buf = playback_source(layer, buf, speed)
         if workspace is not None:
             return self._resample_region_into(
                 buf,
@@ -262,7 +307,7 @@ class Mixer:
                 out=workspace.scratch[:block_size],
             )
 
-        steps = pos + np.arange(block_size, dtype=np.float32) * speed
+        steps = pos + np.arange(block_size, dtype=np.float64) * speed
         if getattr(layer, "reverse", False):
             indices = length - 1 - (steps.astype(np.int64) % length)
         else:
@@ -286,6 +331,7 @@ class Mixer:
             return np.zeros((block_size, self.channels), dtype=np.float32)
 
         pitch_ratio = 2.0 ** ((layer.sampler.transpose + layer.sampler.fine_tune / 100.0) / 12.0)
+        buf = playback_source(layer, buf, pitch_ratio)
         phase = max(0.0, self._effective_position(layer) - start)
         if workspace is not None:
             return self._resample_region_into(
@@ -300,7 +346,7 @@ class Mixer:
                 out=workspace.scratch[:block_size],
             )
 
-        steps = phase + np.arange(block_size, dtype=np.float32) * pitch_ratio
+        steps = phase + np.arange(block_size, dtype=np.float64) * pitch_ratio
         if layer.sampler.reverse:
             indices = end - 1 - (steps.astype(np.int64) % region_len)
         else:
@@ -329,6 +375,7 @@ class Mixer:
         elif layer.looper.double_speed:
             speed *= 2.0
 
+        buf = playback_source(layer, buf, speed)
         phase = max(0.0, self._effective_position(layer) - start)
         if workspace is not None:
             block = self._resample_region_into(
@@ -353,7 +400,7 @@ class Mixer:
             )
             return block
 
-        steps = phase + np.arange(block_size, dtype=np.float32) * speed
+        steps = phase + np.arange(block_size, dtype=np.float64) * speed
         if layer.looper.reverse:
             indices = end - 1 - (steps.astype(np.int64) % loop_len)
         else:
@@ -389,6 +436,7 @@ class Mixer:
         region_len = max(1, int(end) - int(start))
         positions = workspace.positions[:block_size]
         fractions = workspace.fractions[:block_size]
+        interp = workspace.interp[:block_size]
         indices = workspace.indices[:block_size]
         prev_indices = workspace.prev_indices[:block_size]
         next_indices = workspace.next_indices[:block_size]
@@ -400,12 +448,18 @@ class Mixer:
         poly_a = workspace.poly_a[:block_size]
         poly_b = workspace.poly_b[:block_size]
 
-        # positions = phase + i*speed; split into integer index + fraction
-        np.multiply(offsets, np.float32(speed), out=positions)
-        positions += np.float32(phase)
+        # positions = phase + i*speed. The integer part of the phase stays an
+        # exact integer and only the block-local remainder is floating point,
+        # so precision does not depend on how deep into the layer we are.
+        phase = float(phase)
+        base = math.floor(phase)
+        frac_phase = phase - base
+        np.multiply(offsets, speed, out=positions)
+        positions += frac_phase
         np.floor(positions, out=fractions)
-        np.subtract(positions, fractions, out=positions)  # positions = frac
+        np.subtract(positions, fractions, out=interp)  # t = fractional part
         indices[:] = fractions
+        indices += base % region_len
         np.remainder(indices, region_len, out=indices)
 
         np.subtract(indices, 1, out=prev_indices)
@@ -435,7 +489,7 @@ class Mixer:
         #   c1 = p2 − p0
         #   c2 = 2p0 − 5p1 + 4p2 − p3
         #   c3 = 3(p1 − p2) + p3 − p0
-        t = positions[:, np.newaxis]
+        t = interp[:, np.newaxis]
 
         np.subtract(out, p2, out=poly_a)      # p1 − p2
         poly_a *= np.float32(3.0)
@@ -464,10 +518,27 @@ class Mixer:
         poly_a *= np.float32(0.5)
         out += poly_a
 
-        # restore raw positions (phase + i·speed) for the loop-fade pass
-        np.multiply(offsets, np.float32(speed), out=positions)
-        positions += np.float32(phase)
+        # raw region positions (phase + i·speed) for the loop-fade pass; only
+        # their value modulo the region matters, so keep them small
+        np.multiply(offsets, speed, out=positions)
+        positions += (base % region_len) + frac_phase
         return out
+
+    @staticmethod
+    def _apply_swap_fade(layer: LoopLayer, block: np.ndarray) -> None:
+        """blend the pending post-swap crossfade into *block*, in place."""
+        fade = getattr(layer, "_swap_fade", None)
+        if fade is None:
+            return
+        start = fade.position
+        count = min(block.shape[0], fade.faded_tail.shape[0] - start)
+        if count > 0 and block.ndim == 2 and block.shape[1] == fade.faded_tail.shape[1]:
+            head = block[:count]
+            head *= fade.ramp[start:start + count]
+            head += fade.faded_tail[start:start + count]
+            fade.position = start + count
+        if count <= 0 or fade.position >= fade.faded_tail.shape[0]:
+            layer._swap_fade = None
 
     @staticmethod
     def _apply_loop_fades_inplace(
@@ -489,7 +560,7 @@ class Mixer:
         if workspace is not None:
             pos = workspace.positions[:block.shape[0]]
             gain = workspace.gains[:block.shape[0]]
-            fade = workspace.fractions[:block.shape[0]]
+            fade = workspace.fractions[:block.shape[0]]  # float64 scratch
             np.remainder(positions, loop_len, out=pos)
             gain[:] = 1.0
             if fade_in > 0:
@@ -599,67 +670,67 @@ class Mixer:
         block: np.ndarray,
         workspace: MixerWorkspace | None = None,
     ) -> None:
-        """brick-wall limiter with a per-block gain ramp, in-place.
+        """peak limiter with a per-block gain ramp, in-place.
 
-        the gain moves linearly from its previous value to the new target
-        across the block, so limiting engages/releases without the
-        block-boundary steps the old instant rescale produced.
+        attack: the gain ramps from its previous value to the new target and
+        arrives *before* the first sample that would exceed the threshold, so
+        the limiter turns the level down instead of flat-topping (clipping)
+        the start of a loud block. release: the gain recovers toward unity
+        with a time constant in seconds, so behaviour does not depend on the
+        audio block size.
         """
         n = block.shape[0]
         if n == 0:
             return
-        peak = float(np.max(np.abs(block)))
-        target = self._limiter_gain
-        if peak * target > self._limiter_threshold:
-            target = self._limiter_threshold / peak
-        elif peak <= self._limiter_threshold:
-            target = min(1.0, self._limiter_gain + 0.05)  # gentle release
-
+        threshold = self._limiter_threshold
         previous = self._limiter_gain
+        if workspace is not None:
+            magnitude = workspace.interp[:n]
+            np.abs(block if block.ndim == 1 else block[:, 0], out=magnitude)
+            if block.ndim > 1 and block.shape[1] > 1:
+                other = workspace.fractions[:n]
+                for channel in range(1, block.shape[1]):
+                    np.abs(block[:, channel], out=other)
+                    np.maximum(magnitude, other, out=magnitude)
+        elif block.ndim == 1:
+            magnitude = np.abs(block)
+        else:
+            magnitude = np.max(np.abs(block), axis=1)
+        peak = float(magnitude.max())
+
+        ramp_end = n
+        if peak * previous > threshold:
+            target = threshold / peak
+            # reach the target by the first sample that would clip at the old gain
+            over = np.flatnonzero(magnitude * previous > threshold)
+            ramp_end = int(over[0]) if over.size else n
+        else:
+            release = math.exp(-n / (LIMITER_RELEASE_SECONDS * max(1, self.sample_rate)))
+            target = 1.0 - (1.0 - previous) * release
+            if peak > 0.0:
+                target = min(target, threshold / peak)
+            target = max(previous, min(1.0, target))
+            if target > 0.9999:
+                target = 1.0
+
         if previous == target == 1.0:
             return
 
         if workspace is not None:
             ramp = workspace.gains[:n]
-            np.multiply(
-                workspace.frame_offsets[:n],
-                np.float32((target - previous) / n),
-                out=ramp,
-            )
-            ramp += np.float32(previous)
+            offsets = workspace.frame_offsets[:n]
         else:
-            ramp = np.linspace(previous, target, n, dtype=np.float32)
+            ramp = np.empty(n, dtype=np.float32)
+            offsets = np.arange(n, dtype=np.float32)
+        ramp[:] = np.float32(target)
+        if ramp_end > 0:
+            head = ramp[:ramp_end]
+            np.multiply(offsets[:ramp_end], np.float32((target - previous) / ramp_end), out=head)
+            head += np.float32(previous)
 
         if block.ndim == 1:
             block *= ramp
         else:
             block *= ramp[:, np.newaxis]
-        np.clip(block, -self._limiter_threshold, self._limiter_threshold, out=block)
-        self._limiter_gain = target
-
-    # --- legacy wrappers (kept for tests that use the old API) ---
-
-    def _apply_volume(self, block: np.ndarray, volume: float) -> np.ndarray:
-        """apply volume scaling."""
-        return block * volume
-
-    def _apply_pan(self, block: np.ndarray, pan: float) -> np.ndarray:
-        """apply stereo pan. pan: -1.0 (left) to 1.0 (right)."""
-        if self.channels < 2:
-            return block
-
-        # constant-power pan
-        theta = (pan + 1.0) * (np.pi / 4.0)
-        left_gain = float(np.cos(theta))
-        right_gain = float(np.sin(theta))
-        result = block.copy()
-        result[:, 0] *= left_gain
-        result[:, 1] *= right_gain
-        return result
-
-    def _apply_limiter(self, block: np.ndarray) -> np.ndarray:
-        """simple brick-wall limiter to prevent clipping."""
-        peak = np.max(np.abs(block))
-        if peak > self._limiter_threshold:
-            block = block * (self._limiter_threshold / peak)
-        return block
+        np.clip(block, -threshold, threshold, out=block)
+        self._limiter_gain = float(target)

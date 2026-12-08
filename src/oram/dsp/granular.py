@@ -55,7 +55,11 @@ def granular(
     output = np.zeros_like(audio, dtype=np.float32)
     weight = np.zeros(length, dtype=np.float32)
 
-    hop = max(1, int(base_grain * (1.0 - density * 0.8)))
+    # The hop must stay below the shortest grain (0.7 x base), or gaps open
+    # between grains and the weight normalisation below turns them into
+    # silence. density 0 -> hop 0.6 x base (sparse but continuous),
+    # density 1 -> hop 0.1 x base (dense cloud).
+    hop = max(1, int(base_grain * (0.6 - 0.5 * density)))
     spray = int(jitter * base_grain * 4)  # local window, not the whole buffer
     reverse_prob = 0.18 if jitter > 0.4 else 0.0
 
@@ -71,7 +75,9 @@ def granular(
         if reverse_prob > 0.0 and rng.random() < reverse_prob:
             grain = grain[::-1]
 
-        window = np.hanning(grain_samples).astype(np.float32)
+        # Hann without its zero end-points: every sample a grain covers gets
+        # non-zero weight, so coverage can never collapse to silence
+        window = np.hanning(grain_samples + 2)[1:-1].astype(np.float32)
         if is_stereo:
             grain *= window[:, np.newaxis]
         else:
@@ -84,8 +90,11 @@ def granular(
 
         position += hop
 
-    # compensate overlap-add gain so dense settings do not dip or jump.
-    safe_weight = np.maximum(weight, 1e-4)
+    # Normalising by the summed window keeps the level constant at any
+    # density. The floor only guards division; every covered sample has a
+    # strictly positive weight (grain edges can be ~1e-7, so a larger floor
+    # would fade them toward silence).
+    safe_weight = np.maximum(weight, 1e-12)
     if is_stereo:
         output /= safe_weight[:, np.newaxis]
     else:

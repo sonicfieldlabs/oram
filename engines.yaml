@@ -1,9 +1,10 @@
-# ORAM Engine Catalog
-# declarative engine registry for future YAML-based loading
-# format: list of engine specs that can be auto-registered
+# ORAM Engine Catalog (reference only)
 #
-# this file is NOT loaded in Sprint 1 — it's a reference for
-# the planned YAML loader in the EngineRegistry.
+# ORAM does NOT read this file. The engines that actually exist are built in
+# code by EngineRegistry (src/oram/engines/registry.py) from the environment and
+# stored keys; `oram doctor` lists them. Ids here may differ from the runtime ids
+# (for example "stable-audio-25-fal" here is "stable-audio-25" at runtime).
+# Kept as a sketch for a possible declarative loader; it is not shipped in the app.
 
 engines:
   # ── ElevenLabs (cloud, premium) ──

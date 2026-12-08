@@ -10,7 +10,7 @@ from typing import Protocol
 
 import numpy as np
 
-from oram.audio.layer import LayerManager
+from oram.audio.layer import LayerManager, restore_after_recording
 from oram.audio.master_recorder import MasterBusRecorder
 from oram.audio.mixer import Mixer, MixerWorkspace
 from oram.types import LayerState, OramSession
@@ -165,6 +165,7 @@ class MockAudioEngine:
         self._record_max_samples: int | None = None
         self._record_samples: int = 0
         self._overdub_mode = False
+        self._overdub_transport = None
         self._command_capture = False
         self._command_buffer: list[np.ndarray] = []
         self._command_max_samples: int | None = None
@@ -191,6 +192,8 @@ class MockAudioEngine:
         """stop recording/capture and force callback-visible levels to silence."""
         with self._record_lock:
             self._recording = False
+            if self._record_target is not None:
+                restore_after_recording(self.layers.get_layer(self._record_target))
             self._record_target = None
             self._record_buffer = []
             self._record_max_samples = None
@@ -288,9 +291,7 @@ class MockAudioEngine:
             record_target if record_target is not None else "selected"
         )
         if not record_buffer:
-            layer.state = LayerState.EMPTY if layer.is_empty else (
-                LayerState.MUTED if layer.muted else LayerState.ACTIVE
-            )
+            restore_after_recording(layer)
             return None
         buffer = np.concatenate(record_buffer, axis=0)
 
@@ -299,8 +300,8 @@ class MockAudioEngine:
         else:
             self.layers.assign_recording(layer, buffer)
 
-        # restore layer state
-        layer.state = LayerState.ACTIVE
+        # restore layer state (a layer muted during the take stays muted)
+        restore_after_recording(layer)
 
         # trigger callback for auto-listen/generate
         if self._on_record_complete and not overdub:
@@ -363,6 +364,10 @@ class MockAudioEngine:
             # decay input level when not recording and not capturing
             if not self._recording and not self._command_capture:
                 self._input_level = max(0.0, self._input_level * 0.95)
+
+            # keep band-limited copies for sped-up layers current (off the
+            # mixing path, as the real engine's maintenance thread does)
+            self.layers.refresh_antialias_caches()
 
             # simulate output mixing
             mixed = self.mixer.mix_block_and_advance(

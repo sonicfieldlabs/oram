@@ -29,8 +29,14 @@ solo layer one             -> solo_layer(target=1)
 clear layer one            -> request clear confirmation for layer 1
 clear layer one (repeat)   -> clear_layer(target=1)
 select layer three         -> select_layer(target=3)
-save scene                 -> save_session()
+stop                       -> stop_recording()
+fork layer two             -> fork_layer(target=2)  (copy into an empty slot)
+undo / redo                -> undo() / redo()
+save / archive             -> save_session()
 export mix                 -> export_mix()
+name session rain room     -> name_session(name="rain room")
+open session oram_0003     -> open_session(name="oram_0003")
+open last session          -> open_session(name="latest")
 ```
 
 ## mix commands
@@ -81,6 +87,10 @@ summon a synthetic forest  -> generate_layer(prompt="synthetic forest")
 add a low unstable drone   -> generate_layer(prompt="low unstable drone")
 make a fake field recording -> generate_layer(prompt="fake field recording")
 generate a quiet machine   -> generate_layer(prompt="quiet machine ambience")
+generate bed low drone     -> generate_layer(prompt="low drone", intent="texture")
+generate hit metal clang   -> generate_layer(prompt="metal clang", duration=2, loop=False)
+regenerate                 -> regenerate()
+generate from layer two    -> generate_from(target=2, route="hybrid")
 ```
 
 ## listening commands
@@ -92,27 +102,22 @@ what is too dense          -> analyze_mix(focus="density")
 what changed in layer two  -> analyze_mix(target=2)
 find speech residue        -> analyze_mix(focus="speech")
 analyze the loop           -> analyze_mix()
+listen layer two           -> listen(target=2, route="hybrid")
+listen speculative         -> listen(target=selected, route="speculative")
 ```
 
 ## action types
 
-core action types:
+every action is a pydantic model in `src/oram/command/schemas.py`:
 
-- `record`
-- `stop_recording`
-- `kill_audio`
-- `overdub`
-- `select_layer`
-- `mute_layer`
-- `solo_layer`
-- `clear_layer`
-- `set_volume`
-- `set_pan`
-- `apply_effect`
-- `remove_effect`
-- `generate_layer`
-- `analyze_mix`
-- `save_session`
-- `export_mix`
-- `set_mode`
-- `quit`
+- transport: `record`, `stop_recording`, `kill_audio`, `overdub`,
+  `set_loop_region`
+- layers: `select_layer`, `mute_layer`, `solo_layer`, `clear_layer`,
+  `set_volume`, `set_pan`, `fork_layer`, `replace_layer`, `set_layer_mode`
+- effects: `apply_effect`, `remove_effect`
+- history: `undo`, `redo`
+- generation: `generate_layer`, `generate_from`, `regenerate`
+- listening: `listen`, `listen_again`, `analyze_mix`
+- session: `save_session`, `export_mix`, `name_session`, `open_session`,
+  `set_mode`, `quit`
+- `unknown` — nothing matched; never executed

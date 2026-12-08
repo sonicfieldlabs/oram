@@ -1,7 +1,8 @@
 """oram.logging — module-level logger configuration.
 
 §7.3: centralized logging for the oram project.
-all modules should use `from oram.logging import logger` instead of print().
+modules log through `logging.getLogger(__name__)` (children of "oram"),
+never print().
 """
 
 from __future__ import annotations

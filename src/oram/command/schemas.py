@@ -281,6 +281,22 @@ class ApplyEffectAction(BaseModel):
         return effect
 
 
+class UndoAction(BaseModel):
+    """step back through the session history."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["undo"] = "undo"
+
+
+class RedoAction(BaseModel):
+    """step forward through the session history."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["redo"] = "redo"
+
+
 class RemoveEffectAction(BaseModel):
     """undo the most recent destructive effect on a layer.
 
@@ -387,6 +403,15 @@ class NameSessionAction(BaseModel):
 
     action: Literal["name_session"] = "name_session"
     name: str = Field(min_length=1, max_length=64)
+
+
+class OpenSessionAction(BaseModel):
+    """replace the current layers with a saved session archive."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["open_session"] = "open_session"
+    name: str = Field("latest", min_length=1, max_length=128)
 
 
 class ReplaceLayerAction(BaseModel):
@@ -544,9 +569,12 @@ OramAction = Annotated[
     | SetPanAction
     | ApplyEffectAction
     | RemoveEffectAction
+    | UndoAction
+    | RedoAction
     | GenerateLayerAction
     | RegenerateAction
     | NameSessionAction
+    | OpenSessionAction
     | ListenAction
     | GenerateFromAction
     | ReplaceLayerAction

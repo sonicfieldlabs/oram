@@ -4,68 +4,68 @@
 
 ```
 oram/
-  app.py            main run loop, wiring, lifecycle
-  config.py         configuration from env/cli/defaults
-  types.py          LoopLayer, OramSession, Mode, CommandLogEntry
+  __main__.py       CLI: run, dashboard, daemon, export, doctor, credentials, lineage
+  app.py            terminal instrument (TUI) loop
+  config.py         configuration from environment / .env / CLI, validated
+  types.py          Layer, OramSession, Mode, LooperParams, CommandLogEntry
+
+  service/          the runtime every surface shares
+    runtime.py      OramRuntime: session, layers, engines, router, undo, devices
+    history.py      SessionHistory: bounded undo/redo of layer snapshots
+    stable_audio.py Stable Audio request models and engine selection
+    frames.py       change-only state frames with a heartbeat
 
   audio/
-    device.py       audio device listing and selection
-    engine.py       AudioEngine protocol, MockAudioEngine, RealAudioEngine
-    layer.py        layer state machine and operations
-    mixer.py        per-block mixing: mute/solo/volume/pan/sum/limiter
-    recorder.py     input capture to pending buffer, layer assignment
-    export.py       WAV export via soundfile
+    realtime.py     sounddevice engine: callback, recording, overdub, meters
+    engine.py       mock and unavailable engines
+    mixer.py        per-block mixing: varispeed, loop regions, mute/solo/pan, limiter
+    layer.py        LayerManager: layer state, buffer swaps, overdub, fork
+    playback.py     band-limited copies for playback above 1x
+    resample.py     polyphase resampling to the session rate
+    importer.py     decoding uploaded or generated audio into a layer
+    export.py       mix and stem WAV export
+    master_recorder.py  streaming master-bus capture
+    device.py       device listing
 
-  dsp/
-    reverse.py      buffer reversal
-    speed.py        speed ratio resampling (0.5x, 1.0x, 2.0x)
-    pitch.py        pitch shift ±12 semitones
-    filter.py       lowpass / highpass
-    reverb.py       schroeder-style reverb
-    fades.py        fade in/out, trim
-    granular.py     grain split, jitter, overlap-add
+  dsp/              offline effects, one module each (filter, reverb, delay,
+                    pitch, speed, stretch, granular, …) plus safety checks
 
   command/
-    keyboard.py     key event handling and routing
-    push_to_talk.py PTT command capture control
-    grammar.py      text normalization, layer/duration extraction, regex rules
-    parser.py       priority parser chain
-    router.py       action dispatcher to engine command queue
-    schemas.py      pydantic discriminated union for all action types
+    grammar.py      deterministic text → action rules
+    parser.py       rule parser chain
+    schemas.py      pydantic discriminated union of every action
+    router.py       ActionRouter: executes actions against layers and engines
+    keyboard.py     TUI key → action map
+    push_to_talk.py push-to-talk command capture
 
   agent/
-    controller.py   agent orchestration (rule parser + optional LLM)
-    rules.py        deterministic rule definitions
-    llm_adapter.py  LLM fallback via CLI providers (codex, opencode)
+    controller.py   rule parser first, optional LLM CLI fallback
+    llm_adapter.py  codex / opencode CLI backends
+    rules.py        rule definitions
 
-  stt/
-    base.py         STTAdapter protocol
-    mock.py         mock adapter for testing
-    whisper_local.py local whisper (base/small model)
+  ears/             listening: analyzer, four listening routes, musical
+                    features, mix context, listen-to-generate prompt compiler,
+                    markdown reports
 
-  summon/
-    base.py         SoundGenerator protocol
-    mock.py         procedural noise/drone/ambience
-    elevenlabs_sfx.py optional API generator
+  engines/
+    registry.py     available generation engines from config and keys
+    router.py       intent → engine choice, health, never crosses an explicit choice
+    stable_audio.py Stable Audio 3 local, Stability and fal adapters
+    elevenlabs.py   ElevenLabs adapters
+    local_runner.py procedural mock and local sidecar engines
+    sa3_launcher.py starts the local Stable Audio 3 server on demand
 
-  ears/
-    analyzer.py     local audio analysis (RMS, spectral, onset, fatigue)
-    report.py       markdown listening report generation
+  gateway/          ElevenLabs HTTP gateway (sfx, music, voice, scribe) and usage
+  stt/              speech-to-text: whisper (local), ElevenLabs, mock
+  summon/           procedural mock generator
+  archive/          session folders: save, open, refresh, lineage, command log
+  tui/              rich live display, meters, text waveforms
+  web/              optional FastAPI dashboard over OramRuntime, static UI
 
-  archive/
-    session.py      session folder and file management
-    log.py          JSONL command log and session.json
-    waveform_text.py text waveform with unicode blocks
-
-  tui/
-    app.py          rich live display
-    meters.py       level meter rendering
-    waveform.py     buffer waveform summary
-    theme.py        monochrome theme and visual vocabulary
-
-  web/
-    server.py       optional FastAPI dashboard
-    static/         compact browser control surface
+oram_daemon/        localhost API for the macOS app and plug-ins (LocalOramService)
+oram_library/       ORAM Library: generated sounds on disk plus a SQLite index
+oram_security/      credentials (Keychain), redaction, network allowlist, loopback checks
+oram_sa3_server/    local Stable Audio 3 HTTP server (wraps the stable-audio-3 checkout)
 ```
 
 ## threading model
@@ -73,10 +73,11 @@ oram/
 the critical architecture rule: never run AI, STT, file export, network calls,
 or heavy DSP inside the realtime audio callback.
 
-The current Python MVP routes validated actions through `ActionRouter` on the
-UI/server thread, while slow work is delegated to background workers. The audio
-engines still expose a command queue boundary for a future control-thread pass,
-but the current router does not depend on it.
+Every surface (TUI, dashboard, daemon) drives one `OramRuntime`, which routes
+validated actions through `ActionRouter`. The servers run slow work (effects,
+generation, analysis, file I/O, device changes) in worker threads, never on
+their event loop. Undo steps are taken by the runtime around each action that
+changes something (see docs/architecture/local-engine-boundary.md).
 
 ```
 keyboard / dashboard / push-to-talk
@@ -138,7 +139,7 @@ buffer into the target layer outside the realtime callback.
 mic input --> [callback] --> recording buffer (pending)
                          --> mixer output --> speakers
 
-recording stop --> concatenate --> normalize --> assign to layer
+recording stop --> trim to the take --> assign to layer
 
 voice command --> [engine PTT capture] --> STT --> text
 text --> parser --> validated action --> ActionRouter
@@ -151,7 +152,7 @@ export command --> WAV writer (worker) --> session folder
 
 ## state ownership
 
-- `OramSession` owns all `LoopLayer` instances and the mode/selection state
+- `OramSession` owns all `Layer` instances and the mode/selection state
 - layers own their audio buffers (numpy float32 arrays)
 - the mixer reads layer state but does not own it
 - validated actions are the only way UI/STT/LLM input mutates audio state
