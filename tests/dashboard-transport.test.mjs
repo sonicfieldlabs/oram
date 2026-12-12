@@ -198,3 +198,22 @@ test('generation jobs show source and destination, cancel by id and keep distinc
   assert.equal(actions[0].url, '/api/jobs/abc/cancel');
   assert.equal(byId('log-lines').children.filter(line => line.children[2].textContent === message).length, 2);
 });
+
+test('meter packets leave the controls alone and hidden tabs resume at the newest time', () => {
+  const { byId, document, socket } = dashboard('api');
+  const timer = element();
+  byId('btn-master-rec').querySelector = q => q === '.master-rec-timer' ? timer : null;
+  const send = data => socket.onmessage({ data: JSON.stringify(data) });
+  send({ master_recording: true, layers: [], can_undo: true });
+  byId('btn-undo').disabled = true;
+  const tick = seconds => send({ type: 'meters', layers: [], master_recording_seconds: seconds });
+  tick(21);
+  assert.match(timer.textContent, /21/);
+  assert.equal(byId('btn-undo').disabled, true);
+  document.hidden = true;
+  tick(42);
+  assert.match(timer.textContent, /21/);
+  document.hidden = false;
+  document.emit('visibilitychange', {});
+  assert.match(timer.textContent, /42/);
+});

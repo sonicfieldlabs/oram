@@ -18,7 +18,11 @@ final class LiveMeters: ObservableObject {
         for layer in state.layers {
             heads[layer.slot] = layer.playheadPct ?? 0
         }
-        // @Published fires on every assignment; only assign real changes
+        update(input: input, output: output, master: master, heads: heads)
+    }
+
+    func update(input: Double, output: Double, master: Double, heads: [Int: Double]) {
+        // @Published fires on every assignment. Only assign real changes.
         if input != inputLevel { inputLevel = input }
         if output != outputLevel { outputLevel = output }
         if master != masterRecordingSeconds { masterRecordingSeconds = master }
@@ -26,34 +30,31 @@ final class LiveMeters: ObservableObject {
     }
 }
 
-/// A decoded WebSocket frame plus a fingerprint of everything except meters.
-private struct StateFrame {
-    let state: EngineState
-    let structure: Data
+/// The first frame, structural changes and heartbeats contain full state.
+/// Older daemons always send full state and ignore the query parameter.
+private struct MeterPacket: Decodable {
+    struct Layer: Decodable {
+        let slot: Int
+        let playhead_pct: Double
+    }
 
-    private static let meterKeys = ["input_level", "output_level", "master_recording_seconds"]
-    private static let layerMeterKeys = ["playhead_pct", "output_level"]
+    let type: String
+    let input_level: Double
+    let output_level: Double
+    let master_recording_seconds: Double
+    let layers: [Layer]
+}
 
-    /// Runs off the main actor: decoding a frame 12 times a second is not UI work.
+private enum StateFrame {
+    case state(EngineState)
+    case meters(MeterPacket)
+
     static func decode(_ data: Data) -> StateFrame? {
-        guard let state = try? JSONDecoder().decode(EngineState.self, from: data) else { return nil }
-        guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return StateFrame(state: state, structure: data)
+        let decoder = JSONDecoder()
+        if let meters = try? decoder.decode(MeterPacket.self, from: data), meters.type == "meters" {
+            return .meters(meters)
         }
-        for key in meterKeys {
-            object.removeValue(forKey: key)
-        }
-        if let layers = object["layers"] as? [[String: Any]] {
-            object["layers"] = layers.map { layer in
-                var layer = layer
-                for key in layerMeterKeys {
-                    layer.removeValue(forKey: key)
-                }
-                return layer
-            }
-        }
-        let structure = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? data
-        return StateFrame(state: state, structure: structure)
+        return (try? decoder.decode(EngineState.self, from: data)).map(StateFrame.state)
     }
 }
 
@@ -88,7 +89,6 @@ final class AppStore: ObservableObject {
     private var libraryRevision = 0
     private var loadingLibrary = false
     private var lastFrameAt: Date?
-    private var stateStructure: Data?
     private var waveformCacheKeys: [Int: String] = [:]
     private var waveformFetches: Set<String> = []
     private var isShuttingDown = false
@@ -597,8 +597,6 @@ final class AppStore: ObservableObject {
     private func apply(state next: EngineState) {
         meters.update(from: next)
         state = next
-        // the next WebSocket frame is compared against this one afresh
-        stateStructure = nil
     }
 
     func connectWebSocket() {
@@ -609,8 +607,9 @@ final class AppStore: ObservableObject {
         components.host = metadata.host
         components.port = metadata.port
         components.path = "/ws"
+        components.queryItems = [URLQueryItem(name: "meters", value: "1")]
         if let token = metadata.auth?.token, metadata.auth?.enabled == true {
-            components.queryItems = [URLQueryItem(name: "token", value: token)]
+            components.queryItems?.append(URLQueryItem(name: "token", value: token))
         }
         guard let url = components.url else { return }
         let task = URLSession.shared.webSocketTask(with: url)
@@ -667,12 +666,17 @@ final class AppStore: ObservableObject {
     private func receive(_ frame: StateFrame) {
         retryDelay = 1
         lastFrameAt = Date()
-        meters.update(from: frame.state)
-        guard frame.structure != stateStructure else { return }
-        stateStructure = frame.structure
-        updateLibraryIfNeeded(frame.state)
-        state = frame.state
-        Task { await self.refreshWaveforms(for: frame.state) }
+        switch frame {
+        case .state(let next):
+            updateLibraryIfNeeded(next)
+            apply(state: next)
+            Task { await self.refreshWaveforms(for: next) }
+        case .meters(let packet):
+            var heads: [Int: Double] = [:]
+            for layer in packet.layers { heads[layer.slot] = layer.playhead_pct }
+            meters.update(input: packet.input_level, output: packet.output_level,
+                          master: packet.master_recording_seconds, heads: heads)
+        }
     }
 
     func refreshWaveforms(for state: EngineState) async {

@@ -27,16 +27,43 @@ v0.4.4:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import numpy as np
 
-from oram.audio.transport import PHASE_EPSILON, Playback, playback_transport
+from oram.audio.transport import PHASE_EPSILON, Playback, antialias_key, playback_transport
 from oram.types import LayerMode, LoopLayer
 
 # limiter release time constant (seconds): the gain recovers ~63% of the way
 # back to unity per LIMITER_RELEASE_SECONDS of below-threshold audio
 LIMITER_RELEASE_SECONDS = 0.15
+
+
+# The zero-phase response of the sixth-order Butterworth used by the
+# background builder is |H|². Sample its symmetric impulse once at startup.
+# The callback needs only a short periodic window and three cubic neighbours.
+_MAX_RATE = 8
+
+
+def _kernels():
+    omega = np.tan(np.pi * np.fft.rfftfreq(2048))
+    table = {}
+    for step in range(21, _MAX_RATE * 20 + 1):
+        speed = step / 20
+        # Truncate below -190 dB even near Nyquist, where settling is
+        # slower than a rule based only on the playback ratio suggests.
+        decay = math.atanh(math.sin(math.pi * 0.9 / speed) * math.sin(math.pi / 12))
+        radius = math.ceil(23 / decay)
+        response = 1 / (1 + (omega / math.tan(math.pi * 0.45 / speed)) ** 12)
+        impulse = np.fft.irfft(response)
+        taps = np.concatenate((impulse[-radius:], impulse[:radius + 1]))
+        table[speed] = taps / taps.sum()
+    return table
+
+
+_COLD_TAPS = _kernels()
+_MAX_TAPS = max(map(len, _COLD_TAPS.values()))
 
 
 @dataclass
@@ -59,6 +86,10 @@ class MixerWorkspace:
     fractions: np.ndarray  # (max_block,), float64 — floor of positions / fade temp
     interp: np.ndarray  # (max_block,), float32 — Catmull-Rom fraction t
     gains: np.ndarray  # (max_block,), float32
+    over: np.ndarray
+    window: np.ndarray
+    filtered: np.ndarray
+    cold: np.ndarray
     indices: np.ndarray  # (max_block,), intp
     prev_indices: np.ndarray   # (max_block,), intp
     next_indices: np.ndarray   # (max_block,), intp
@@ -85,6 +116,10 @@ class MixerWorkspace:
             fractions=np.zeros(max_block, dtype=np.float64),
             interp=np.zeros(max_block, dtype=np.float32),
             gains=np.zeros(max_block, dtype=np.float32),
+            over=np.zeros(max_block, dtype=bool),
+            cold=np.empty((_MAX_RATE * max_block + 4, channels), np.float32),
+            window=np.empty((max(2048, _MAX_RATE * max_block + _MAX_TAPS + 3), channels), np.float64, order="F"),
+            filtered=np.empty((_MAX_RATE * max_block + 4, channels), np.float64, order="F"),
             indices=_idx(),
             prev_indices=_idx(),
             next_indices=_idx(),
@@ -98,6 +133,7 @@ class Mixer:
     def __init__(self, sample_rate: int = 44100, channels: int = 2):
         self.sample_rate = sample_rate
         self.channels = channels
+        self._fast_unity = os.environ.get("ORAM_FAST_UNITY", "1") != "0"
         self._limiter_threshold = 0.95
         self._limiter_gain = 1.0  # smoothed gain state across blocks
 
@@ -196,42 +232,37 @@ class Mixer:
         any_solo: bool,
         workspace: MixerWorkspace | None = None,
     ) -> tuple[np.ndarray, float, float] | None:
-        lock = getattr(layer, "_buf_lock", None)
-        if lock is None:
-            return self._pull_and_advance_if_audible_unlocked(
-                layer,
-                block_size,
-                any_solo,
-                workspace,
-            )
-        with lock:
-            return self._pull_and_advance_if_audible_unlocked(
-                layer,
-                block_size,
-                any_solo,
-                workspace,
-            )
-
-    def _pull_and_advance_if_audible_unlocked(
-        self,
-        layer: LoopLayer,
-        block_size: int,
-        any_solo: bool,
-        workspace: MixerWorkspace | None = None,
-    ) -> tuple[np.ndarray, float, float] | None:
-        if layer.is_empty:
-            layer.playhead, layer._phase, layer._clock = 0, 0.0, None
-            return None
-        playback = playback_transport(layer)
-        if (any_solo and not layer.solo) or (not any_solo and layer.muted):
-            layer._swap_fade = None
+        # Only capture immutable references and commit cursor changes here.
+        # NumPy can release the GIL during DSP, even for a small block.
+        with layer._buf_lock:
+            if layer.is_empty:
+                layer.playhead, layer._phase, layer._clock = 0, 0.0, None
+                return None
+            playback = playback_transport(layer)
             playback.advance(layer, block_size)
-            return None
+            if (any_solo and not layer.solo) or (not any_solo and layer.muted):
+                layer._swap_fade = None
+                return None
+            source, filtered, fades = self._source(layer, playback)
+            volume, pan, fade = float(layer.volume), float(layer.pan), layer._swap_fade
+        block = self._render(source, filtered, fades, playback, block_size, workspace)
+        if fade is not None and self._blend(fade, block):
+            with layer._buf_lock:
+                if layer._swap_fade is fade:
+                    layer._swap_fade = None
+        return block, volume, pan
 
-        block = self._pull_block(layer, block_size, workspace, playback)
-        self._apply_swap_fade(layer, block)
-        playback.advance(layer, block_size)
-        return block, float(layer.volume), float(layer.pan)
+    @staticmethod
+    def _source(layer, playback):
+        cache = layer._aa_cache
+        loop = layer.looper
+        fades = (loop.fade_in_samples, loop.fade_out_samples) if (
+            layer.layer_mode == LayerMode.LOOPER and loop.enabled
+            and (loop.fade_in_samples or loop.fade_out_samples)
+        ) else None
+        if cache is not None and cache.matches(layer, playback):
+            return cache.audio, True, fades
+        return layer.buffer, False, fades
 
     def _pull_block(
         self,
@@ -245,24 +276,110 @@ class Mixer:
             return np.zeros((block_size, self.channels), dtype=np.float32)
 
         playback = playback or playback_transport(layer)
-        phase, start, end, speed, reverse = playback
-        buf = layer.buffer
-        cache = layer._aa_cache
-        if cache is not None and cache.matches(layer, playback):
-            buf = cache.audio
-            start, end = 0, len(buf)
+        return self._render(*self._source(layer, playback), playback, block_size, workspace)
 
+    def _render(self, buf, filtered, fades, playback, block_size, workspace):
+        phase, start, end, speed, reverse = playback
+        length = end - start
         if workspace is None:
             workspace = MixerWorkspace.create(block_size, channels=buf.shape[1])
+        if filtered:
+            start, end = 0, len(buf)
+        elif speed > _MAX_RATE:
+            # Extreme sampler transpositions can exceed the 8x looper
+            # limit. Integrate over the input footprint in bounded tiles.
+            region = buf[start:end]
+            block = self._integrate(region[::-1] if reverse else region, playback, block_size, workspace)
+            if fades:
+                self._apply_loop_fades_inplace(block, length, *fades, workspace)
+            return block
+        elif speed > 1.001:
+            # Filter in playback order, periodically extending only this
+            # region. Translate the cubic reader back to a local origin.
+            region = buf[start:end]
+            buf = self._cold_window(region[::-1] if reverse else region, playback, block_size, workspace)
+            if int(speed) == speed and int(phase) == phase:
+                block = workspace.scratch[:block_size]
+                block[:] = buf
+                if fades:
+                    np.multiply(workspace.frame_offsets[:block_size], speed, out=workspace.positions[:block_size])
+                    workspace.positions[:block_size] += phase
+                    self._apply_loop_fades_inplace(block, length, *fades, workspace)
+                return block
+            start, end, reverse = 0, len(buf), False
+            phase = 1.0 + (phase - math.floor(phase))
         block = self._resample_region_into(
             buf, start=start, end=end, phase=phase, speed=speed, block_size=block_size,
             reverse=reverse, workspace=workspace, out=workspace.scratch[:block_size],
         )
-        if layer.layer_mode == LayerMode.LOOPER and layer.looper.enabled:
-            self._apply_loop_fades_inplace(
-                block, end - start, layer.looper.fade_in_samples, layer.looper.fade_out_samples, workspace,
-            )
+        if fades:
+            if phase != playback.phase:
+                workspace.positions[:block_size] += math.floor(playback.phase) - 1
+            self._apply_loop_fades_inplace(block, length, *fades, workspace)
         return block
+
+    @staticmethod
+    def _periodic(source, base, dest):
+        """Copy a circular slice, including loops shorter than a block."""
+        n = len(dest)
+        first = min(n, len(source) - base)
+        dest[:first] = source[base:base + first]
+        if first < n:
+            done = min(n, len(source))
+            dest[first:done] = source[:done - first]
+            while done < n:
+                size = min(done, n - done)
+                dest[done:done + size] = dest[:size]
+                done += size
+
+    @staticmethod
+    def _integrate(region, playback, n, workspace):
+        positions = workspace.positions[:n]
+        out = workspace.scratch[:n]
+        speed = playback.speed
+        np.multiply(workspace.frame_offsets[:n], speed, out=positions)
+        positions += playback.phase
+        width = math.ceil(speed)
+        # The archive schema permits up to 2048x (+120 semitones + 1200 cents).
+        rows = max(1, len(workspace.window) // width)
+        for i in range(0, n, rows):
+            count = min(rows, n - i)
+            offsets = workspace.indices[:count]
+            offsets[:] = positions[i:i + count]
+            base = offsets[0]
+            offsets -= base
+            size = math.floor(playback.phase + (i + count) * speed) - base
+            window = workspace.window[:size]
+            Mixer._periodic(region, base % len(region), window)
+            dest = out[i:i + count]
+            np.add.reduceat(window, offsets, axis=0, out=dest)
+            divisor = workspace.gains[:count]
+            np.subtract(offsets[1:], offsets[:-1], out=divisor[:-1])
+            divisor[-1] = size - offsets[-1]
+            dest /= divisor[:, None]
+        return out
+
+    @staticmethod
+    def _cold_window(region, playback, n, workspace):
+        key = antialias_key(playback.speed)
+        taps = _COLD_TAPS[key]
+        size = math.ceil(n * playback.speed) + 4
+        window = workspace.window[:size + len(taps) - 1]
+        base = (math.floor(playback.phase) - 1 - len(taps) // 2) % len(region)
+        Mixer._periodic(region, base, window)
+        # Two bounded dot products per source frame. No filter design,
+        # whole-take padding or cache mutation on the callback thread.
+        windows = np.lib.stride_tricks.sliding_window_view(window, len(taps), axis=0)
+        if int(playback.speed) == playback.speed and int(playback.phase) == playback.phase:
+            # Every requested point is a source frame. Skip the unused FIR
+            # outputs rather than filtering up to seven intervening frames.
+            windows = windows[1:1 + n * int(playback.speed):int(playback.speed)]
+            size = n
+        filtered = workspace.filtered[:size]
+        for channel in range(region.shape[1]):
+            np.einsum("ij,j->i", windows[:, channel], taps, out=filtered[:, channel])
+        workspace.cold[:size] = filtered
+        return workspace.cold[:size]
 
     def _resample_region_into(
         self,
@@ -284,6 +401,12 @@ class Mixer:
         """
         region_len = max(1, int(end) - int(start))
         positions = workspace.positions[:block_size]
+        if speed == 1.0 and self._fast_unity and int(phase) == phase:
+            base = int(phase) % region_len
+            region = buf[start:end]
+            self._periodic(region[::-1] if reverse else region, base, out)
+            np.add(workspace.frame_offsets[:block_size], base, out=positions)
+            return out
         fractions = workspace.fractions[:block_size]
         interp = workspace.interp[:block_size]
         indices = workspace.indices[:block_size]
@@ -376,8 +499,11 @@ class Mixer:
     def _apply_swap_fade(layer: LoopLayer, block: np.ndarray) -> None:
         """blend the pending post-swap crossfade into *block*, in place."""
         fade = getattr(layer, "_swap_fade", None)
-        if fade is None:
-            return
+        if fade is not None and Mixer._blend(fade, block):
+            layer._swap_fade = None
+
+    @staticmethod
+    def _blend(fade, block: np.ndarray) -> bool:
         start = fade.position
         count = min(block.shape[0], fade.faded_tail.shape[0] - start)
         if count > 0 and block.ndim == 2 and block.shape[1] == fade.faded_tail.shape[1]:
@@ -385,8 +511,7 @@ class Mixer:
             head *= fade.ramp[start:start + count]
             head += fade.faded_tail[start:start + count]
             fade.position = start + count
-        if count <= 0 or fade.position >= fade.faded_tail.shape[0]:
-            layer._swap_fade = None
+        return count <= 0 or fade.position >= fade.faded_tail.shape[0]
 
     @staticmethod
     def _apply_loop_fades_inplace(
@@ -491,8 +616,14 @@ class Mixer:
         if peak * previous > threshold:
             target = threshold / peak
             # reach the target by the first sample that would clip at the old gain
-            over = np.flatnonzero(magnitude * previous > threshold)
-            ramp_end = int(over[0]) if over.size else n
+            if workspace is not None:
+                over = workspace.over[:n]
+                np.multiply(magnitude, previous, out=magnitude)
+                np.greater(magnitude, threshold, out=over)
+            else:
+                over = magnitude * previous > threshold
+            first = int(np.argmax(over))
+            ramp_end = first if over[first] else n
         else:
             release = math.exp(-n / (LIMITER_RELEASE_SECONDS * max(1, self.sample_rate)))
             target = 1.0 - (1.0 - previous) * release

@@ -103,8 +103,14 @@ struct DaemonReconnectTests {
                 try await Task.sleep(nanoseconds: 25_000_000)
             }
             precondition(live.state?.scene == "after-restart" && live.connectionStatus == "connected")
+            try Data().write(to: file.appendingPathExtension("full"))
+            for _ in 0..<80 {
+                if live.meters.inputLevel == 0.375 { break }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            precondition(live.meters.inputLevel == 0.375 && live.state?.inputLevel != 0.375)
             await live.shutdown()
-            print("Automatic authenticated HTTP and WebSocket recovery passed")
+            print("Authenticated recovery and meter-only delivery passed")
         }
     }
 }

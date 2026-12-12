@@ -185,6 +185,8 @@ class MockAudioEngine:
         if self._running:
             return
         self._running = True
+        self._filter_stop = threading.Event()
+        self.layers.start_filter_worker(self._filter_stop)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
@@ -192,6 +194,8 @@ class MockAudioEngine:
         """stop the mock audio engine."""
         self.stop_all_audio()
         self._running = False
+        if hasattr(self, "_filter_stop"):
+            self._filter_stop.set()
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
@@ -361,10 +365,6 @@ class MockAudioEngine:
             # decay input level when not recording and not capturing
             if not self._recording and not self._command_capture:
                 self._input_level = max(0.0, self._input_level * 0.95)
-
-            # keep band-limited copies for sped-up layers current (off the
-            # mixing path, as the real engine's maintenance thread does)
-            self.layers.refresh_antialias_caches()
 
             # simulate output mixing
             mixed = self.mixer.mix_block_and_advance(

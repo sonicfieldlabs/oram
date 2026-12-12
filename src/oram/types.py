@@ -196,6 +196,7 @@ class Layer:
         # FilteredRegion for the current buffer and range, read by the mixer above
         # unity speed; built off the audio thread, never serialized
         object.__setattr__(self, "_aa_cache", None)
+        object.__setattr__(self, "_aa_build", threading.Lock())
         # one-shot crossfade from the previous buffer after a swap (mixer-owned)
         object.__setattr__(self, "_swap_fade", None)
 

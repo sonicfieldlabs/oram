@@ -6,21 +6,14 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
-// Lock discipline
-// ---------------
-// stateLock (SpinLock) is shared with the audio thread, which only try-locks it
-// in process(). Everything else holds it for O(1) work: scalar changes, buffer
-// swaps (pointer moves) and bounded chunk copies. Nothing allocates or frees
-// memory while holding it. Buffers are allocated, resampled and copied before
-// the lock is taken, swapped in under it, and released after it.
-//
-// editLock (CriticalSection) serialises the non-audio writers that replace or
-// resize layer buffers (prepare, record start, clear, reset, import, restore,
-// history, edit write-back). Holding it may block other UI/worker threads, but
-// never the audio thread. Lock order: editLock, then stateLock.
+// Only control threads take locks (editLock before stateLock). process()
+// owns its clocks and recording cursors. It consumes the newest complete
+// command at block entry and publishes replaceable progress at block exit.
+// Hosts must not process two blocks concurrently on the same instance.
 class OramAudioCore
 {
 public:
@@ -49,9 +42,8 @@ public:
     };
 
 private:
-    struct Layer
+    struct Parameters
     {
-        juce::AudioBuffer<float> audio; // capacity; only [0, lengthSamples) is live
         int lengthSamples = 0;
         int playhead = 0;
         float volume = 1.0f;
@@ -68,6 +60,28 @@ private:
         // process() so UI volume/pan drags and mute/solo toggles don't click.
         float smoothedLeftGain = 0.0f;
         float smoothedRightGain = 0.0f;
+    };
+
+    struct Layer : Parameters
+    {
+        juce::AudioBuffer<float> audio;
+    };
+
+    struct VoiceState : Parameters
+    {
+        uint64_t revision = 0;
+        float* left = nullptr;
+        float* right = nullptr;
+        float peak = 0;
+    };
+
+    struct BlockState
+    {
+        std::array<VoiceState, maxLayers> voices {};
+        uint64_t serial = 0, reset = 0;
+        double rate = 44100;
+        int recording = -1, remaining = 0;
+        bool dub = false;
     };
 
 public:
@@ -145,7 +159,12 @@ public:
 
 private:
     class ScopedState;
-    class ScopedTryState;
+    void publish (bool stop = false) noexcept;
+    void receive() const noexcept;
+    void adopt (const BlockState&) noexcept;
+    void sendProgress() noexcept;
+    void copyOverdub (int slot, juce::AudioBuffer<float>& dest, int length) const;
+    template <typename Voices> static void prime (Voices&, int) noexcept;
 
     // grab / restore a copy of the selected layer's audio so the expensive
     // offline transforms (filter, reverb) run without holding any lock.
@@ -155,8 +174,6 @@ private:
                                  bool restart, HistoryEntry* history);
 
     void finishRecording() noexcept; // caller holds the state lock
-    Layer* currentRecordingLayer() noexcept;
-    const Layer* currentRecordingLayer() const noexcept;
     void beginHistory (HistoryEntry* history, bool includesAudio, size_t slotCount) const;
     static void takeLayerInto (HistoryEntry* history, size_t position, int index, Layer& live);
     static void compactHistory (HistoryEntry* history);
@@ -164,28 +181,43 @@ private:
     static void convertLayerRate (Layer& layer, double oldRate, double newRate);
     static void sanitizeLayer (Layer& layer, int maxSamples) noexcept;
     static void swapControls (Layer& a, Layer& b) noexcept;
-    static void keepPlayheadInRegion (Layer& layer) noexcept;
-    static int regionStart (const Layer& layer) noexcept;
-    static int regionEnd (const Layer& layer) noexcept;
-    static int regionLength (const Layer& layer) noexcept;
-    static float loopFadeGain (const Layer& layer, int phase, int length) noexcept;
+    static void keepPlayheadInRegion (Parameters& layer) noexcept;
+    static int regionStart (const Parameters& layer) noexcept;
+    static int regionEnd (const Parameters& layer) noexcept;
+    static int regionLength (const Parameters& layer) noexcept;
+    static float loopFadeGain (const Parameters& layer, int phase, int length) noexcept;
     static void clampLoopFades (Layer& layer) noexcept;
     static void resetLayerMetadata (Layer& layer) noexcept;
     static float panLeftGain (float pan) noexcept;
     static float panRightGain (float pan) noexcept;
 
-    mutable juce::SpinLock stateLock;
+    // Writer publishes a non-owning descriptor, then waits only for a
+    // pre-existing reader before retiring storage. No audio-side retry.
+    std::array<BlockState, 2> commands {};
+    std::atomic<int> published { 0 };
+    std::atomic<uint64_t> audioSequence { 0 };
+    uint64_t serial = 0, reset = 0;
+    BlockState render;
+
+    // Three slots: one owned by each side and a replaceable middle slot.
+    mutable std::array<BlockState, 3> progress {};
+    mutable std::atomic<int> middle { 1 };
+    mutable int reading = 0;
+    int writing = 2;
+    static constexpr int dirty = 4;
+    std::array<std::atomic<uint64_t>, 256> sampleVersions {};
+
+    mutable juce::CriticalSection stateLock;
     mutable juce::CriticalSection editLock;
-    std::array<Layer, maxLayers> layers;
+    mutable std::array<Layer, maxLayers> layers;
     std::array<uint64_t, maxLayers> revisions {};
-    std::array<float, maxLayers> peaks {};
+    mutable std::array<float, maxLayers> peaks {};
 
     double sampleRate = 44100.0;
     int channels = 2;
     int maxRecordSamples = 0;
     int selectedLayerIndex = 0;
-    int recordingLayerIndex = -1;
-    int recordWritePosition = 0;
-    int recordFramesRemaining = 0;
-    bool overdub = false;
+    mutable int recordingLayerIndex = -1;
+    mutable int recordFramesRemaining = 0;
+    mutable bool overdub = false;
 };

@@ -228,11 +228,24 @@ def waveform_peaks(layer, points: int) -> dict[str, Any]:
     starts = edges[:-1]
     valid = edges[1:] > starts
     safe_starts = np.minimum(starts, length - 1)
-    flat = buffer.reshape(length, -1)
-    lows = np.minimum.reduceat(flat, safe_starts, axis=0).min(axis=1)
-    highs = np.maximum.reduceat(flat, safe_starts, axis=0).max(axis=1)
-    sums = np.add.reduceat(np.square(flat, dtype=np.float64), safe_starts, axis=0).sum(axis=1)
-    counts = np.maximum(1, (edges[1:] - starts) * flat.shape[1])
+    channels = 1 if buffer.ndim == 1 else buffer.shape[1]
+    flat = buffer.reshape(-1)
+    offsets = safe_starts * channels
+    lows = np.minimum.reduceat(flat, offsets)
+    highs = np.maximum.reduceat(flat, offsets)
+    counts = np.maximum(1, (edges[1:] - starts) * channels)
+    # Bound the double-precision square temporary even for one very wide
+    # bucket. The partial first bucket of each tile goes to its original bin.
+    sums = np.zeros(points, dtype=np.float64)
+    tile = 65536
+    for start in range(0, len(flat), tile):
+        end = min(start + tile, len(flat))
+        first = np.searchsorted(offsets, start, side="right") - 1
+        last = np.searchsorted(offsets, end)
+        local = offsets[first:last] - start
+        local[0] = 0
+        squared = np.square(flat[start:end], dtype=np.float64)
+        sums[first:last] += np.add.reduceat(squared, local)
     rms = np.sqrt(sums / counts)
     lows = np.where(valid, lows, 0.0)
     highs = np.where(valid, highs, 0.0)
@@ -304,6 +317,7 @@ class OramRuntime:
             auto_listen=config.auto_listen,
         )
         self.layers = LayerManager(sample_rate=config.sample_rate, channels=config.channels_out)
+        self._waveform_workers = [threading.Lock() for _ in self.layers.layers]
         self.session.layers = self.layers.layers
         self.mutate_lock = self.layers.edit_lock
         self._master_lock = threading.Lock()
@@ -594,6 +608,10 @@ class OramRuntime:
             "master_recording_seconds": round(float(getattr(engine, "get_master_recording_seconds", lambda: 0.0)()), 2),
             "input_level": round(float(getattr(engine, "get_input_level", lambda: 0.0)()), 3),
             "output_level": round(float(getattr(engine, "get_output_level", lambda: 0.0)()), 3),
+            "audio_callbacks": getattr(engine, "callback_count", 0),
+            "audio_callback_max_ns": getattr(engine, "callback_max_ns", 0),
+            "audio_callback_overruns": getattr(engine, "callback_overruns", 0),
+            "audio_capture_missed_frames": getattr(engine, "capture_missed_frames", 0),
             "audio_callback_errors": int(getattr(engine, "_callback_error_count", 0)),
             "audio_input_overflows": getattr(engine, "input_overflows", 0),
             "audio_output_underflows": getattr(engine, "output_underflows", 0),
@@ -654,15 +672,11 @@ class OramRuntime:
             if reply["status"] == "error":
                 return ActionResult.reject(reply["message"], reply["error"])
             return ActionResult(reply["message"], Outcome(reply["outcome"]), changed=reply["changed"])
-        if name in _NO_HISTORY_ACTIONS and name not in {"select_layer", "kill_audio", "stop_recording", "set_mode", "name_session"}:
+        if name in _NO_HISTORY_ACTIONS and name not in {"select_layer", "kill_audio", "set_mode", "name_session"}:
             return self.router.route(action, raw_text=raw_text)
         with self.mutate_lock:
             if name in _NO_HISTORY_ACTIONS:
-                revision = self.session.edit_revision
-                result = self.router.route(action, raw_text=raw_text)
-                if name == "stop_recording" and revision != self.session.edit_revision:
-                    return ActionResult(str(result), changed=self.history.last_changed)
-                return result
+                return self.router.route(action, raw_text=raw_text)
             target = getattr(action, "target", None)
             layer = None
             if target == "all" and name not in {"mute_layer", "set_volume", "set_pan", "apply_effect"}:
@@ -812,7 +826,6 @@ class OramRuntime:
             return {**message.payload(), "recording": self.engine.is_recording}
         return {**message.payload(), "message": "recording started", "recording": True}
 
-    @_control_change
     def record_stop(self) -> dict[str, Any]:
         message = self.route(StopRecordingAction(), raw_text="api:stop")
         return {**message.payload(), "recording": self.engine.is_recording}
@@ -1124,18 +1137,21 @@ class OramRuntime:
         layer, error = self._layer_or_error(target)
         if error:
             return {**error, "error": "invalid layer", "target": target}
-        key = (layer.id, layer.waveform_revision, layer.take_version, points)
-        with self._waveform_lock:
-            cached = self._waveform_cache.get(key)
-            if cached is not None:
-                self._waveform_cache.move_to_end(key)
-                return cached
-        result = waveform_peaks(layer, points)
-        with self._waveform_lock:
-            self._waveform_cache[key] = result
-            while len(self._waveform_cache) > _WAVEFORM_CACHE_MAX:
-                self._waveform_cache.popitem(last=False)
-        return result
+        # Coalesce repeated requests for a slot without blocking other slots.
+        with self._waveform_workers[layer.slot]:
+            key = (layer.id, layer.waveform_revision, layer.take_version, points)
+            with self._waveform_lock:
+                cached = self._waveform_cache.get(key)
+                if cached is not None:
+                    self._waveform_cache.move_to_end(key)
+                    return cached
+            result = waveform_peaks(layer, points)
+            if result["revision"] == key[1]:
+                with self._waveform_lock:
+                    self._waveform_cache[key] = result
+                    while len(self._waveform_cache) > _WAVEFORM_CACHE_MAX:
+                        self._waveform_cache.popitem(last=False)
+            return result
 
     # ── session settings (not undoable: they are UI state, not content) ──
 

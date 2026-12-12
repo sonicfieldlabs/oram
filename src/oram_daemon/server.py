@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import logging
 import os
 import secrets
@@ -23,7 +22,7 @@ from oram import __version__
 from oram.audio.importer import MAX_UPLOAD_BYTES
 from oram.config import OramConfig, load_dotenv
 from oram.service import OramRuntime
-from oram.service.frames import FrameGate
+from oram.service.frames import FrameGate, SharedFrames
 from oram.service.job_api import install_jobs
 from oram.service.stable_audio import StableAudioRenderRequest
 from oram_daemon.metadata import (
@@ -425,7 +424,7 @@ def create_app(
 
     @app.get("/state")
     async def state():
-        return service.state()
+        return await asyncio.to_thread(service.state)
 
     @app.get("/providers")
     async def providers():
@@ -716,6 +715,8 @@ def create_app(
             return JSONResponse({"error": "not_found"}, status_code=404)
         return {"status": "ok", "path": str(path)}
 
+    frames = SharedFrames(service.state)
+
     @app.websocket("/ws")
     async def websocket_state(ws: WebSocket):
         if not is_loopback_host(ws.headers.get("host")) or not is_loopback_origin(ws.headers.get("origin")):
@@ -738,18 +739,17 @@ def create_app(
                     return
 
         disconnected = asyncio.create_task(wait_for_disconnect())
-        gate = FrameGate()
+        gate = FrameGate(meters=ws.query_params.get("meters") == "1")
         try:
             while True:
-                frame = json.dumps(service.state())
-                # unchanged frames are skipped, apart from a periodic heartbeat
-                if gate.should_send(frame):
-                    await ws.send_text(frame)
+                frame = gate.select(await frames.latest())
+                if frame is not None:
+                    await asyncio.wait_for(ws.send_text(frame), timeout=2)
                 await asyncio.wait((disconnected,), timeout=1 / 12)
                 if disconnected.done():
                     disconnected.result()
                     return
-        except (WebSocketDisconnect, RuntimeError):
+        except (WebSocketDisconnect, RuntimeError, asyncio.TimeoutError):
             return
         finally:
             disconnected.cancel()

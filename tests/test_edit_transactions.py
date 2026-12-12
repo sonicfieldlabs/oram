@@ -789,3 +789,32 @@ def test_late_writer_failure_reports_only_the_recovery_path(runtime, device, mon
     assert receipt["status"] == "error" and not path.exists()
     assert receipt["partial_path"] == status["partial_path"]
     np.testing.assert_array_equal(sf.read(receipt["partial_path"])[0], block)
+
+
+def test_slow_stop_preserves_reservation_without_blocking_silence(runtime, device, monkeypatch):
+    started, release = Event(), Event()
+    original = runtime.layers.assign_recording
+
+    def blocked(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        original(*args, **kwargs)
+
+    fill(runtime, 1)
+    runtime.record_start(1)
+    block = np.full((512, 2), 0.25, dtype="f")
+    feed(device, block)
+    monkeypatch.setattr(runtime.layers, "assign_recording", blocked)
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(runtime.record_stop)
+        try:
+            assert started.wait(2)
+            assert runtime.reset()["error"] == "busy"
+            assert pool.submit(runtime.command, "silence").result(timeout=2)["status"] == "ok"
+            assert runtime.layers.layers[1].muted
+        finally:
+            release.set()
+        assert pending.result(timeout=2)["status"] == "ok"
+    layer = runtime.layers.layers[0]
+    np.testing.assert_array_equal(layer.buffer, block)
+    assert layer.muted and not device.is_recording

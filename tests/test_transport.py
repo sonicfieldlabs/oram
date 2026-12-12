@@ -68,7 +68,15 @@ def test_region_clock_and_export(tmp_path, mode, length, speed, reverse):
     sizes = [1, 31, 257, 511, 64, 513, 7, 733]
     # The first block follows a live region move from outside the new range.
     layer.playhead, layer._phase = 5, 5.75
-    expected = _reference(region, speed, reverse, sum(sizes))
+    # The first live block is low-passed even before cache publication.
+    # Independently apply the periodic Butterworth response in the DFT.
+    cold = region
+    if speed > 1:
+        f = np.fft.rfftfreq(length)
+        h = 1 / (1 + (np.tan(np.pi * f) / np.tan(np.pi * 0.45 / speed)) ** 12)
+        spectrum = np.fft.rfft(region.astype(np.float64), axis=0)
+        cold = np.fft.irfft(spectrum * h[:, None], n=length, axis=0)
+    expected = _reference(cold, speed, reverse, sum(sizes))
     np.testing.assert_allclose(Mixer().mix_block([layer], sum(sizes)), expected, atol=5e-8)
     np.testing.assert_allclose(_stream(layer, sizes), expected, atol=5e-8)
     assert layer._phase == pytest.approx(123 + (sum(sizes) * speed) % length)

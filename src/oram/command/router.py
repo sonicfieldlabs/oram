@@ -289,7 +289,7 @@ class ActionRouter:
         # publication. Selection may have moved to another layer since Start.
         if captured is None:
             return ActionResult("recording stopped (no audio captured)", Outcome.UNCHANGED)
-        return "recording stopped"
+        return ActionResult("recording stopped", changed=self.history.last_changed if self.history else ())
 
     def _handle_kill_audio(self) -> str:
         results = self.layers.silence_all()
@@ -968,10 +968,11 @@ class ActionRouter:
                     lock = getattr(source_layer, "_buf_lock", None)
                     if lock is not None:
                         with lock:
-                            source_audio = np.asarray(source_layer.buffer, dtype=np.float32)
-                            if source_audio.flags.writeable:
-                                source_audio = source_audio.copy()
+                            source = source_layer.buffer
                             source_sample_rate = int(source_layer.sample_rate)
+                        source_audio = np.asarray(source, dtype=np.float32)
+                        if source_audio.flags.writeable:
+                            source_audio = source_audio.copy()
                     else:
                         source_audio = np.asarray(source_layer.buffer, dtype=np.float32).copy()
                         source_sample_rate = int(source_layer.sample_rate)

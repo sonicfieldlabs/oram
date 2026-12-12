@@ -18,8 +18,8 @@
   function connect() {
     connection++;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const tokenQuery = _authToken ? `?token=${encodeURIComponent(_authToken)}` : '';
-    ws = new WebSocket(`${proto}//${location.host}/ws${tokenQuery}`);
+    const tokenQuery = _authToken ? `&token=${encodeURIComponent(_authToken)}` : '';
+    ws = new WebSocket(`${proto}//${location.host}/ws?meters=1${tokenQuery}`);
 
     ws.onopen = () => {
       retryDelay = 500;
@@ -48,12 +48,22 @@
                data.status === 'error' ? '✕' : '→');
       } else if (data.type === 'listen_result' || data.type === 'generate_result') {
         addLog(data.message, 'listen', '👂');
+      } else if (data.type === 'meters') {
+        if (!state.layers) return;
+        const {type, layers, ...levels} = data;
+        Object.assign(state, levels);
+        for (const meter of layers) {
+          const layer = state.layers[meter.slot - 1];
+          if (layer?.slot === meter.slot) Object.assign(layer, meter);
+        }
+        queueMeters();
       } else if (data.type) {
         // any other typed frame is a notification, not a full state snapshot —
         // never assign it to `state` (it would blank the UI)
       } else {
+        const previous = state;
         state = data;
-        render(state);
+        if (!document.hidden) render(state, previous);
       }
     };
   }
@@ -396,7 +406,85 @@
     }
   }
 
-  function render(s) {
+  let meterPending = false;
+  function queueMeters() {
+    if (document.hidden || meterPending) return;
+    const paint = () => {
+      meterPending = false;
+      if (document.hidden) return;
+      renderLevels(state);
+      if (state.master_recording) updateMasterRecordButton(true, state.master_recording_seconds || 0);
+      state.layers?.forEach((layer, i) => paintCursor(i, layer));
+    };
+    meterPending = true;
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(paint);
+    else paint();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.layers) render(state);
+  });
+
+  function renderLevels(s) {
+    // meters — smoothed with pro ballistics
+    const rawIn = s.input_level || 0;
+    const rawOut = s.output_level || 0;
+
+    smoothedIn = rawIn > smoothedIn ? rawIn * 0.8 + smoothedIn * 0.2 : rawIn * 0.25 + smoothedIn * 0.75;
+    smoothedOut = rawOut > smoothedOut ? rawOut * 0.8 + smoothedOut * 0.2 : rawOut * 0.25 + smoothedOut * 0.75;
+
+    const inDb = linearToDb(smoothedIn);
+    const outDb = linearToDb(smoothedOut);
+
+    // meter dots — classify level into off/low/mid/hot
+    function dotClass(db) {
+      if (db <= -60) return 'meter-dot';
+      if (db > -3) return 'meter-dot level-hot';
+      if (db > -18) return 'meter-dot level-mid';
+      return 'meter-dot level-low';
+    }
+    if (meterDotIn) meterDotIn.className = dotClass(inDb) + ' meter-dot-in';
+    if (meterDotOut) meterDotOut.className = dotClass(outDb) + ' meter-dot-out';
+  }
+
+  function paintCursor(i, layer) {
+    const shell = document.getElementById('layer-' + i)?.querySelector('.waveform-shell');
+    if (shell) renderPlayhead(shell, layer);
+  }
+
+  function renderPlayhead(shell, layer) {
+    // DOM playhead — smooth interpolation, skips transition on transport wraps
+    const playhead = shell.querySelector('.playhead');
+    if (playhead) {
+      const newPct = visualPlayheadPct(layer);
+      const isPlaying = layer.state !== 'empty' && newPct > 0;
+      shell.classList.toggle('has-audio', isPlaying);
+      shell.classList.toggle('reverse-playback', !!layer.playback_reverse);
+      const oldPct = parseFloat(playhead.dataset.pct || '0');
+      const wasReverse = playhead.dataset.reverse === 'true';
+      const reverseChanged = wasReverse !== !!layer.playback_reverse;
+      const crossedWrap = layer.playback_reverse
+        ? newPct > oldPct + 1.5
+        : newPct < oldPct - 1.5;
+      // A loop wrap, seek/reset, or reverse toggle should not animate through the audio.
+      if (reverseChanged || Math.abs(newPct - oldPct) > 8 || crossedWrap) {
+        shell.classList.add('playhead-jump');
+        playhead.style.left = newPct + '%';
+        // Keep transition suppression through paint without a layout read.
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => requestAnimationFrame(() => shell.classList.remove('playhead-jump')));
+        } else {
+          shell.classList.remove('playhead-jump');
+        }
+      } else {
+        playhead.style.left = newPct + '%';
+      }
+      playhead.dataset.pct = String(newPct);
+      playhead.dataset.reverse = String(!!layer.playback_reverse);
+    }
+  }
+
+  function render(s, previous) {
     // update sa3 service url setting from server config
     const sa3ServiceUrlInput = document.getElementById('sa3-service-url');
     if (sa3ServiceUrlInput && s.stable_audio_service_url && !sa3ServiceUrlInput._userEdited) {
@@ -440,32 +528,14 @@
     const selIdx = s.selected_layer != null ? s.selected_layer : 0;
     updateLayerBadge(selIdx);
 
-    // meters — smoothed with pro ballistics
-    const rawIn = s.input_level || 0;
-    const rawOut = s.output_level || 0;
-
-    smoothedIn = rawIn > smoothedIn ? rawIn * 0.8 + smoothedIn * 0.2 : rawIn * 0.25 + smoothedIn * 0.75;
-    smoothedOut = rawOut > smoothedOut ? rawOut * 0.8 + smoothedOut * 0.2 : rawOut * 0.25 + smoothedOut * 0.75;
-
-    const inDb = linearToDb(smoothedIn);
-    const outDb = linearToDb(smoothedOut);
-
-    const inPct = Math.max(0, Math.min(100, ((inDb + 60) / 60) * 100));
-    const outPct = Math.max(0, Math.min(100, ((outDb + 60) / 60) * 100));
-
-    // meter dots — classify level into off/low/mid/hot
-    function dotClass(db) {
-      if (db <= -60) return 'meter-dot';
-      if (db > -3) return 'meter-dot level-hot';
-      if (db > -18) return 'meter-dot level-mid';
-      return 'meter-dot level-low';
-    }
-    if (meterDotIn) meterDotIn.className = dotClass(inDb) + ' meter-dot-in';
-    if (meterDotOut) meterDotOut.className = dotClass(outDb) + ' meter-dot-out';
+    renderLevels(s);
 
     // layers
     if (s.layers) {
       s.layers.forEach((layer, i) => {
+        const before = previous?.layers?.[i];
+        if (before && (i === s.selected_layer) === (i === previous.selected_layer) &&
+            JSON.stringify(before) === JSON.stringify(layer)) return;
         renderLayer(i, layer, s.selected_layer);
       });
 
@@ -662,32 +732,7 @@
         }
       }
 
-      // DOM playhead — smooth interpolation, skips transition on transport wraps
-      const playhead = shell.querySelector('.playhead');
-      if (playhead) {
-        const newPct = visualPlayheadPct(layer);
-        const isPlaying = !isEmpty && newPct > 0;
-        shell.classList.toggle('has-audio', isPlaying);
-        shell.classList.toggle('reverse-playback', !!layer.playback_reverse);
-        const oldPct = parseFloat(playhead.dataset.pct || '0');
-        const wasReverse = playhead.dataset.reverse === 'true';
-        const reverseChanged = wasReverse !== !!layer.playback_reverse;
-        const crossedWrap = layer.playback_reverse
-          ? newPct > oldPct + 1.5
-          : newPct < oldPct - 1.5;
-        // A loop wrap, seek/reset, or reverse toggle should not animate through the audio.
-        if (reverseChanged || Math.abs(newPct - oldPct) > 8 || crossedWrap) {
-          shell.classList.add('playhead-jump');
-          playhead.style.left = newPct + '%';
-          // force reflow so the transition reset takes effect before next tick
-          void playhead.offsetWidth;
-          shell.classList.remove('playhead-jump');
-        } else {
-          playhead.style.left = newPct + '%';
-        }
-        playhead.dataset.pct = String(newPct);
-        playhead.dataset.reverse = String(!!layer.playback_reverse);
-      }
+      renderPlayhead(shell, layer);
     }
 
     // waveform — playhead is now a DOM overlay, so canvas redraws only on real changes
@@ -2431,6 +2476,7 @@
   }
 
   function updateMixerLive() {
+    if (document.hidden) return;
     if (!mixerPanel || mixerPanel.classList.contains('hidden')) {
       clearInterval(_mixerUpdateTimer);
       _mixerUpdateTimer = null;

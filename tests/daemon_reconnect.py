@@ -38,6 +38,7 @@ async def daemon(file, scene):
         async def relay(message):
             await send(message)
             if message["type"] == "websocket.accept":
+                assert b"meters=1" in scope["query_string"]
                 connected.set()
 
         await app(scope, receive, relay)
@@ -84,6 +85,11 @@ async def verify(file):
             assert old_port != new_port
             await asyncio.wait_for(second.wait(), 8)
             service.session.scene = "after-restart"
+            while not file.with_suffix(".json.full").exists():
+                if process.returncode is not None:
+                    raise RuntimeError("Swift store did not receive the new scene")
+                await asyncio.sleep(0.01)
+            service.engine.get_input_level = lambda: 0.375
             assert await process.wait() == 0
     finally:
         if process and process.returncode is None:

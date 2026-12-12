@@ -9,7 +9,11 @@ four modes of listening, each producing structured reports:
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import logging
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -105,6 +109,22 @@ class TechnicalRoute:
     """listens like an audio engineer. local analysis, no LLM needed."""
 
     def listen(self, buffer: np.ndarray, sample_rate: int) -> ListeningReport:
+        # A content key covers the exact listening window across copies,
+        # edits and loop moves. Retain only compact local measurements.
+        if not buffer.flags.c_contiguous or buffer.size == 0 or buffer.nbytes > 16 * 1024**2:
+            return self._measure(buffer, sample_rate)
+        key = (sample_rate, buffer.shape, buffer.dtype.str, hashlib.blake2b(buffer, digest_size=16).digest())
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                return copy.deepcopy(hit)
+        return self._measure(buffer, sample_rate, key)
+
+    _lock = threading.Lock()
+    _cache: OrderedDict[tuple, ListeningReport] = OrderedDict()
+
+    def _measure(self, buffer, sample_rate, key=None):
         analysis = analyze_buffer(buffer, sample_rate)
         duration = len(buffer) / sample_rate
 
@@ -113,6 +133,7 @@ class TechnicalRoute:
             from oram.ears.musical_features import extract_musical_features
             mf = extract_musical_features(buffer, sample_rate)
         except Exception:
+            key = None
             log.warning("musical feature extraction failed", exc_info=True)
             from oram.ears.musical_features import MusicalFeatures
             mf = MusicalFeatures()
@@ -303,6 +324,11 @@ class TechnicalRoute:
             tech.possible_source = "unclassified sound material"
 
         report = ListeningReport(route="technical", technical=tech, raw_analysis=analysis)
+        if key is not None:
+            with self._lock:
+                self._cache[key] = copy.deepcopy(report)
+                if len(self._cache) > 32:
+                    self._cache.popitem(last=False)
         return report
 
 

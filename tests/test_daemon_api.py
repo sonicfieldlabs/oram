@@ -343,3 +343,17 @@ def test_daemon_pan_route_and_validation(tmp_path):
         assert service.layers.layers[1].pan == -0.5
         assert client.post("/layer/pan", json={"target": 2, "pan": 3}).status_code == 422
         assert client.post("/layer/volume", json={"target": 99, "volume": 1}).status_code == 400
+
+
+def test_meter_subscription_keeps_errors_and_structure(tmp_path, monkeypatch):
+    service, app = _daemon(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        with client.websocket_connect("ws://127.0.0.1/ws?meters=1") as ws:
+            first = ws.receive_json()
+            assert first["version"] and "waveform" in first["layers"][0]
+            monkeypatch.setattr(service.engine, "get_input_level", lambda: 0.625)
+            meter = ws.receive_json()
+            assert meter["type"] == "meters" and meter["input_level"] == 0.625
+            assert "waveform" not in meter["layers"][0]
+            service.engine.capture_error = "disconnected"
+            assert ws.receive_json()["capture_error"] == "disconnected"

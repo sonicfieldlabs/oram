@@ -6,6 +6,7 @@ and mode-specific behavior (recorder, looper, sampler).
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import uuid
@@ -19,6 +20,9 @@ from oram.audio.transport import FilteredRegion, absolute_position, antialias_ke
 from oram.constants import MAX_LAYERS
 from oram.dsp.safety import coerce_audio_buffer, smoothstep
 from oram.types import GenerationEngine, Layer, LayerMode, LayerState, ListeningRoute, SourceType
+
+log = logging.getLogger(__name__)
+MAX_FILTER_BYTES = 64 * 1024 * 1024  # per live slot, one region per slot
 
 
 class SwapFade:
@@ -43,6 +47,7 @@ class LayerManager:
     def __init__(self, sample_rate: int = 44100, channels: int = 2):
         self.sample_rate = sample_rate
         self.channels = channels
+        self._filter_errors: dict[int, str] = {}
         self.layers: list[Layer] = [
             Layer(
                 id=f"layer-{i + 1:03d}",
@@ -134,22 +139,46 @@ class LayerManager:
         """Only the reservation owner can publish a take and its undo entry."""
         with self.edit_lock:
             version = layer.take_version
-            try:
-                if self._capture != (capture_id, layer.slot, version):
-                    raise RuntimeError("take changed during recording")
-                if buffer is not None and len(buffer):
-                    if overdub:
-                        self.overdub(layer, buffer, transport=transport)
+            reservation = (capture_id, layer.slot, version)
+            if self._capture != reservation:
+                raise RuntimeError("take changed during recording")
+            staged = copy_layer(layer)
+        try:
+            if buffer is None or not len(buffer):
+                return
+            # Nothing writable is shared with playback. The reservation keeps
+            # the source stable while other slots and Silence remain usable.
+            if overdub:
+                self.overdub(staged, buffer, transport=transport)
+            else:
+                self.assign_recording(staged, buffer)
+            with self.edit_lock:
+                with layer._buf_lock:
+                    if self._capture != reservation or layer.take_version != version:
+                        raise RuntimeError("take changed during recording")
+                    if not overdub:
+                        self._clear_provenance(layer)
+                        layer.playhead, layer._phase = 0, 0.0
+                        layer.muted = silent or self._capture_muted
+                        self._reset_playback_modifiers(layer)
                     else:
-                        self.assign_recording(layer, buffer, muted=silent or self._capture_muted)
-            finally:
-                self.release_capture(capture_id, layer.take_version != version)
+                        layer._effect_epoch += 1
+                    layer.buffer = staged.buffer
+                    if not overdub:
+                        self._reset_loop_region(layer)
+                    layer.duration_seconds = staged.duration_seconds
+                    layer.waveform_data = staged.waveform_data
+                    self._new_audio(layer, new_take=not overdub)
+                self.release_capture(capture_id, True)
+        finally:
+            self.release_capture(capture_id)
 
     @staticmethod
     def _new_audio(layer: Layer, *, new_take: bool) -> None:
         """Give a published buffer a new identity without changing its slot."""
         layer.take_version += 1
         layer.waveform_revision += 1
+        layer._aa_cache = None
         layer.audio_id = None if layer.is_empty else uuid.uuid4().hex
         if new_take:
             layer._effect_epoch += 1
@@ -260,10 +289,31 @@ class LayerManager:
 
     # --- band-limited playback for speeds above unity ---
 
+    def start_filter_worker(self, stop: threading.Event) -> threading.Thread:
+        def prepare():
+            while not stop.is_set():
+                self.refresh_antialias_caches()
+                stop.wait(0.05)
+
+        worker = threading.Thread(target=prepare, name="oram-speed-cache", daemon=True)
+        worker.start()
+        return worker
+
     def refresh_antialias_caches(self) -> None:
         """Prepare sped-up playback outside the audio callback."""
         for layer in self.layers:
-            self.refresh_antialias_cache(layer)
+            if not layer._aa_build.acquire(blocking=False):
+                continue
+            try:
+                self.refresh_antialias_cache(layer)
+                self._filter_errors.pop(layer.slot, None)
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                if self._filter_errors.get(layer.slot) != message:
+                    log.exception("speed preparation failed for layer %d", layer.slot + 1)
+                    self._filter_errors[layer.slot] = message
+            finally:
+                layer._aa_build.release()
 
     @staticmethod
     def refresh_antialias_cache(layer: Layer) -> None:
@@ -283,7 +333,22 @@ class LayerManager:
         # Only the audible region is periodic. The immutable source identity
         # also distinguishes revisions that have identical loop boundaries.
         start, end = playback.start, playback.end
-        audio = _band_limit_for_speed(buf[start:end], key)
+        if buf[start:end].nbytes > MAX_FILTER_BYTES:
+            with layer._buf_lock:
+                if layer.buffer is buf:
+                    layer._aa_cache = None
+            return
+
+        def superseded():
+            with layer._buf_lock:
+                if layer.buffer is not buf:
+                    return True
+                current = playback_transport(layer)
+                return (current.start, current.end, antialias_key(current.speed)) != (start, end, key)
+
+        audio = _band_limit_for_speed(buf[start:end], key, cancelled=superseded)
+        if audio is None:
+            return
         candidate = FilteredRegion(buf, key, start, end, audio)
         with layer._buf_lock:
             if candidate.matches(layer, playback_transport(layer)):
@@ -333,6 +398,8 @@ class LayerManager:
     def silence_all(self) -> list[str]:
         """force every non-empty layer into a silent playback state."""
         results: list[str] = []
+        if self._capture is not None:
+            self._capture_muted = True
         for layer in self.layers:
             with layer._buf_lock:
                 layer.solo = False
@@ -372,7 +439,7 @@ class LayerManager:
 
         # gentle clipping protection: only rescale when actually about to clip,
         # so repeated overdubs don't audibly duck the existing material
-        peak = float(np.max(np.abs(buf)))
+        peak = max(float(buf.max()), -float(buf.min()))
         if peak > 0.99:
             buf *= 0.98 / peak
 
@@ -725,7 +792,9 @@ def restore_after_recording(layer: Layer | None) -> None:
         layer.state = LayerState.MUTED if layer.muted else LayerState.ACTIVE
 
 
-def _band_limit_for_speed(buf: np.ndarray, speed: float) -> np.ndarray:
+def _band_limit_for_speed(
+    buf: np.ndarray, speed: float, *, cancelled: Callable[[], bool] | None = None,
+) -> np.ndarray | None:
     """low-pass *buf* so that playing it at *speed* stays below Nyquist.
 
     zero-phase (forward-backward) and filtered circularly, so the loop seam
@@ -735,11 +804,27 @@ def _band_limit_for_speed(buf: np.ndarray, speed: float) -> np.ndarray:
 
     length = buf.shape[0]
     sos = butter(6, min(0.95, 0.9 / speed), btype="low", output="sos")
-    # Even a one-sample cycle needs more than sosfiltfilt's 21-frame pad.
+    # Keep the original circular boundary conditions. Interior tiles overlap
+    # by more than the settling time of the slowest pole in either direction.
     pad = max(64, min(length, 4096))
-    padded = np.pad(buf, ((pad, pad), (0, 0)), mode="wrap")
-    filtered = sosfiltfilt(sos, padded, axis=0)[pad:pad + length]
-    out = np.ascontiguousarray(filtered, dtype=np.float32)
+    margin = max(128, min(131072, math.ceil(64 * speed)))
+    out = np.empty_like(buf, dtype=np.float32, order="C")
+    tile = 131072
+    for start in range(0, length, tile):
+        if cancelled is not None and cancelled():
+            return None
+        end = min(start + tile, length)
+        lo, hi = max(-pad, start - margin), min(length + pad, end + margin)
+        if start == 0:
+            lo = -pad
+        if end == length:
+            hi = length + pad
+        if lo < 0 or hi > length:
+            chunk = buf[np.arange(lo, hi) % length]
+        else:
+            chunk = buf[lo:hi]
+        filtered = sosfiltfilt(sos, chunk, axis=0)
+        out[start:end] = filtered[start - lo:end - lo]
     out.setflags(write=False)
     return out
 

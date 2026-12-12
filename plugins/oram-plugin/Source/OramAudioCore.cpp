@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <thread>
 
 #if ORAM_LOCK_AUDIT && JUCE_MAC
  #include <malloc/malloc.h>
@@ -17,7 +18,22 @@ namespace
 {
 constexpr uint32_t stateMagic = 0x4f52414d; // ORAM
 constexpr uint32_t stateVersion = 2;
-constexpr int copyChunk = 2048;
+static_assert (std::atomic<uint64_t>::is_always_lock_free && std::atomic<int>::is_always_lock_free);
+
+// A live overdub is the sole in-place writer. The native targets use
+// Clang/GCC atomic access to existing planar floats (C++17 has no atomic_ref).
+static_assert (__atomic_always_lock_free (sizeof (float), nullptr));
+float readSample (const float* sample) noexcept
+{
+    float value;
+    __atomic_load (sample, &value, __ATOMIC_RELAXED);
+    return value;
+}
+
+void writeSample (float* sample, float value) noexcept
+{
+    __atomic_store (sample, &value, __ATOMIC_RELAXED);
+}
 
 int markerFrame (double percent, int length)
 {
@@ -139,54 +155,34 @@ void exit()
 class OramAudioCore::ScopedState
 {
 public:
-    explicit ScopedState (const OramAudioCore& core) : lock (core.stateLock)
+    explicit ScopedState (const OramAudioCore& owner) : core (owner)
     {
-        lock.enter();
+        core.stateLock.enter();
        #if ORAM_LOCK_AUDIT
         lockAudit::enter();
        #endif
+        core.receive();
+    }
+
+    explicit ScopedState (OramAudioCore& owner) : ScopedState (std::as_const (owner))
+    {
+        writer = &owner;
     }
 
     ~ScopedState()
     {
+        if (writer != nullptr)
+            writer->publish();
        #if ORAM_LOCK_AUDIT
         lockAudit::exit();
        #endif
-        lock.exit();
+        core.stateLock.exit();
     }
 
 private:
-    juce::SpinLock& lock;
+    const OramAudioCore& core;
+    OramAudioCore* writer = nullptr;
     JUCE_DECLARE_NON_COPYABLE (ScopedState)
-};
-
-class OramAudioCore::ScopedTryState
-{
-public:
-    explicit ScopedTryState (const OramAudioCore& core) : lock (core.stateLock), locked (lock.tryEnter())
-    {
-       #if ORAM_LOCK_AUDIT
-        if (locked)
-            lockAudit::enter();
-       #endif
-    }
-
-    ~ScopedTryState()
-    {
-        if (! locked)
-            return;
-       #if ORAM_LOCK_AUDIT
-        lockAudit::exit();
-       #endif
-        lock.exit();
-    }
-
-    bool isLocked() const noexcept { return locked; }
-
-private:
-    juce::SpinLock& lock;
-    const bool locked;
-    JUCE_DECLARE_NON_COPYABLE (ScopedTryState)
 };
 
 #if ORAM_LOCK_AUDIT
@@ -385,10 +381,7 @@ void OramAudioCore::prepare (double newSampleRate, int, int channelCount)
             const ScopedState lock (*this);
             // a take can't continue across a rate change: its samples would
             // mix two clocks
-            recordingLayerIndex = -1;
-            recordWritePosition = 0;
-            overdub = false;
-            for (auto& revision : revisions) ++revision;
+            finishRecording();
         }
 
         // editLock excludes every other buffer writer and nothing is
@@ -419,6 +412,7 @@ void OramAudioCore::prepare (double newSampleRate, int, int channelCount)
         auto& layer = layers[i];
         if (rateChanged)
         {
+            ++revisions[i];
             if (layer.lengthSamples > 0)
             {
                 std::swap (layer.audio, converted[i]);
@@ -433,46 +427,154 @@ void OramAudioCore::prepare (double newSampleRate, int, int channelCount)
     selectedLayerIndex = juce::jlimit (0, maxLayers - 1, selectedLayerIndex);
 }
 
+void OramAudioCore::publish (bool stop) noexcept
+{
+    const int next = 1 - published.load();
+    auto& command = commands[(size_t) next];
+    command.serial = ++serial;
+    command.reset = reset;
+    command.rate = sampleRate;
+    command.recording = stop ? -1 : recordingLayerIndex;
+    command.dub = overdub;
+    command.remaining = recordFramesRemaining;
+    for (size_t i = 0; i < layers.size(); ++i)
+    {
+        auto& src = layers[i];
+        auto& dst = command.voices[i];
+        static_cast<Parameters&> (dst) = src;
+        dst.revision = revisions[i];
+        dst.left = src.audio.getNumSamples() ? src.audio.getWritePointer (0) : nullptr;
+        dst.right = src.audio.getNumSamples() ? src.audio.getWritePointer (1) : nullptr;
+    }
+    // Sequential consistency pairs publication with process() marking entry
+    // before it reads the index. Only a reader already inside could still
+    // be using the preceding descriptor or its backing samples.
+    published.store (next);
+    const auto active = audioSequence.load();
+    if ((active & 1) != 0)
+        while (audioSequence.load() == active)
+            std::this_thread::yield();
+}
+
+void OramAudioCore::receive() const noexcept
+{
+    if ((middle.load() & dirty) == 0)
+        return;
+    reading = middle.exchange (reading) & ~dirty;
+    const auto& update = progress[(size_t) reading];
+    if (update.reset != reset)
+        return;
+    for (size_t i = 0; i < layers.size(); ++i)
+    {
+        const auto& voice = update.voices[i];
+        if (voice.revision != revisions[i])
+            continue;
+        auto& layer = layers[i];
+        layer.playhead = voice.playhead;
+        layer.smoothedLeftGain = voice.smoothedLeftGain;
+        layer.smoothedRightGain = voice.smoothedRightGain;
+        peaks[i] = voice.peak;
+        if (recordingLayerIndex == (int) i)
+        {
+            layer.lengthSamples = voice.lengthSamples;
+            if (update.recording < 0)
+            {
+                recordingLayerIndex = -1;
+                overdub = false;
+            }
+            recordFramesRemaining = update.remaining;
+        }
+        keepPlayheadInRegion (layer);
+    }
+}
+
+void OramAudioCore::sendProgress() noexcept
+{
+    progress[(size_t) writing] = render;
+    writing = middle.exchange (writing | dirty) & ~dirty;
+}
+
+template <typename Voices>
+void OramAudioCore::prime (Voices& voices, int index) noexcept
+{
+    auto& layer = voices[(size_t) index];
+    layer.playhead = regionStart (layer);
+    const auto anySolo = std::any_of (voices.begin(), voices.end(), [] (const auto& other)
+    {
+        return other.solo && other.lengthSamples > 0;
+    });
+    const auto audible = anySolo ? layer.solo : ! layer.muted;
+    layer.smoothedLeftGain = audible ? panLeftGain (layer.pan) * layer.volume : 0.0f;
+    layer.smoothedRightGain = audible ? panRightGain (layer.pan) * layer.volume : 0.0f;
+}
+
+void OramAudioCore::adopt (const BlockState& command) noexcept
+{
+    if (command.serial == render.serial)
+        return;
+    auto next = command;
+    for (size_t i = 0; i < next.voices.size(); ++i)
+    {
+        auto& voice = next.voices[i];
+        const auto& live = render.voices[i];
+        const bool same = voice.revision == live.revision && command.reset == render.reset;
+        if (same || (command.recording == (int) i && command.dub && voice.left == live.left))
+        {
+            voice.playhead = live.playhead;
+            voice.smoothedLeftGain = live.smoothedLeftGain;
+            voice.smoothedRightGain = live.smoothedRightGain;
+            if (same)
+                voice.lengthSamples = live.lengthSamples;
+            keepPlayheadInRegion (voice);
+        }
+        if (same && command.recording == (int) i)
+        {
+            // A control drag cannot restart a timed take that just ended.
+            next.recording = render.recording;
+            next.remaining = render.remaining;
+        }
+        if (same && render.recording == (int) i && command.recording != (int) i && ! render.dub)
+            prime (next.voices, (int) i);
+    }
+    render = next;
+}
+
 void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonitor, float loopLevel)
 {
-    const ScopedTryState lock (*this);
-    if (! lock.isLocked())
-    {
-        buffer.applyGain (inputMonitor);
-        return;
-    }
-
     const auto numSamples = buffer.getNumSamples();
     const auto numChannels = juce::jmin (2, buffer.getNumChannels());
     if (numSamples <= 0 || numChannels <= 0)
         return;
 
+    audioSequence.fetch_add (1);
+    adopt (commands[(size_t) published.load()]);
+    auto& voicesForBlock = render.voices;
     auto* left = buffer.getWritePointer (0);
     auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : left;
 
-    const float smoothing = (float) std::exp (-1.0 / (0.005 * juce::jmax (1.0, sampleRate)));
+    const float smoothing = (float) std::exp (-1.0 / (0.005 * juce::jmax (1.0, render.rate)));
 
-    peaks.fill (0.0f);
+    for (auto& voice : voicesForBlock) voice.peak = 0;
     // At most two ranges per callback. A timed take can end between host
     // samples. The rest of that buffer is already playback, from frame zero.
-    auto mixRange = [&] (int offset, int frames, Layer* capturing)
+    auto mixRange = [&] (int offset, int frames, VoiceState* capturing)
     {
-        auto* fresh = overdub ? nullptr : capturing;
-        const auto anySolo = std::any_of (layers.begin(), layers.end(), [fresh] (const Layer& layer)
+        auto* fresh = render.dub ? nullptr : capturing;
+        const auto anySolo = std::any_of (voicesForBlock.begin(), voicesForBlock.end(), [fresh] (const VoiceState& layer)
         {
             return &layer != fresh && layer.solo && layer.lengthSamples > 0;
         });
 
         struct Voice
         {
-            Layer* layer;
+            VoiceState* layer;
             int start, length, phase;
             float targetLeft, targetRight;
             float peak = 0;
         };
         std::array<Voice, maxLayers> voices;
         size_t count = 0;
-        for (auto& layer : layers)
+        for (auto& layer : voicesForBlock)
         {
             if (layer.lengthSamples <= 0 || &layer == fresh)
                 continue;
@@ -501,8 +603,11 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
                 {
                     // Commit just this input, even on a muted track. A short
                     // loop can revisit the same cell many times in this block.
-                    layer.audio.addSample (0, position, left[sample] * 0.7f);
-                    layer.audio.addSample (1, position, right[sample] * 0.7f);
+                    auto& version = sampleVersions[((size_t) position / 32) % sampleVersions.size()];
+                    version.fetch_add (1);
+                    writeSample (layer.left + position, layer.left[position] + left[sample] * 0.7f);
+                    writeSample (layer.right + position, layer.right[position] + right[sample] * 0.7f);
+                    version.fetch_add (1);
                 }
 
                 layer.smoothedLeftGain = voice.targetLeft + (layer.smoothedLeftGain - voice.targetLeft) * smoothing;
@@ -512,8 +617,8 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
                     continue;
 
                 const auto gain = loopFadeGain (layer, phase, voice.length);
-                const auto l = layer.audio.getSample (0, position) * layer.smoothedLeftGain * gain;
-                const auto r = layer.audio.getSample (1, position) * layer.smoothedRightGain * gain;
+                const auto l = layer.left[position] * layer.smoothedLeftGain * gain;
+                const auto r = layer.right[position] * layer.smoothedRightGain * gain;
                 loopLeft += l;
                 loopRight += r;
                 voice.peak = juce::jmax (voice.peak, std::abs (l), std::abs (r));
@@ -531,35 +636,39 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
         for (size_t i = 0; i < count; ++i)
         {
             voices[i].layer->playhead = voices[i].start + voices[i].phase;
-            auto& peak = peaks[(size_t) (voices[i].layer - layers.data())];
+            auto& peak = voices[i].layer->peak;
             peak = juce::jmax (peak, voices[i].peak);
         }
     };
 
     int captured = 0;
-    if (auto* layer = currentRecordingLayer())
+    if (render.recording >= 0)
     {
-        captured = juce::jmin (numSamples, recordFramesRemaining);
-        if (! overdub)
+        auto& layer = voicesForBlock[(size_t) render.recording];
+        captured = juce::jmin (numSamples, render.remaining);
+        if (! render.dub)
         {
-            peaks[(size_t) recordingLayerIndex] = buffer.getMagnitude (0, captured);
-            // Record capacity was reserved before publishing the take.
-            jassert (recordWritePosition + captured <= layer->audio.getNumSamples());
-            layer->audio.copyFrom (0, recordWritePosition, left, captured);
-            layer->audio.copyFrom (1, recordWritePosition, right, captured);
-            recordWritePosition += captured;
-            layer->lengthSamples = recordWritePosition;
+            layer.peak = buffer.getMagnitude (0, captured);
+            std::copy_n (left, captured, layer.left + layer.lengthSamples);
+            std::copy_n (right, captured, layer.right + layer.lengthSamples);
+            layer.lengthSamples += captured;
         }
-        mixRange (0, captured, layer);
-        recordFramesRemaining -= captured;
-        if (recordFramesRemaining == 0)
-            finishRecording();
+        mixRange (0, captured, &layer);
+        render.remaining -= captured;
+        if (render.remaining == 0)
+        {
+            if (! render.dub)
+                prime (voicesForBlock, render.recording);
+            render.recording = -1;
+        }
     }
     if (captured < numSamples)
         mixRange (captured, numSamples - captured, nullptr);
 
     for (int channel = 2; channel < buffer.getNumChannels(); ++channel)
         buffer.clear (channel, 0, numSamples);
+    sendProgress();
+    audioSequence.fetch_add (1);
 }
 
 void OramAudioCore::selectLayer (int oneBasedLayer)
@@ -689,7 +798,6 @@ bool OramAudioCore::startRecordingSelected (bool shouldOverdub, double duration,
         recordingLayerIndex = slot;
         ++revisions[(size_t) slot];
         recordFramesRemaining = frames;
-        recordWritePosition = 0;
         overdub = isOverdub;
     }
 
@@ -705,22 +813,16 @@ void OramAudioCore::stopRecording()
 
 void OramAudioCore::finishRecording() noexcept
 {
-    if (auto* layer = currentRecordingLayer(); layer != nullptr && ! overdub)
-    {
-        layer->playhead = regionStart (*layer);
-        // Prime the new voice so the first transient has its intended gain.
-        // Later changes still use the normal gain smoother.
-        const auto anySolo = std::any_of (layers.begin(), layers.end(), [] (const Layer& other)
-        {
-            return other.solo && other.lengthSamples > 0;
-        });
-        const auto audible = anySolo ? layer->solo : ! layer->muted;
-        layer->smoothedLeftGain = audible ? panLeftGain (layer->pan) * layer->volume : 0.0f;
-        layer->smoothedRightGain = audible ? panRightGain (layer->pan) * layer->volume : 0.0f;
-    }
+    if (recordingLayerIndex < 0)
+        return;
+    // Close admission first. The last block can have appended samples
+    // between entry to this control operation and the stop publication.
+    publish (true);
+    receive();
+    if (recordingLayerIndex >= 0 && ! overdub)
+        prime (layers, recordingLayerIndex);
     recordingLayerIndex = -1;
     recordFramesRemaining = 0;
-    recordWritePosition = 0;
     overdub = false;
 }
 
@@ -737,9 +839,7 @@ bool OramAudioCore::clearSelectedLayer (HistoryEntry* history)
 
         if (recordingLayerIndex == slot)
         {
-            recordingLayerIndex = -1;
-            recordWritePosition = 0;
-            overdub = false;
+            finishRecording();
         }
 
         ++revisions[(size_t) slot];
@@ -1058,6 +1158,7 @@ void OramAudioCore::silenceAll()
 {
     const ScopedState lock (*this);
     finishRecording();
+    ++reset;
     for (auto& layer : layers)
     {
         layer.playhead = regionStart (layer);
@@ -1076,6 +1177,7 @@ bool OramAudioCore::resetAll (HistoryEntry* history)
     bool hadAudio = false;
     {
         const ScopedState lock (*this);
+        finishRecording();
         if (history != nullptr)
         {
             history->sampleRate = sampleRate;
@@ -1093,7 +1195,6 @@ bool OramAudioCore::resetAll (HistoryEntry* history)
             resetLayerMetadata (layer);
         }
         recordingLayerIndex = -1;
-        recordWritePosition = 0;
         overdub = false;
     }
     compactHistory (history);
@@ -1222,9 +1323,7 @@ bool OramAudioCore::applyHistory (HistoryEntry& entry)
             {
                 if (recordingLayerIndex == slot.index)
                 {
-                    recordingLayerIndex = -1;
-                    recordWritePosition = 0;
-                    overdub = false;
+                    finishRecording();
                 }
                 std::swap (live.audio, slot.layer.audio);
                 std::swap (live.lengthSamples, slot.layer.lengthSamples);
@@ -1290,44 +1389,60 @@ bool OramAudioCore::copyLayerAudio (int oneBasedLayer, juce::AudioBuffer<float>&
     {
         const ScopedState lock (*this);
         length = layers[slot].lengthSamples;
-        recording = recordingLayerIndex == (int) slot;
+        recording = overdub && recordingLayerIndex == (int) slot;
     }
     dest.setSize (2, length, false, false, true);
-    for (int offset = 0; offset < length; offset += copyChunk)
+    if (recording)
+        copyOverdub ((int) slot, dest, length);
+    else if (length > 0)
+        for (int ch = 0; ch < 2; ++ch)
+            dest.copyFrom (ch, 0, layers[slot].audio, ch, 0, length);
+    return length > 0;
+}
+
+void OramAudioCore::copyOverdub (int slot, juce::AudioBuffer<float>& dest, int length) const
+{
+    // Stamp both planes together. Only the off-thread reader retries, and
+    // only for the group of 32 frames that intersected an in-place write.
+    const auto& audio = layers[(size_t) slot].audio;
+    auto* left = dest.getWritePointer (0);
+    auto* right = dest.getWritePointer (1);
+    for (int offset = 0; offset < length; offset += 32)
     {
-        const auto count = juce::jmin (copyChunk, length - offset);
-        // only a layer being recorded is written by the audio thread; copy it
-        // in short locked chunks, everything else directly
-        if (recording)
+        const auto& stamp = sampleVersions[((size_t) offset / 32) % sampleVersions.size()];
+        for (;;)
         {
-            const ScopedState lock (*this);
-            for (int ch = 0; ch < 2; ++ch)
-                dest.copyFrom (ch, offset, layers[slot].audio, ch, offset, count);
-        }
-        else
-        {
-            for (int ch = 0; ch < 2; ++ch)
-                dest.copyFrom (ch, offset, layers[slot].audio, ch, offset, count);
+            const auto before = stamp.load();
+            if ((before & 1) != 0)
+                continue;
+            for (int j = offset; j < std::min (length, offset + 32); ++j)
+            {
+                left[j] = readSample (audio.getReadPointer (0, j));
+                right[j] = readSample (audio.getReadPointer (1, j));
+            }
+            std::atomic_thread_fence (std::memory_order_seq_cst);
+            if (stamp.load() == before)
+                break;
         }
     }
-    return length > 0;
 }
 
 void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
 {
-    // editLock keeps every buffer in place while it is serialised; the audio
-    // lock is only taken for the metadata and for chunks of a layer that is
-    // being recorded, so the audio thread never waits on stream writes
+    // Fresh captures append after the published prefix. An overdub needs
+    // a coherent copy of both planes before the stream accepts either.
     const juce::ScopedLock edit (editLock);
 
     std::array<Layer, maxLayers> meta;
     double rate = 0.0;
     int selected = 0, recording = -1;
+    bool copyingDub = false;
     {
         const ScopedState lock (*this);
         rate = sampleRate;
         selected = selectedLayerIndex;
         recording = recordingLayerIndex;
+        copyingDub = overdub;
         for (size_t i = 0; i < layers.size(); ++i)
             copyScalars (meta[i], layers[i]);
     }
@@ -1338,7 +1453,13 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
     stream.writeInt (selected);
     stream.writeInt (recording);
 
-    std::array<float, copyChunk> scratch {};
+    juce::AudioBuffer<float> scratch;
+    if (copyingDub && recording >= 0)
+    {
+        const auto length = meta[(size_t) recording].lengthSamples;
+        scratch.setSize (2, length);
+        copyOverdub (recording, scratch, length);
+    }
     for (size_t i = 0; i < layers.size(); ++i)
     {
         const auto& layer = meta[i];
@@ -1357,23 +1478,9 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
         if (layer.lengthSamples <= 0)
             continue;
 
+        const auto& audio = copyingDub && (int) i == recording ? scratch : layers[i].audio;
         for (int channel = 0; channel < 2; ++channel)
-        {
-            if ((int) i != recording)
-            {
-                stream.write (layers[i].audio.getReadPointer (channel), (size_t) layer.lengthSamples * sizeof (float));
-                continue;
-            }
-            for (int offset = 0; offset < layer.lengthSamples; offset += copyChunk)
-            {
-                const auto count = juce::jmin (copyChunk, layer.lengthSamples - offset);
-                {
-                    const ScopedState lock (*this);
-                    std::memcpy (scratch.data(), layers[i].audio.getReadPointer (channel, offset), (size_t) count * sizeof (float));
-                }
-                stream.write (scratch.data(), (size_t) count * sizeof (float));
-            }
-        }
+            stream.write (audio.getReadPointer (channel), (size_t) layer.lengthSamples * sizeof (float));
     }
 }
 
@@ -1453,7 +1560,6 @@ bool OramAudioCore::readStateFromStream (juce::InputStream& stream)
     }
     selectedLayerIndex = selected;
     recordingLayerIndex = -1;
-    recordWritePosition = 0;
     overdub = false;
     return true;
 }
@@ -1523,7 +1629,7 @@ void OramAudioCore::swapControls (Layer& a, Layer& b) noexcept
     std::swap (a.playbackReverse, b.playbackReverse);
 }
 
-void OramAudioCore::keepPlayheadInRegion (Layer& layer) noexcept
+void OramAudioCore::keepPlayheadInRegion (Parameters& layer) noexcept
 {
     if (layer.lengthSamples <= 0)
     {
@@ -1535,20 +1641,6 @@ void OramAudioCore::keepPlayheadInRegion (Layer& layer) noexcept
     const auto offset = layer.playhead - start;
     if (offset < 0 || offset >= length)
         layer.playhead = start;
-}
-
-OramAudioCore::Layer* OramAudioCore::currentRecordingLayer() noexcept
-{
-    if (recordingLayerIndex < 0 || recordingLayerIndex >= maxLayers)
-        return nullptr;
-    return &layers[(size_t) recordingLayerIndex];
-}
-
-const OramAudioCore::Layer* OramAudioCore::currentRecordingLayer() const noexcept
-{
-    if (recordingLayerIndex < 0 || recordingLayerIndex >= maxLayers)
-        return nullptr;
-    return &layers[(size_t) recordingLayerIndex];
 }
 
 bool OramAudioCore::snapshotSelectedAudio (juce::AudioBuffer<float>& dest, int& lengthOut, EditTarget& target)
@@ -1605,26 +1697,26 @@ bool OramAudioCore::writeBackSelectedAudio (juce::AudioBuffer<float>& src, int n
     return true;
 }
 
-int OramAudioCore::regionStart (const Layer& layer) noexcept
+int OramAudioCore::regionStart (const Parameters& layer) noexcept
 {
     if (! layer.loopEnabled || layer.lengthSamples <= 0)
         return 0;
     return juce::jlimit (0, juce::jmax (0, layer.lengthSamples - 1), layer.loopStart);
 }
 
-int OramAudioCore::regionEnd (const Layer& layer) noexcept
+int OramAudioCore::regionEnd (const Parameters& layer) noexcept
 {
     if (! layer.loopEnabled || layer.lengthSamples <= 0)
         return layer.lengthSamples;
     return juce::jlimit (regionStart (layer) + 1, layer.lengthSamples, layer.loopEnd > 0 ? layer.loopEnd : layer.lengthSamples);
 }
 
-int OramAudioCore::regionLength (const Layer& layer) noexcept
+int OramAudioCore::regionLength (const Parameters& layer) noexcept
 {
     return juce::jmax (1, regionEnd (layer) - regionStart (layer));
 }
 
-float OramAudioCore::loopFadeGain (const Layer& layer, int phase, int length) noexcept
+float OramAudioCore::loopFadeGain (const Parameters& layer, int phase, int length) noexcept
 {
     if (! layer.loopEnabled || length <= 1)
         return 1.0f;

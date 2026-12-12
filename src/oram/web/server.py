@@ -35,7 +35,7 @@ from oram.audio.importer import MAX_UPLOAD_BYTES
 from oram.command.schemas import ForkLayerAction, ListenAction, SetLayerModeAction
 from oram.config import OramConfig, load_dotenv
 from oram.service import OramRuntime
-from oram.service.frames import FrameGate
+from oram.service.frames import FrameBatch, FrameGate
 from oram.service.job_api import install_jobs
 from oram.service.stable_audio import StableAudioRenderRequest
 from oram_security.local_http import is_loopback_host
@@ -86,11 +86,9 @@ async def _broadcast_state():
     ready = [ws for ws in _connections if ws not in _state_sends]
     if not ready:
         return
-    data = json.dumps(_get_state_snapshot())
-    # an unchanged frame is skipped, apart from a periodic heartbeat
-    ready = [ws for ws in ready if _state_gates.setdefault(ws, FrameGate()).should_send(data)]
+    batch = FrameBatch(await asyncio.to_thread(_get_state_snapshot))
 
-    async def send(ws):
+    async def send(ws, data):
         try:
             await asyncio.wait_for(ws.send_text(data), timeout=2)
         except Exception:
@@ -104,7 +102,11 @@ async def _broadcast_state():
             _state_sends.pop(ws, None)
 
     for ws in ready:
-        _state_sends[ws] = asyncio.create_task(send(ws))
+        if ws not in _connections or ws in _state_sends:
+            continue
+        data = _state_gates.setdefault(ws, FrameGate()).select(batch)
+        if data is not None:
+            _state_sends[ws] = asyncio.create_task(send(ws, data))
 
 
 async def _state_broadcast_loop():
@@ -296,7 +298,7 @@ async def send_command(req: CommandRequest):
 @app.get("/api/state")
 async def get_state():
     """get the current state snapshot. no secrets included."""
-    return _get_state_snapshot()
+    return await asyncio.to_thread(_get_state_snapshot)
 
 
 @app.post("/api/undo")
@@ -672,14 +674,14 @@ async def websocket_endpoint(ws: WebSocket):
             await ws.close(code=4001, reason="unauthorized")
             return
     await ws.accept()
-    _connections.append(ws)
-
+    gate = FrameGate(meters=ws.query_params.get("meters") == "1")
     try:
-        first = json.dumps(_get_state_snapshot())
-        _state_gates.setdefault(ws, FrameGate()).should_send(first)
-        await ws.send_text(first)
-    except Exception:  # the client went away before the first frame; the loop below cleans up
-        logger.debug("first dashboard frame not sent", exc_info=True)
+        first = gate.select(FrameBatch(await asyncio.to_thread(_get_state_snapshot)))
+        await asyncio.wait_for(ws.send_text(first), timeout=2)
+    except (RuntimeError, WebSocketDisconnect, asyncio.TimeoutError):
+        return
+    _state_gates[ws] = gate
+    _connections.append(ws)
 
     try:
         while True:
