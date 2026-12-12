@@ -147,8 +147,8 @@ class OramTUI:
             info_parts = []
             if layer.reverse:
                 info_parts.append("rev")
-            if layer.parent_layer_id:
-                info_parts.append(f"←{layer.parent_layer_id[-3:]}")
+            if parent_id := layer.live_parent_id(self.layers.layers):
+                info_parts.append(f"←{parent_id[-3:]}")
             if layer.effects_applied:
                 info_parts.extend(layer.effects_applied[:2])
             info = " ".join(info_parts)

@@ -497,3 +497,21 @@ def test_manual_mix_and_stem_honor_format_archive_stays_pcm24(runtime, fmt, dept
     runtime.command("save session")
     folder = runtime.session.archive_folder
     assert sf.info(folder / "mix.wav").subtype == sf.info(folder / "stems/layer_1.wav").subtype == "PCM_24"
+
+
+def test_displayed_parent_slot_tracks_the_correct_take_through_undo(runtime):
+    source = fill(runtime)
+    child = runtime.layers.layers[1]
+    runtime.layers.assign_generated_buffer(child, source.buffer, parent=source, prompt="wave")
+
+    def displayed_parent():
+        return runtime.state()["layers"][1]["parent_layer_id"]
+
+    assert displayed_parent() == source.id
+    runtime.clear_layer(1)
+    assert displayed_parent() is None
+    runtime.undo()
+    assert displayed_parent() == source.id
+    runtime.redo()
+    fill(runtime)
+    assert child.parent_take_id != source.take_id and displayed_parent() is None

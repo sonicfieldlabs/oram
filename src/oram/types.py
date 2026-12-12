@@ -206,6 +206,16 @@ class Layer:
     def length_samples(self) -> int:
         return self.buffer.shape[0]
 
+    def live_parent_id(self, layers: list[Layer]) -> str | None:
+        """Expose a source slot only while it still holds the parent take."""
+        if not self.parent_layer_id or self.parent_layer_id == self.id:
+            return None
+        for source in layers:
+            if source.id == self.parent_layer_id and not source.is_empty:
+                if self.parent_take_id is None or source.take_id == self.parent_take_id:
+                    return source.id
+        return None
+
     def compute_waveform(self, points: int = 64) -> list[float]:
         """compute a summary RMS waveform for display (vectorized)."""
         audio = self.buffer
@@ -295,12 +305,13 @@ class OramSession:
         """build the sonic genealogy from all layers."""
         nodes = []
         for layer in self.layers:
+            parent_id = layer.live_parent_id(self.layers)
             nodes.append(LineageNode(
                 id=layer.id,
                 type=layer.source_type.value,
-                parent=layer.parent_layer_id,
-                route=layer.listening_route.value if layer.parent_layer_id else None,
-                engine=layer.generation_engine.value if layer.parent_layer_id else None,
+                parent=parent_id,
+                route=layer.listening_route.value if parent_id else None,
+                engine=layer.generation_engine.value if parent_id else None,
                 prompt=layer.generation_prompt,
                 depth=layer.generation_depth,
             ))

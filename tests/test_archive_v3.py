@@ -278,3 +278,87 @@ def test_export_after_interrupted_save_never_claims_previous_archive(tmp_path):
     archive.refresh_session_folder(folder)
     for artifact in ("session.json", "stems/layer_1.wav", "stems/layer_2.wav"):
         assert (folder / artifact).read_bytes() == original[Path(artifact)]
+
+
+@pytest.mark.parametrize("legacy_float", [False, True], ids=["resample", "v21-float"])
+def test_archive_keeps_peaks_above_pcm_range_and_reconstructs_mix(tmp_path, legacy_float):
+    source_rate = 48000
+    source = tmp_path / "original"
+    (source / "stems").mkdir(parents=True)
+    # A full-scale transition can exceed unity after band-limited resampling,
+    # even when the original stem fits in integer PCM.
+    t = np.arange(4800) / source_rate
+    signal = np.sign(np.sin(440 * 2 * np.pi * t)) * (1.125 if legacy_float else 0.98)
+    sf.write(source / "stems/pulse.wav", signal, source_rate, subtype="FLOAT" if legacy_float else "PCM_24")
+    manifest = {
+        "schema_version": "2.1" if legacy_float else "2.2",
+        "sample_rate": source_rate,
+        "layers": [{"id": 1, "name": "pulse"}],
+    }
+    (source / "session.json").write_text(json.dumps(manifest))
+    before = contents(source)
+    rate = source_rate if legacy_float else 44100
+    live = LayerManager(rate)
+    archive.load_session_folder(source, live, resample=True)
+    live.layers[0].volume = 0.5
+    audio = live.layers[0].buffer
+    assert audio.max() > 1 and audio.min() < -1
+    folder = archive.create_session_folder(OramSession(id="fresh", scene="pulse", sample_rate=rate), live, tmp_path)
+    restored = LayerManager(rate)
+    archive.load_session_folder(folder, restored)
+    assert sf.info(folder / "stems/layer_1.wav").subtype == "FLOAT"
+    assert sf.info(folder / "mix.wav").subtype == "PCM_24"
+    np.testing.assert_array_equal(restored.layers[0].buffer, audio)
+    rerender = export_mix(restored, tmp_path / "new.wav", rate)
+    np.testing.assert_array_equal(sf.read(rerender)[0], sf.read(folder / "mix.wav")[0])
+    assert contents(source) == before
+
+
+@pytest.mark.parametrize("version", ["2.1", "2.2"])
+def test_legacy_parent_survives_migration_but_never_points_to_replacement(tmp_path, version):
+    from typer.testing import CliRunner
+
+    from oram.__main__ import cli
+    from oram.archive.lineage import get_chain
+
+    folder = tmp_path / "old"
+    (folder / "stems").mkdir(parents=True)
+    layers = [
+        {"id": 1, "name": "source", "layer_id": "old-a", "duration_seconds": 0.01},
+        {
+            "id": 3,
+            "name": "wind",
+            "layer_id": "old-c",
+            "duration_seconds": 0.01,
+            "parent_layer_id": "old-a",
+            "source_type": "generated",
+            "generation_depth": 1,
+        },
+    ]
+    for entry in layers:
+        name = entry["name"] + ".wav"
+        if version == "2.2":
+            name = entry["stem"] = f"layer_{entry['id']}.wav"
+        sf.write(folder / "stems" / name, np.full((480, 2), 0.125), 48000)
+    (folder / "session.json").write_text(
+        json.dumps({"schema_version": version, "sample_rate": 48000, "layers": layers})
+    )
+    before = contents(folder)
+    manager = LayerManager(48000)
+    archive.load_session_folder(folder, manager)
+    source, child = manager.layers[0], manager.layers[2]
+    original_take = source.take_id
+    assert child.parent_take_id == original_take
+    assert len(manager.get_lineage_chain(child.id)) == 2
+    tree = CliRunner().invoke(cli, ["lineage", str(folder)])
+    assert tree.exit_code == 0 and "└─ L3 [generated]" in tree.stdout
+    manager.assign_buffer(source, np.full((480, 2), -0.25, dtype=np.float32))
+    assert len(manager.get_lineage_chain(child.id)) == 1
+    assert get_chain(child.id, manager.layers)[0].parent is None
+    session = OramSession(id="new", scene="rain", sample_rate=48000, layers=manager.layers)
+    assert session.get_lineage()[2].parent is None
+    migrated = archive.create_session_folder(session, manager, tmp_path)
+    saved = json.loads((migrated / "session.json").read_text())["layers"][1]
+    assert saved["parent_layer_id"] is None and saved["parent_take_id"] == original_take
+    assert json.loads((migrated / "lineage.json").read_text())["nodes"][1]["parent"] is None
+    assert before == contents(folder)

@@ -145,7 +145,7 @@ def loop_payload(layer) -> dict[str, Any]:
     }
 
 
-def layer_state(layer) -> dict[str, Any]:
+def layer_state(layer, layers=None) -> dict[str, Any]:
     """Serialise one layer for clients. Never includes audio or secrets."""
     empty = layer.is_empty or layer.length_samples <= 0
     length = layer.length_samples
@@ -197,7 +197,7 @@ def layer_state(layer) -> dict[str, Any]:
         "effects": list(layer.effects_applied),
         "is_generated": layer.is_generated,
         "generation_prompt": layer.generation_prompt,
-        "parent_layer_id": layer.parent_layer_id,
+        "parent_layer_id": layer.live_parent_id(layers) if layers is not None else layer.parent_layer_id,
         "generation_depth": layer.generation_depth,
         "listening_route": layer.listening_route.value,
         "generation_engine": layer.generation_engine.value,
@@ -585,7 +585,7 @@ class OramRuntime:
             "can_redo": self.history.can_redo,
             "undo_label": self.history.undo_label,
             "redo_label": self.history.redo_label,
-            "layers": [layer_state(layer) for layer in self.layers.layers],
+            "layers": [layer_state(layer, self.layers.layers) for layer in self.layers.layers],
         }
         return redact_mapping(payload)
 

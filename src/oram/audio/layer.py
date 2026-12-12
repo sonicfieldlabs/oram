@@ -680,9 +680,7 @@ class LayerManager:
             visited.add(current_id)
             current = layer_map[current_id]
             chain.append(current)
-            current_id = current.parent_layer_id
-            if current.parent_take_id and current_id in layer_map and layer_map[current_id].take_id != current.parent_take_id:
-                break
+            current_id = current.live_parent_id(self.layers)
 
         chain.reverse()
         return chain

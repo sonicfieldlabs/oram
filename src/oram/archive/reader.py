@@ -247,13 +247,20 @@ def read_archive(folder: Path, sample_rate: int, channels: int, *, resample=Fals
         _load_layer(layer, meta, stem, resample=resample, version=version, archive_rate=archive_rate)
         if layer.take_id in take_ids:
             raise ValueError("duplicate take")
-        ids[previous_id] = layer.id
+        ids[previous_id] = layer
         slots.add(slot)
         stems.add(stem)
         take_ids.add(layer.take_id)
     for layer in staged.layers:
         parent = ids.get(layer.parent_layer_id)
-        layer.parent_layer_id = parent if parent != layer.id else None
+        # Pre-3.0 manifests reference the source slot. Bind it once, before
+        # another recording can occupy the same slot.
+        layer.parent_layer_id = None
+        if parent is not None and parent is not layer:
+            if layer.parent_take_id is None:
+                layer.parent_take_id = parent.take_id
+            if layer.parent_take_id == parent.take_id:
+                layer.parent_layer_id = parent.id
     staged.selected = _integer(data.get("selected_layer", 1), 1, len(staged.layers)) - 1
     bed = data.get("generated_bed_id")
     if bed is not None:

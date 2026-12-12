@@ -19,7 +19,7 @@ from oram.audio.publication import publish_audio, stage_audio
 from oram.audio.transport import playback_transport, snap_frame
 from oram.config import validate_export_format
 
-# Session archives use 24-bit PCM. Manual exports follow the configured depth.
+# Manual PCM exports follow the configured bit depth.
 _PCM_SUBTYPES = {16: "PCM_16", 24: "PCM_24", 32: "PCM_32"}
 
 
@@ -76,7 +76,10 @@ def export_mix(
 
 def write_layer_file(path: Path, audio: np.ndarray, rate: int, bit_depth: int) -> Path:
     validate_export_format(path.suffix[1:].lower(), bit_depth)
-    subtype = _PCM_SUBTYPES[bit_depth]
+    return _write_audio(path, audio, rate, _PCM_SUBTYPES[bit_depth])
+
+
+def _write_audio(path: Path, audio: np.ndarray, rate: int, subtype: str) -> Path:
     channels = 1 if audio.ndim == 1 else audio.shape[1]
     with stage_audio(path) as stage:
         sf.write(stage, audio, rate, subtype=subtype)
@@ -94,4 +97,11 @@ def export_stem(
     if layer.is_empty:
         return None
 
-    return write_layer_file(output_path, layer.buffer, sample_rate, 24)
+    # A raw stem can exceed 0 dBFS after resampling or loading an older
+    # float WAV. Preserve those peaks before the mixer's gain and limiter.
+    audio = layer.buffer
+    low, high = float(audio.min()), float(audio.max())
+    if not math.isfinite(low) or not math.isfinite(high):
+        raise ValueError("non-finite stem samples")
+    subtype = "FLOAT" if low < -1.0 or high > 1.0 - 2**-23 else "PCM_24"
+    return _write_audio(output_path, audio, sample_rate, subtype)

@@ -174,7 +174,7 @@ def _save_session(
                         if hasattr(layer.source_type, 'value')
                         else str(layer.source_type)
                     ),
-                    "parent_layer_id": layer.parent_layer_id,
+                    "parent_layer_id": layer.live_parent_id(layer_manager.layers),
                     "generation_depth": layer.generation_depth,
                     "generation_prompt": redact_text(layer.generation_prompt),
                     "name": layer.name,

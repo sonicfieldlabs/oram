@@ -230,8 +230,11 @@ session_name/
 └── waveform.txt          # ASCII waveform visualization
 ```
 
-Generated sounds themselves live in the ORAM Library, not in the session
-folder. `open session NAME` loads an archive back into the layers.
+The archive includes a stem for each nonempty layer, including generated
+audio. The ORAM Library holds separate copies of generated sounds.
+`open session NAME` restores the layers. The next Save creates a new folder
+and preserves the original. See the [session format](session_format.md)
+for migration and recovery details.
 
 ## Command Grammar
 
@@ -437,8 +440,9 @@ audio already captured. **Reset session** in Settings asks for confirmation,
 clears the layers and can be undone. Finish active recordings before resetting.
 
 Layer exports support WAV and AIFF at 16, 24 or 32 bits, and FLAC at 16 or 24
-bits. Repeated exports receive numbered filenames. Session archives use 24-bit
-WAV and live master recordings use 32-bit floating-point WAV.
+bits. Repeated exports receive numbered filenames. Session mixes and stems
+use 24-bit PCM WAV by default. A stem whose peaks would clip in PCM uses
+32-bit floating-point WAV. Live master recordings also use floating-point WAV.
 
 The `fx` panel now offers the full effect set as one-click chips: reverse,
 slower, faster, stretch, stutter, darker, thinner, pitch up/down, reverb,

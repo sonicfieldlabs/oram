@@ -1,108 +1,52 @@
-# oram — session format
+# ORAM session format
 
-## archive structure
+ORAM writes schema 3.0. A saved session contains the audio and controls needed to play it without access to the original library or generation provider.
 
-every performance creates a session folder:
+## Archive contents
 
-```
+```text
 oram_sessions/
   oram_0001/
+    session.json
     mix.wav
     stems/
       layer_1.wav
-      layer_2.wav
       layer_3.wav
-      layer_4.wav
-      generated_bed.wav
-    session.json
     commands.log
+    lineage.json
+    usage.json
     listening_report.md
     waveform.txt
 ```
 
-## session.json
+- **Mix** is a stereo 24-bit PCM WAV rendered at the session rate, with playback settings, gain, pan, mute, solo and limiting applied. It starts at the region origins and runs for the longest audible cycle.
+- **Stems** contain the full audio of every nonempty slot, including muted layers and effects already rendered into the samples. Stems precede playback controls and mixer gain. ORAM uses 24-bit PCM WAV by default. If the samples exceed the range of 24-bit PCM, ORAM uses 32-bit floating-point WAV for that stem to preserve the peaks. This can happen after rate conversion or when opening older floating-point recordings.
+- **Commands and provenance** are stored in `commands.log` and `lineage.json`. Each line of the command log is a JSON object with a timestamp, original text, parsed action and result. The archive can also include a provider usage log in `usage.json`.
+- **Reports** include a text waveform and a listening report for the saved revision.
 
-```json
-{
-  "session": "oram_0001",
-  "date": "2026-05-14T11:17:00-05:00",
-  "scene": "grey_chapel",
-  "sample_rate": 44100,
-  "bpm": 72,
-  "inputs": ["microphone"],
-  "layers": [
-    {
-      "id": 1,
-      "name": "layer_1",
-      "duration_seconds": 8.0,
-      "muted": false,
-      "effects": ["granular"]
-    }
-  ],
-  "commands": [
-    "record eight seconds",
-    "reverse the second layer",
-    "add distant rain",
-    "make everything softer"
-  ],
-  "outputs": {
-    "mix": "mix.wav",
-    "stems": "stems/",
-    "waveform": "waveform.txt",
-    "listening_report": "listening_report.md"
-  }
-}
-```
+## Reading session.json
 
-## commands.log (JSONL)
+The manifest lists the session ID, scene, sample rate, optional BPM, selected layer, commands, layers and output locations. `date` is the creation time. `saved_at` is the save time. `edit_revision` identifies the snapshot within the editing session.
 
-append-only, one JSON object per line:
+| Layer field | Meaning |
+|---|---|
+| `id`, `layer_id` | One-based slot number and stable layer identifier. Empty slots are omitted. |
+| `take_id`, `audio_id` | Identity of the take and its immutable audio revision. Forks have distinct takes and can share audio. |
+| `parent_take_id`, `parent_layer_id` | Source take and source slot when known. A slot can be reused, so the take ID distinguishes successive sources. |
+| `stem`, `frames`, `sha256` | File name relative to `stems/`, frame count and SHA-256 digest of the entire WAV file. |
+| `playback` | Level, pan, solo, speed, direction, layer mode, looper and sampler controls, and effect settings. |
+| `inpaint_regions` | Pairs of source-frame positions. Each range includes its first frame and excludes its end. |
+| `source_type`, `generation_prompt`, `engine_provider`, `generation_engine`, `generation_model`, `listening_route` | Source and generation details when available. |
 
-```json
-{"time":"2026-05-14T11:18:01-05:00","raw":"reverse layer one","action":{"action":"apply_effect","target":"layer_1","effect":"reverse"},"status":"ok"}
-{"time":"2026-05-14T11:18:15-05:00","raw":"add distant rain","action":{"action":"generate_layer","prompt":"distant rain","duration":16},"status":"ok"}
-```
+Looper offsets, sampler endpoints, fade lengths and inpaint ranges use the stem's sample clock. A zero loop or sampler end means the end of the buffer. On rate conversion ORAM rounds each coordinate once to the nearest destination frame. It preserves the zero end marker and keeps short valid regions at least one frame long.
 
-## waveform.txt
+The command log is a record of the session. Opening uses the saved audio and controls without replaying commands. Live playheads, recording buffers, in-flight jobs, filter caches and undo history are transient.
 
-text waveform using unicode block characters:
+## Opening, converting and saving
 
-```
-L1  ▁▂▃▅▆▇▆▅▃▂▁▁▂▃▅▇▆▅▂▁   08.0s
-L2  .  .   .* .    .  ** .   16.0s
-L3  ▁▁▂▃▅▆▅▃▂▁▁▂▃▅▇▆▅▃▂▁   12.0s
-L4  --------------------------------
-```
+- `open session NAME` reads and checks the archive before replacing the live layers. The reader accepts older manifests, including 2.1 archives with named stems and 2.2 archives with older sampler settings. Fields missing from an older archive receive defaults.
+- Opening at a different sample rate converts the audio and its markers in memory. The first Save after Open writes a new folder and preserves the original. Undoing Open restores the previous working session and its Save destination.
+- Subsequent saves update the working archive. The Export command creates a separate archive. Manual layer and audible mix exports use the selected format and bit depth. Live master recording uses 32-bit floating-point WAV.
+- `oram export ./oram_sessions/oram_0001` refreshes the existing mix, waveform and listening report from the stems. It keeps the source manifest, stems, logs and notes.
 
-## listening_report.md
-
-```markdown
-# oram listening report
-
-session: oram_0007
-scene: grey_chapel
-date: 2026-05-13
-
-## oram hears
-
-- dense mid-frequency loop
-- low spatial depth
-- artificial room tone
-- speech residue possible in layer 2
-- repetition fatigue likely after 42 seconds
-
-## layer notes
-
-- L1: 8.0s, reversed, granular, moderate RMS
-- L2: 16.0s, generated bed, low level
-```
-
-## export behavior
-
-- `mix.wav`: stereo float32 WAV at session sample rate
-- stems: one WAV per active layer, same format
-- generated layers are exported as normal `layer_N.wav` stems and marked in
-  `session.json`
-- export does not delete previous session files on failure
-- `oram export ./oram_sessions/oram_0001` refreshes `mix.wav`, `waveform.txt`,
-  and `listening_report.md` from an existing archive
+See [Phase 3 verification](docs/audit/PHASE3.md) for migration and failure recovery checks.

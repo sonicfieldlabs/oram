@@ -19,6 +19,7 @@ def build_lineage(layers: list[Layer]) -> list[dict]:
     for layer in layers:
         if layer.is_empty:
             continue
+        parent_id = layer.live_parent_id(layers)
         node = {
             "id": layer.id,
             "take_id": layer.take_id,
@@ -29,8 +30,8 @@ def build_lineage(layers: list[Layer]) -> list[dict]:
             "slot": layer.slot + 1,
             "name": layer.name,
             "type": layer.source_type.value,
-            "parent": layer.parent_layer_id,
-            "route": layer.listening_route.value if layer.parent_layer_id else None,
+            "parent": parent_id,
+            "route": layer.listening_route.value if parent_id else None,
             "engine": layer.generation_engine.value if layer.is_generated else None,
             "prompt": redact_text(layer.generation_prompt),
             "depth": layer.generation_depth,
@@ -51,18 +52,16 @@ def get_chain(layer_id: str, layers: list[Layer]) -> list[LineageNode]:
     while current_id in layer_map and current_id not in visited:
         visited.add(current_id)
         l = layer_map[current_id]
+        current_id = l.live_parent_id(layers)
         chain.append(LineageNode(
             id=l.id,
             type=l.source_type.value,
-            parent=l.parent_layer_id,
-            route=l.listening_route.value if l.parent_layer_id else None,
+            parent=current_id,
+            route=l.listening_route.value if current_id else None,
             engine=l.generation_engine.value if l.is_generated else None,
             prompt=l.generation_prompt,
             depth=l.generation_depth,
         ))
-        current_id = l.parent_layer_id
-        if l.parent_take_id and current_id in layer_map and layer_map[current_id].take_id != l.parent_take_id:
-            break
 
     chain.reverse()
     return chain
@@ -94,9 +93,9 @@ def format_lineage_text(layers: list[Layer]) -> str:
     roots = []
     children_map: dict[str, list[Layer]] = {}
     for layer in active.values():
-        parent = active.get(layer.parent_layer_id)
-        if parent and (not layer.parent_take_id or layer.parent_take_id == parent.take_id):
-            children_map.setdefault(parent.id, []).append(layer)
+        parent_id = layer.live_parent_id(layers)
+        if parent_id:
+            children_map.setdefault(parent_id, []).append(layer)
         else:
             roots.append(layer)
 
