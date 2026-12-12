@@ -58,6 +58,23 @@ struct VerifiedDownloadTests {
         precondition(simultaneous.count == 4 && !simultaneous.contains(name))
         let unchanged = try Data(contentsOf: previous)
         precondition(unchanged == old)
+        if CommandLine.arguments.count == 2, let server = URL(string: CommandLine.arguments[1]) {
+            let manifest = server.appendingPathComponent("SHA256SUMS")
+            let before = try Set(fm.contentsOfDirectory(atPath: root.path))
+            for invalid in ["partial", "missing"] {
+                let url = server.appendingPathComponent(invalid)
+                let rejected = try? await VerifiedDownload.save(name: name, from: url, manifestURL: manifest, in: root)
+                precondition(rejected == nil)
+            }
+            let after = try Set(fm.contentsOfDirectory(atPath: root.path))
+            precondition(before == after)
+            let verified = try await VerifiedDownload.save(
+                name: name, from: server.appendingPathComponent("release"), manifestURL: manifest, in: root
+            )
+            let received = try Data(contentsOf: verified)
+            let prior = try Data(contentsOf: previous)
+            precondition(received == new && prior == old && verified != previous)
+        }
         print("Verified download checks passed")
     }
 }
