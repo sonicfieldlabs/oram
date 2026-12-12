@@ -21,6 +21,11 @@ def build_lineage(layers: list[Layer]) -> list[dict]:
             continue
         node = {
             "id": layer.id,
+            "take_id": layer.take_id,
+            "audio_id": layer.audio_id,
+            "parent_take_id": layer.parent_take_id,
+            "provider": layer.engine_provider,
+            "model": layer.generation_model,
             "slot": layer.slot + 1,
             "name": layer.name,
             "type": layer.source_type.value,
@@ -56,6 +61,8 @@ def get_chain(layer_id: str, layers: list[Layer]) -> list[LineageNode]:
             depth=l.generation_depth,
         ))
         current_id = l.parent_layer_id
+        if l.parent_take_id and current_id in layer_map and layer_map[current_id].take_id != l.parent_take_id:
+            break
 
     chain.reverse()
     return chain
@@ -83,26 +90,37 @@ def save_lineage(layers: list[Layer], path: Path) -> None:
 
 def format_lineage_text(layers: list[Layer]) -> str:
     """format the lineage as a text tree for TUI display."""
-    roots = [l for l in layers if not l.is_empty and not l.parent_layer_id]
+    active = {l.id: l for l in layers if not l.is_empty}
+    roots = []
     children_map: dict[str, list[Layer]] = {}
-    for l in layers:
-        if l.parent_layer_id and not l.is_empty:
-            children_map.setdefault(l.parent_layer_id, []).append(l)
+    for layer in active.values():
+        parent = active.get(layer.parent_layer_id)
+        if parent and (not layer.parent_take_id or layer.parent_take_id == parent.take_id):
+            children_map.setdefault(parent.id, []).append(layer)
+        else:
+            roots.append(layer)
 
     lines = []
-    for root in roots:
+    visited = set()
+    for root in [*roots, *active.values()]:
+        if root.id in visited:
+            continue
+        visited.add(root.id)
         lines.append(f"L{root.slot + 1} [{root.source_type.value}] {root.name}")
-        _format_children(root, children_map, lines, indent=1)
+        _format_children(root, children_map, lines, 1, visited)
 
     return "\n".join(lines) if lines else "no layers"
 
 
-def _format_children(parent: Layer, children_map: dict[str, list[Layer]], lines: list[str], indent: int) -> None:
+def _format_children(parent: Layer, children_map: dict[str, list[Layer]], lines: list[str], indent: int, visited: set[str]) -> None:
     children = children_map.get(parent.id, [])
     for child in children:
+        if child.id in visited:
+            continue
+        visited.add(child.id)
         prefix = "  " * indent + "└─ "
         route = child.listening_route.value if child.parent_layer_id else ""
         engine = child.generation_engine.value if child.is_generated else ""
         label = f"{prefix}L{child.slot + 1} [{child.source_type.value}]"
         lines.append(f"{label} d{child.generation_depth} ({route}→{engine})")
-        _format_children(child, children_map, lines, indent + 1)
+        _format_children(child, children_map, lines, indent + 1, visited)

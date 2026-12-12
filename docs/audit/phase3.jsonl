@@ -1,0 +1,15 @@
+{"around_512": [633, 634, 635, 636, 637, 638], "frames": 2000, "probe": "loop", "wrong_frames": 0}
+{"end": 33075, "fades": [441, 882], "frames": 44100, "inpaint": [[9188, 10106]], "probe": "reopen", "start": 11025}
+{"end": 500, "probe": "fork", "start": 100, "transpose": 7}
+{"end": 0, "probe": "replace", "start": 0, "transpose": 0}
+{"child": "layer-001", "parent": null, "probe": "lineage"}
+{"empty": false, "message": "confirm clear layer 1 by repeating clear", "probe": "confirmation", "redo_after": true, "redo_before": true, "undo": ""}
+{"engine": 48000, "frames": 48000, "layer": 48000, "probe": "undo_rate", "session": 48000}
+{"count": 2, "probe": "export_again", "same_path": false}
+{"probe": "undo_scene", "restored": true}
+{"captured": 512, "layer_frames": 0, "old_ring": 512, "probe": "restart", "recording": true, "result": "error"}
+{"probe": "undo_during_capture", "recording": true}
+{"after": 0.14, "before": 0.14, "message": "nothing to undo on layer 1", "probe": "effect_after_overdub"}
+{"capture": false, "probe": "ptt_after_kill", "toggle": false}
+{"capture": true, "probe": "ptt_next_press", "toggle": true}
+{"empty": false, "probe": "stale_confirmation", "reply": "confirm clear layer 1 by repeating clear"}

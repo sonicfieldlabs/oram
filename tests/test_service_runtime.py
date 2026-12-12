@@ -68,7 +68,7 @@ def test_snapshots_share_read_only_buffers(runtime):
     assert runtime.history._undo[0].layers[0]["buffer"] is layer.buffer
 
 
-def test_history_byte_cap_drops_oldest_but_keeps_newest(runtime):
+def test_history_byte_cap_is_strict_even_for_one_large_entry(runtime):
     history = SessionHistory(runtime.session, runtime.layers, max_bytes=3 * 48000 * 2 * 4)
     layer = runtime.layers.layers[0]
     for step in range(6):
@@ -80,7 +80,7 @@ def test_history_byte_cap_drops_oldest_but_keeps_newest(runtime):
 
     huge = SessionHistory(runtime.session, runtime.layers, max_bytes=1)
     huge.push_layer("only", layer)
-    assert len(huge) == 1  # a single change over the cap stays undoable
+    assert len(huge) == 0 and huge.held_bytes() == 0
 
 
 def test_history_count_limit(runtime):

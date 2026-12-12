@@ -1,0 +1,280 @@
+"""Sample coordinates, archive consistency, failure recovery and legacy loading."""
+
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from oram.archive import session as archive
+from oram.audio.export import export_mix
+from oram.audio.layer import LayerManager
+from oram.types import LayerMode, OramSession
+
+
+def recording(rate=48000):
+    manager = LayerManager(sample_rate=rate)
+    session = OramSession(id="working", scene="after rain", sample_rate=rate, layers=manager.layers)
+    parent, layer = manager.layers[:2]
+    samples = np.arange(rate, dtype=np.float32) / rate
+    tone = np.column_stack([np.sin(samples * 440), np.cos(samples * 660)]) * 0.125
+    manager.assign_buffer(parent, tone)
+    manager.assign_generated_buffer(
+        layer,
+        -tone,
+        parent=parent,
+        prompt="mist",
+        provider="local",
+        engine="local-mock",
+        model="a-model",
+        route="hybrid",
+    )
+    manager.select(2)
+    layer.layer_mode = LayerMode.SAMPLER
+    layer.volume, layer.pan = 0.6, 0.2
+    layer.sampler.transpose, layer.sampler.fine_tune = 3, 4.5
+    layer.sampler.start_point, layer.sampler.end_point = 717, 19127
+    layer.looper.start_offset, layer.looper.end_offset = 12000, 36000
+    layer.looper.fade_in_samples, layer.looper.fade_out_samples = 480, 960
+    layer.inpaint_regions = [(10000, 11000), (13000, 20000)]
+    return session, manager
+
+
+def markers(layer):
+    return [
+        layer.looper.start_offset,
+        layer.looper.end_offset,
+        layer.looper.fade_in_samples,
+        layer.looper.fade_out_samples,
+        layer.sampler.start_point,
+        layer.sampler.end_point,
+        *(v for pair in layer.inpaint_regions for v in pair),
+    ]
+
+
+def contents(folder):
+    return {f.relative_to(folder): f.read_bytes() for f in folder.rglob("*") if f.is_file()}
+
+
+@pytest.mark.parametrize("rates", [(48000, 44100, 48000), (44100, 48000, 44100)])
+def test_two_rate_conversions_preserve_all_points_and_identity(tmp_path, rates):
+    session, manager = recording(rates[0])
+    layer = manager.layers[1]
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    original = contents(folder)
+    for rate in rates[1:]:
+        staged = LayerManager(sample_rate=rate)
+        archive.load_session_folder(folder, staged, resample=True)
+        parent, loaded = staged.layers[:2]
+        assert loaded.length_samples == rate
+        expected = np.array(markers(layer)) * rate / layer.sample_rate
+        np.testing.assert_allclose(markers(loaded), expected, rtol=0, atol=0.500001)
+        assert loaded.take_id == layer.take_id and loaded.audio_id != layer.audio_id
+        assert loaded.parent_take_id == parent.take_id and loaded.parent_layer_id == parent.id
+        assert loaded.generation_model == "a-model" and loaded.engine_provider == "local"
+        assert loaded.generation_engine.value == "local-mock" and loaded.listening_route.value == "hybrid"
+        assert staged.selected == 1 and loaded.sampler.fine_tune == 4.5
+        session.sample_rate = rate
+        folder = archive.create_session_folder(session, staged, tmp_path)
+        layer = loaded
+    assert contents(tmp_path / "oram_0001") == original
+
+
+def test_legacy_v22_uses_wav_clock_and_retains_zero_end_sentinels(tmp_path):
+    folder = tmp_path / "v2"
+    (folder / "stems").mkdir(parents=True)
+    sf.write(folder / "stems" / "bell.wav", np.full(48000, 0.99), 48000, subtype="PCM_24")
+    data = {
+        "schema_version": "2.2",
+        "session": "v2",
+        "scene": "bell",
+        "sample_rate": 44100,
+        "layers": [
+            {
+                "id": 2,
+                "name": "bell",
+                "playback": {
+                    "looper": {"enabled": True, "start_offset": 12000, "end_offset": 0, "fade_in_samples": 480},
+                    "sampler": {"start_point": 24000, "end_point": 0, "transpose": 7, "adsr": {"attack": 0.3}},
+                },
+            }
+        ],
+    }
+    (folder / "session.json").write_text(json.dumps(data))
+    before = contents(folder)
+    manager = LayerManager(sample_rate=44100)
+    archive.load_session_folder(folder, manager, resample=True)
+    layer = manager.layers[1]
+    assert (layer.looper.start_offset, layer.looper.end_offset, layer.looper.fade_in_samples) == (11025, 0, 441)
+    assert (layer.sampler.start_point, layer.sampler.end_point, layer.sampler.transpose) == (22050, 0, 7)
+    assert layer.take_id and layer.audio_id and np.mean(layer.buffer) > 0.98
+    archive.create_session_folder(OramSession(id="v2", scene="bell"), manager, tmp_path)
+    assert before == contents(folder)
+
+
+def test_short_stem_and_one_frame_regions_survive_downsample(tmp_path):
+    session, manager = recording()
+    layer = manager.layers[0]
+    manager.assign_buffer(layer, np.full((1, 2), 0.25, dtype=np.float32))
+    layer.inpaint_regions = [(0, 1)]
+    layer.sampler.end_point = layer.looper.end_offset = 1
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    staged = LayerManager(sample_rate=44100)
+    archive.load_session_folder(folder, staged, resample=True)
+    loaded = staged.layers[0]
+    assert loaded.length_samples == loaded.sampler.end_point == loaded.looper.end_offset == 1
+    assert loaded.inpaint_regions == [(0, 1)]
+
+
+def test_reconstruct_mix_within_pcm24_tolerance(tmp_path):
+    session, manager = recording()
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    loaded = LayerManager(session.sample_rate)
+    archive.load_session_folder(folder, loaded)
+    export_mix(loaded, tmp_path / "render.wav", session.sample_rate)
+    np.testing.assert_allclose(
+        sf.read(tmp_path / "render.wav")[0],
+        sf.read(folder / "mix.wav")[0],
+        atol=4 / 2**23,
+        rtol=0,
+    )
+    meta = json.loads((folder / "session.json").read_text())
+    assert meta["date"] == session.created_at.isoformat() and meta["saved_at"] >= meta["date"]
+    for saved, layer in zip(meta["layers"], loaded.layers):
+        assert len(saved["sha256"]) == 64 and saved["frames"] == layer.length_samples
+        assert saved["audio_id"] == layer.audio_id
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "duplicate",
+        "duplicate_take",
+        "tamper",
+        "missing",
+        "nonfinite",
+        "pan",
+        "speed",
+        "flag",
+        "enum",
+        "order",
+        "future",
+        "outside",
+        "bad_date",
+        "frame_count",
+    ],
+)
+def test_bad_second_stem_or_manifest_cannot_partially_load(tmp_path, issue):
+    session, manager = recording()
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    manifest = folder / "session.json"
+    data = json.loads(manifest.read_text())
+    first, second = data["layers"]
+    stem = folder / "stems" / second["stem"]
+    if issue == "duplicate":
+        second["id"] = first["id"]
+    elif issue == "duplicate_take":
+        second["take_id"] = first["take_id"]
+    elif issue == "tamper":
+        with stem.open("r+b") as handle:
+            handle.seek(-1, 2)
+            handle.write(b"x")
+    elif issue == "missing":
+        stem.unlink()
+    elif issue == "nonfinite":
+        second["playback"]["volume"] = float("nan")
+    elif issue == "pan":
+        second["playback"]["pan"] = 2.1
+    elif issue == "speed":
+        second["playback"]["speed"] = 0
+    elif issue == "flag":
+        second["playback"]["sampler"]["reverse"] = "false"
+    elif issue == "enum":
+        second["playback"]["layer_mode"] = "surprise"
+    elif issue == "order":
+        second["inpaint_regions"] = [[101, 100]]
+    elif issue == "future":
+        data["schema_version"] = "9.5"
+    elif issue == "outside":
+        second["stem"] = "../mix.wav"
+    elif issue == "bad_date":
+        data["date"] = "never"
+    elif issue == "frame_count":
+        second["frames"] += 1
+    manifest.write_text(json.dumps(data))
+    manager.select(3)
+    live = manager.layers[0]
+    manager.assign_buffer(live, np.ones((8, 2), dtype=np.float32) * 0.1)
+    before = live.buffer
+    with pytest.raises((ValueError, FileNotFoundError)):
+        archive.load_session_folder(folder, manager)
+    assert manager.selected == 2 and live.buffer is before
+
+
+@pytest.mark.parametrize("failure", ["stem", "report", "publish", "refresh"])
+def test_failed_save_or_refresh_keeps_every_file_and_live_identity(tmp_path, monkeypatch, failure):
+    session, manager = recording()
+    folder = archive.create_session_folder(session, manager, tmp_path, "working")
+    (folder / "notes.md").write_text("user notes")
+    before = contents(folder)
+    session.id = "another name"
+    manager.layers[0].volume = 0.45
+    if failure == "publish":
+        rename = Path.rename
+
+        def reject_stage(self, dest):
+            if dest == folder and not self.name.endswith(".previous"):
+                raise OSError(28, "disk full")
+            return rename(self, dest)
+
+        monkeypatch.setattr(Path, "rename", reject_stage)
+    else:
+        method = "export_stem" if failure == "stem" else "save_report"
+        monkeypatch.setattr(archive, method, Mock(side_effect=OSError(28, "disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        if failure == "refresh":
+            archive.refresh_session_folder(folder)
+        else:
+            archive.create_session_folder(session, manager, tmp_path, "working")
+    assert contents(folder) == before and session.id == "another name"
+    assert not list(tmp_path.glob(".oram_*")) and not list(tmp_path.glob(".*.previous"))
+
+
+def test_listing_skips_bad_neighbors_and_only_reads_needed_manifests(tmp_path, monkeypatch):
+    import os
+
+    for number in range(240):
+        path = tmp_path / str(number) / "session.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"layers": []}))
+        os.utime(path, (number + 1, number + 1))
+    bad = tmp_path / "bad" / "session.json"
+    bad.parent.mkdir()
+    bad.write_text('{"layers":[{"duration_seconds":"oops"}]}')
+    reads = []
+    read = Path.read_text
+
+    def counted(self, *args, **kwargs):
+        reads.append(self)
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    assert not archive.list_sessions(tmp_path, limit=0) and not reads
+    assert [s["name"] for s in archive.list_sessions(tmp_path, limit=2)] == ["239", "238"]
+    assert len(reads) == 3
+
+
+def test_export_after_interrupted_save_never_claims_previous_archive(tmp_path):
+    session, manager = recording()
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    original = contents(folder)
+    previous = folder.with_name(f".{folder.name}.previous")
+    folder.rename(previous)
+    manager.layers[0].volume = 0.25
+    exported = archive.create_session_folder(session, manager, tmp_path, export=True)
+    assert exported != folder and contents(previous) == original
+    archive.refresh_session_folder(folder)
+    for artifact in ("session.json", "stems/layer_1.wav", "stems/layer_2.wav"):
+        assert (folder / artifact).read_bytes() == original[Path(artifact)]

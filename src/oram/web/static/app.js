@@ -92,21 +92,27 @@
   // live mixer moves: throttled per layer and parameter while dragging, then
   // flushed on release. The server applies them directly and folds one drag
   // into a single undo step.
+  let lastCaptureWarning = '';
   const _faders = {};
-  function sendFader(layer, param, value, flush) {
+  let gestureNumber = 0;
+  const faderSession = Math.random().toString(36).slice(2);
+  const newGesture = () => faderSession + '-' + (++gestureNumber);
+  function sendFader(layer, param, value, flush, gesture) {
     const key = param + ':' + layer;
     const entry = _faders[key] || (_faders[key] = { last: 0, timer: null, value: 0 });
     entry.value = Number(value);
+    entry.gesture = gesture || entry.gesture || newGesture();
     const send = () => {
       entry.timer = null;
       entry.last = performance.now();
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'fader', layer: Number(layer), param: param, value: entry.value }));
+        ws.send(JSON.stringify({ type: 'fader', layer: Number(layer), param: param, value: entry.value, gesture: entry.gesture }));
       }
     };
     if (flush) {
       clearTimeout(entry.timer);
       send();
+      entry.gesture = null;
       return;
     }
     if (entry.timer) return;
@@ -383,6 +389,13 @@
       btnRedo.setAttribute('data-hint', s.can_redo ? `redo ${s.redo_label || 'last undone edit'} (⇧⌘Z)` : 'nothing to redo');
     }
     updateMasterRecordButton(!!s.master_recording, s.master_recording_seconds || 0);
+    const writer = s.master_writer;
+    const warning = [s.capture_error, writer?.error,
+      writer?.partial_path && ('Partial recording → ' + writer.partial_path),
+      writer?.dropped_frames && (writer.dropped_frames + ' missing master frames')
+    ].filter(Boolean).join(' · ');
+    if (warning && warning !== lastCaptureWarning) addLog(warning, 'error', '!');
+    lastCaptureWarning = warning;
 
     // prompt module
     const promptFrame = document.getElementById('prompt-frame');
@@ -1496,9 +1509,9 @@
     strip.dataset.display = volumeLabel(vol);
   }
 
-  function commitStripValue(strip) {
+  function commitStripValue(strip, gesture) {
     const val = stripValue(strip);
-    sendFader(strip.dataset.target, 'volume', formatVolume(stripPosToVolume(val)), true);
+    sendFader(strip.dataset.target, 'volume', formatVolume(stripPosToVolume(val)), true, gesture);
   }
 
   document.querySelectorAll('.vol-strip').forEach(strip => {
@@ -1612,7 +1625,8 @@
       else return;
       strip.dataset.value = newVal;
       updateVolStripVisual(strip);
-      commitStripValue(strip);
+      if (!e.repeat || !strip._gesture) strip._gesture = newGesture();
+      commitStripValue(strip, strip._gesture);
       showFloatingValue();
     });
   });
@@ -2438,14 +2452,15 @@
         ArrowDown: value - step, ArrowLeft: value - step, Home: min, End: max}[event.key];
       if (next === undefined) return;
       event.preventDefault();
-      apply(Math.min(max, Math.max(min, next)));
+      if (!event.repeat || !control._gesture) control._gesture = newGesture();
+      apply(Math.min(max, Math.max(min, next)), control._gesture);
     });
   }
 
   function setupMixerFader(fader, fill, dbLabel, target) {
     keyboardSlider(fader, 'Layer ' + target + ' volume', 0, 200, 1,
       () => Math.round(layerVolume(state.layers?.[target - 1]) * 100),
-      value => sendFader(target, 'volume', formatVolume(value / 100), true));
+      (value, gesture) => sendFader(target, 'volume', formatVolume(value / 100), true, gesture));
     let startY = 0, startVal = 0;
 
     function startCooldown() {
@@ -2508,7 +2523,7 @@
   function setupMixerPan(track, thumb, target) {
     keyboardSlider(track, 'Layer ' + target + ' pan', -1, 1, 0.05,
       () => Number(state.layers?.[target - 1]?.pan || 0),
-      value => sendFader(target, 'pan', value.toFixed(2), true));
+      (value, gesture) => sendFader(target, 'pan', value.toFixed(2), true, gesture));
     let dragging = false;
 
     function updatePan(clientX) {
@@ -2525,12 +2540,13 @@
       dragging = true;
       track._dragging = true;
       track.setPointerCapture(e.pointerId);
-      updatePan(e.clientX);
+      track._lastPan = updatePan(e.clientX);
     });
 
     track.addEventListener('pointermove', (e) => {
       if (!dragging) return;
-      sendFader(target, 'pan', updatePan(e.clientX));
+      track._lastPan = updatePan(e.clientX);
+      sendFader(target, 'pan', track._lastPan);
     });
 
     track.addEventListener('pointerup', (e) => {
@@ -2541,6 +2557,7 @@
     });
 
     track.addEventListener('lostpointercapture', () => {
+      if (dragging) sendFader(target, 'pan', track._lastPan, true);
       dragging = false;
       track._dragging = false;
     });
@@ -2628,7 +2645,7 @@
       sendFader(target, 'volume', formatVolume(stripPosToVolume(currentVal)));
     });
 
-    fader.addEventListener('pointerup', () => {
+    function finishExpandedDrag() {
       if (!isDragging) return;
       isDragging = false;
       sendFader(target, 'volume', formatVolume(stripPosToVolume(currentVal)), true);
@@ -2637,11 +2654,14 @@
       strip._cooldown = true;
       setTimeout(() => { strip._cooldown = false; }, 500);
       updateVolStripVisual(strip);
-    });
+    }
+    fader.addEventListener('pointerup', finishExpandedDrag);
+    fader.addEventListener('lostpointercapture', finishExpandedDrag);
 
     // single teardown path so the document keydown listener is always
     // removed, whether the overlay closes via backdrop click or Escape
     function closeOverlay() {
+      finishExpandedDrag();
       document.removeEventListener('keydown', onEsc);
       overlay.remove();
     }

@@ -20,11 +20,11 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
-from oram.audio.layer import LayerManager, restore_after_recording
+from oram.audio.layer import LayerManager, copy_layer
 from oram.audio.master_recorder import MasterBusRecorder
 from oram.audio.mixer import Mixer, MixerWorkspace
 from oram.audio.playback import RingBuffer
-from oram.types import LayerState, OramSession
+from oram.types import OramSession
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,8 @@ class RealAudioEngine:
         # just reset them and flip a boolean flag. the callback only reads the
         # flag + the (always-valid) buffer reference — no lock needed.
         self._recording = False
+        self._capture_id: str | None = None
+        self._finishing = False
         self._record_target: int | None = None
         self._record_max_samples = int(_MAX_RECORD_SECONDS * sample_rate)
         self._record_ring = RingBuffer(
@@ -103,6 +105,9 @@ class RealAudioEngine:
 
         # lock protects control-plane state transitions (not callback reads)
         self._control_lock = threading.Lock()
+        self._capture_gate = threading.Lock()
+        self._device_lost = False
+        self.capture_error = ""
         self._maintenance_thread: threading.Thread | None = None
         self._maintenance_wake = threading.Event()
 
@@ -110,6 +115,9 @@ class RealAudioEngine:
         """start the audio stream."""
         if self._running:
             return
+        if self._device_lost:
+            self._recover_device_loss()
+        self.capture_error = ""
         self._running = True
         self._has_input = False
         self._input_channels = 0
@@ -165,6 +173,7 @@ class RealAudioEngine:
                 channels=2,
                 dtype="float32",
                 callback=self._output_only_callback,
+                finished_callback=self._stream_finished,
             )
             self._stream.start()
             log.info("audio: output only (no input device)")
@@ -193,8 +202,11 @@ class RealAudioEngine:
 
         def _poll():
             last_error = ""
-            while self._running:
+            while self._running or self._device_lost:
                 try:
+                    if self._device_lost:
+                        self._recover_device_loss()
+                        return
                     if self._auto_stop_pending:
                         with self.layers.edit_lock:
                             if self._auto_stop_pending and self._recording:
@@ -225,9 +237,10 @@ class RealAudioEngine:
 
     def stop_all_audio(self) -> None:
         """stop capture state without invoking record-complete callbacks."""
-        with self._control_lock:
+        with self.layers.edit_lock, self._control_lock, self._capture_gate:
             self._recording = False
-            restore_after_recording(self._record_layer)
+            self.layers.release_capture(self._capture_id)
+            self._capture_id = None
             self._record_layer = None
             self._overdub_anchor_pending = False
             self._record_target = None
@@ -245,7 +258,7 @@ class RealAudioEngine:
 
     @property
     def is_recording(self) -> bool:
-        return self._recording
+        return self._recording or self._finishing
 
     @property
     def is_command_capturing(self) -> bool:
@@ -267,7 +280,7 @@ class RealAudioEngine:
         duration_seconds: float | None = None,
         overdub: bool = False,
     ) -> None:
-        with self._control_lock:
+        with self.layers.edit_lock, self._control_lock, self._capture_gate:
             if not self._has_input:
                 raise RuntimeError(
                     "audio input is unavailable; choose an input device in settings"
@@ -275,7 +288,7 @@ class RealAudioEngine:
             layer = self.layers.get_layer(
                 target if target is not None else "selected"
             )
-            if self._recording:
+            if self.is_recording:
                 raise RuntimeError("a take is already recording")
             # provisional transport; replaced in the callback on the first
             # captured block, with round-trip latency compensation
@@ -292,7 +305,7 @@ class RealAudioEngine:
             self._record_max_samples = int(max_duration * self.sample_rate)
 
             # mark layer as recording
-            layer.state = LayerState.RECORDING
+            self._capture_id = self.layers.reserve_capture(layer)
 
             # flip the flag last — this is the atomic transition
             # the callback observes
@@ -334,27 +347,33 @@ class RealAudioEngine:
         return self._master_recorder.elapsed_seconds
 
     def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None:
-        with self._control_lock:
-            if not self._recording:
-                return None
-            self._recording = False
-            self._auto_stop_pending = False
-            self._overdub_anchor_pending = False
-            target = self._record_target if self._record_target is not None else "selected"
-            layer = self.layers.get_layer(target)
-            self._record_layer = None
-            overdub = self._overdub_mode
-            transport = self._overdub_transport
-            buffer = self._record_ring.read() if self._record_ring.samples_written else None
-            if buffer is not None and self._record_max_samples and buffer.shape[0] > self._record_max_samples:
-                buffer = buffer[: self._record_max_samples]
-
-        self.layers.finish_recording(layer, buffer, overdub=overdub, transport=transport, silent=silent)
-        # Only timer completions opt into Auto Listen. The maintenance thread
-        # admits the job before releasing the edit lock, never in the callback.
-        if automatic and buffer is not None and self._on_record_complete and not overdub:
-            self._on_record_complete(layer)
-        return buffer
+        with self.layers.edit_lock:
+            with self._control_lock, self._capture_gate:
+                if not self._recording:
+                    return None
+                self._finishing = True
+                self._recording = False
+                capture_id, self._capture_id = self._capture_id, None
+                layer = self.layers.get_layer(self._record_target)
+                self._record_target = None
+                overdub = self._overdub_mode
+                transport = self._overdub_transport
+                self._auto_stop_pending = False
+                self._overdub_anchor_pending = False
+                self._record_layer = None
+            try:
+                buffer = self._record_ring.read() if self._record_ring.samples_written else None
+                if buffer is not None:
+                    buffer = buffer[: self._record_max_samples]
+                self.layers.finish_recording(
+                    layer, buffer, capture_id=capture_id, overdub=overdub, transport=transport, silent=silent,
+                )
+            finally:
+                self.layers.release_capture(capture_id)
+                self._finishing = False
+            if automatic and buffer is not None and self._on_record_complete and not overdub:
+                self._on_record_complete(copy_layer(layer))
+            return buffer
 
     def _audio_callback(self, indata, outdata, frames, time_info, status):
         """duplex audio callback — captures input and plays output.
@@ -385,16 +404,17 @@ class RealAudioEngine:
         if indata is not None:
             self._input_level = max(float(indata[:frames].max()), -float(indata[:frames].min())) if frames else 0.0
 
-            if self._recording:
-                if self._overdub_anchor_pending:
-                    self._anchor_overdub(time_info)
-                self._record_ring.write(indata)
-                # signal auto-stop via flag (no thread spawn!)
-                if (
-                    self._record_ring.samples_written >= self._record_max_samples
-                    or self._record_ring.is_full
-                ):
-                    self._auto_stop_pending = True
+            capture_id = self._capture_id
+            if self._recording and self._capture_gate.acquire(blocking=False):
+                try:
+                    if self._recording and self._capture_id == capture_id:
+                        if self._overdub_anchor_pending:
+                            self._anchor_overdub(time_info)
+                        self._record_ring.write(indata[:frames])
+                        if self._record_ring.samples_written >= self._record_max_samples or self._record_ring.is_full:
+                            self._auto_stop_pending = True
+                finally:
+                    self._capture_gate.release()
 
             # Keep the captured command owned until the user releases push-to-talk.
             if self._command_capture and self._command_ring.samples_written < self._command_limit:
@@ -477,4 +497,19 @@ class RealAudioEngine:
             self._master_recorder.write(outdata[:frames])
 
     def _stream_finished(self):
-        self._running = False
+        if self._running:
+            self._device_lost = True
+            self._running = False
+            self._maintenance_wake.set()
+
+    def _recover_device_loss(self) -> None:
+        """Finish captured prefixes off the audio callback, without Auto Listen."""
+        with self.layers.edit_lock:
+            self._device_lost = False
+            self._maintenance_wake.clear()
+            self.capture_error = "Audio device disconnected"
+            try:
+                if self._recording:
+                    self.stop_recording()
+            finally:
+                self._master_recorder.abort()

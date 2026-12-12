@@ -128,7 +128,11 @@ class Layer:
     buffer: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.float32))
     waveform_data: list[float] = field(default_factory=list)
     waveform_revision: int = 0
-    take_version: int = 0
+    take_version: int = 0  # monotonic slot generation, including undo and redo
+    take_id: str | None = None
+    audio_id: str | None = None  # immutable revision, preserved by history
+    parent_take_id: str | None = None
+    generation_model: str = ""
     sample_rate: int = 44100
     channels: int = 2
     duration_seconds: float = 0.0
@@ -185,6 +189,7 @@ class Layer:
         # accumulate exactly instead of truncating every block.
         # int(playhead) stays the public integer view; the mixer resyncs
         # _phase whenever control code rewrites playhead directly.
+        object.__setattr__(self, "_effect_epoch", 0)
         object.__setattr__(self, "_phase", 0.0)
         object.__setattr__(self, "_clock", None)  # constant-speed run, mixer-owned
         # FilteredRegion for the current buffer and range, read by the mixer above
@@ -270,6 +275,8 @@ class OramSession:
     # v1 compat
     generated_bed_id: int | None = None
     archive_folder: Path | None = None
+    edit_revision: int = 0
+    archive_epoch: int = 0  # protects the Save target across reset and recall
 
     def __post_init__(self):
         if not self.layers:

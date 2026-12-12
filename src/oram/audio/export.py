@@ -1,4 +1,4 @@
-"""oram.audio.export — WAV export via soundfile.
+"""oram.audio.export — PCM export via soundfile.
 
 the mix renderer works on shallow layer proxies with private playheads, so
 exporting during a live performance never touches the positions the audio
@@ -7,21 +7,19 @@ callback is reading (the old version rewound live layers mid-playback).
 
 from __future__ import annotations
 
-import copy
 import math
-import threading
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-from oram.audio.layer import LayerManager
+from oram.audio.layer import LayerManager, copy_layer
 from oram.audio.mixer import Mixer, MixerWorkspace
 from oram.audio.publication import publish_audio, stage_audio
 from oram.audio.transport import playback_transport, snap_frame
 from oram.config import validate_export_format
 
-# 24-bit PCM keeps exports compatible with every editor/DAW at full quality
+# Session archives use 24-bit PCM. Manual exports follow the configured depth.
 _PCM_SUBTYPES = {16: "PCM_16", 24: "PCM_24", 32: "PCM_32"}
 
 
@@ -44,28 +42,23 @@ def export_mix(
     sample_rate: int = 44100,
     bit_depth: int = 24,
 ) -> Path:
-    """export the full mix as a stereo WAV file at ``bit_depth`` PCM.
+    """export the full mix as a stereo audio file at ``bit_depth`` PCM.
 
     renders all audible layers through the mixer without disturbing live
     playback state.
     """
+    validate_export_format(output_path.suffix[1:].lower(), bit_depth)
     subtype = _PCM_SUBTYPES[bit_depth]
-    active = layer_manager.get_active_layers()
+    with layer_manager.edit_lock:
+        proxies = [copy_layer(layer) for layer in layer_manager.get_active_layers()]
 
-    if not active:
+    if not proxies:
         # write silence
         silence = np.zeros((sample_rate, 2), dtype=np.float32)
         return write_layer_file(output_path, silence, sample_rate, bit_depth)
 
-    # shallow proxies share the audio buffers but own their playhead state
-    proxies = []
     max_length = 1
-    for layer in active:
-        with layer._buf_lock:
-            proxy = copy.copy(layer)
-            proxy.looper = copy.copy(layer.looper)
-            proxy.sampler = copy.deepcopy(layer.sampler)
-        proxy._buf_lock = threading.Lock()
+    for proxy in proxies:
         playback = playback_transport(proxy)
         proxy.playhead = playback.start
         proxy._phase = float(playback.start)
@@ -74,7 +67,6 @@ def export_mix(
         cycle = (playback.end - playback.start) / playback.speed
         max_length = max(max_length, math.ceil(snap_frame(cycle)))
         proxy._swap_fade = None  # a live post-swap crossfade belongs to playback, not the export
-        proxies.append(proxy)
 
     with stage_audio(output_path) as stage:
         with sf.SoundFile(stage, mode="w", samplerate=sample_rate, channels=2, subtype=subtype) as writer:

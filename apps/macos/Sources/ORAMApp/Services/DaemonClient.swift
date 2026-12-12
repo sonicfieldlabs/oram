@@ -188,8 +188,8 @@ final class DaemonClient {
         try await action("/layer/playback-reverse", payload: payload)
     }
 
-    func setVolume(layer target: Int, volume: Double) async throws {
-        let payload = VolumePayload(target: target, volume: volume)
+    func setVolume(layer target: Int, volume: Double, gesture: String? = nil) async throws {
+        let payload = VolumePayload(target: target, volume: volume, gesture: gesture)
         try await action("/layer/volume", payload: payload)
     }
 
@@ -374,6 +374,7 @@ private struct PlaybackReversePayload: Encodable {
 private struct VolumePayload: Encodable {
     let target: Int
     let volume: Double
+    let gesture: String?
 }
 
 private struct PanPayload: Encodable {

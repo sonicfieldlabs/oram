@@ -608,7 +608,8 @@ struct ContentView: View {
                         .foregroundStyle(DashboardTheme.logTime(lightTheme))
                     Text("·")
                         .foregroundStyle(DashboardTheme.dim(lightTheme))
-                    Text(store.errorMessage ?? store.state?.log.last ?? "ready")
+                    Text(store.errorMessage ?? store.state?.captureWarning ?? store.state?.log.last ?? "ready")
+                        .help(store.state?.captureWarning ?? "")
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundStyle(DashboardTheme.secondary(lightTheme))
@@ -977,7 +978,7 @@ private struct DashboardLayerRow: View {
                 "↓",
                 role: .export,
                 alignment: .topTrailing,
-                hint: "export / bounce layer to WAV",
+                hint: "export full layer stem before playback settings and mixer gain",
                 action: onExport
             )
 

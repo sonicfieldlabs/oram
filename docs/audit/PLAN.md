@@ -48,7 +48,9 @@ Fix A1 and A2 independently in Python and C++. Agree on the audible layer, fade 
 
 ## Structural work
 
-**Phase 3 — make edits and archives coherent.** Finish R2–R6 and S1–S4. Establish one typed action result and a single publish point for changes. Separate take identity, numeric slot, immutable audio revision, selection and transport. Commit history only on success. Migrate sample positions and snapshot a consistent archive. Keep a reader for current sessions and preserve originals during migration.
+**Phase 3 — implemented and verified locally.** [Edit ordering, archive migration and remaining qualification](PHASE3.md)
+
+Scope covers R2–R6 and S1–S4. Establish one typed action result and a single publish point for changes. Separate take identity, numeric slot, immutable audio revision, selection and transport. Commit history only on success. Migrate sample positions and snapshot a consistent archive. Keep a reader for current sessions and preserve originals during migration.
 
 **Exit when** a rejected operation preserves redo, each successful operation undoes exactly once, stale effects cannot resurrect audio and two sample-rate conversions preserve marker time within one destination sample per conversion. Verify fork equivalence, save during an edit, open → undo → save, corrupt archives and low disk space. Exercise redo and both history limits.
 

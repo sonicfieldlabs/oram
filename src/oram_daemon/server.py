@@ -117,6 +117,7 @@ class GenerateFromRequest(BaseModel):
 
 
 class VolumeRequest(BaseModel):
+    gesture: str | None = Field(None, max_length=80)
     target: int | str = "selected"
     volume: float = Field(ge=0.0, le=2.0)
 
@@ -126,6 +127,7 @@ class OpenSessionRequest(BaseModel):
 
 
 class PanRequest(BaseModel):
+    gesture: str | None = Field(None, max_length=80)
     target: int | str = "selected"
     pan: float = Field(ge=-1.0, le=1.0)
 
@@ -589,11 +591,11 @@ def create_app(
 
     @app.post("/layer/volume")
     async def set_volume(req: VolumeRequest):
-        return _ok_or_400(service.set_volume(req.target, req.volume))
+        return _ok_or_400(service.set_volume(req.target, req.volume, gesture=req.gesture))
 
     @app.post("/layer/pan")
     async def set_pan(req: PanRequest):
-        return _ok_or_400(service.set_pan(req.target, req.pan))
+        return _ok_or_400(service.set_pan(req.target, req.pan, gesture=req.gesture))
 
     @app.get("/sessions")
     async def sessions():

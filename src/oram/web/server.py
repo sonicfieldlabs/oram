@@ -34,7 +34,7 @@ from oram import __version__
 from oram.audio.importer import MAX_UPLOAD_BYTES
 from oram.command.schemas import ForkLayerAction, ListenAction, SetLayerModeAction
 from oram.config import OramConfig, load_dotenv
-from oram.service import OramRuntime, status_for_message
+from oram.service import OramRuntime
 from oram.service.frames import FrameGate
 from oram.service.stable_audio import StableAudioRenderRequest
 from oram_security.local_http import is_loopback_host
@@ -420,7 +420,7 @@ class SetModeRequest(BaseModel):
 
 async def _route(action, raw_text: str) -> dict[str, Any]:
     message = await asyncio.to_thread(_runtime.route, action, raw_text)
-    return {"status": status_for_message(message), "message": message}
+    return message.payload()
 
 
 @app.post("/api/listen")
@@ -624,7 +624,7 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
             target=msg.get("target", "selected"), route=msg.get("route", "hybrid"), provider=str(msg.get("provider", "")),
         )
         message = await asyncio.to_thread(runtime.route, action, "ws:listen")
-        await ws.send_text(json.dumps({"type": "listen_result", "message": message}))
+        await ws.send_text(json.dumps({"type": "listen_result", **message.payload()}))
     elif kind == "generate":
         result = await asyncio.to_thread(
             runtime.generate_from,
@@ -633,7 +633,7 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
             engine=msg.get("engine", "auto"),
             provider=str(msg.get("provider", "")),
         )
-        await ws.send_text(json.dumps({"type": "generate_result", "message": result["message"]}))
+        await ws.send_text(json.dumps({"type": "generate_result", **result}))
     elif kind == "set_input_mode" and msg.get("mode") in ("prompt", "audio"):
         runtime.set_input_mode(msg["mode"])
     elif kind == "fader" and msg.get("param") in ("volume", "pan"):
@@ -642,7 +642,7 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
         if not isinstance(target, int) or isinstance(target, bool):
             return
         setter = runtime.set_volume if msg["param"] == "volume" else runtime.set_pan
-        setter(target, msg.get("value"))
+        setter(target, msg.get("value"), gesture=msg.get("gesture"))
 
 
 @app.websocket("/ws")

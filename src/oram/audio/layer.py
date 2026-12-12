@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import math
 import threading
+import uuid
 from collections.abc import Callable
+from dataclasses import fields, replace
 
 import numpy as np
 
@@ -53,6 +55,7 @@ class LayerManager:
         ]
         # Control-side only. The audio callback never acquires this lock.
         self.edit_lock = threading.RLock()
+        self._capture: tuple[str, int, int] | None = None
         self.on_take_finished: Callable[[bool], None] | None = None
         self.selected: int = 0  # index into self.layers
 
@@ -98,39 +101,72 @@ class LayerManager:
 
         raise ValueError(f"invalid layer target: {target}")
 
-    def finish_recording(self, layer: Layer, buffer, *, overdub=False, transport=None, silent=False) -> None:
-        """Publish a take and its undo step together, including timed completions."""
+    def reserve_capture(self, layer: Layer) -> str:
+        with self.edit_lock:
+            if self._capture is not None:
+                raise RuntimeError("a take is already recording")
+            capture_id = uuid.uuid4().hex
+            self._capture = (capture_id, layer.slot, layer.take_version)
+            layer.state = LayerState.RECORDING
+            return capture_id
+
+    def release_capture(self, capture_id: str | None, committed: bool = False) -> None:
+        with self.edit_lock:
+            if self._capture is None or self._capture[0] != capture_id:
+                return
+            restore_after_recording(self.layers[self._capture[1]])
+            self._capture = None
+            if self.on_take_finished:
+                self.on_take_finished(committed)
+
+    def finish_recording(self, layer: Layer, buffer, *, capture_id: str, overdub=False,
+                         transport=None, silent=False) -> None:
+        """Only the reservation owner can publish a take and its undo entry."""
         with self.edit_lock:
             version = layer.take_version
             try:
+                if self._capture != (capture_id, layer.slot, version):
+                    raise RuntimeError("take changed during recording")
                 if buffer is not None and len(buffer):
                     if overdub:
                         self.overdub(layer, buffer, transport=transport)
                     else:
                         self.assign_recording(layer, buffer, muted=silent)
             finally:
-                restore_after_recording(layer)
-                if self.on_take_finished:
-                    self.on_take_finished(layer.take_version != version)
+                self.release_capture(capture_id, layer.take_version != version)
+
+    @staticmethod
+    def _new_audio(layer: Layer, *, new_take: bool) -> None:
+        """Give a published buffer a new identity without changing its slot."""
+        layer.take_version += 1
+        layer.waveform_revision += 1
+        layer.audio_id = None if layer.is_empty else uuid.uuid4().hex
+        if new_take:
+            layer._effect_epoch += 1
+            layer.take_id = None if layer.is_empty else uuid.uuid4().hex
+
+    @staticmethod
+    def _clear_provenance(layer: Layer) -> None:
+        layer.source_type = SourceType.RECORDED
+        layer.is_generated = False
+        layer.generation_prompt = layer.parent_layer_id = layer.parent_take_id = None
+        layer.generation_depth = 0
+        layer.generation_engine = GenerationEngine.AUTO
+        layer.listening_route = ListeningRoute.HYBRID
+        layer.generation_model = layer.engine_provider = ""
+        layer.agent_listening = False
 
     def assign_recording(self, layer: Layer, buffer: np.ndarray, *, muted: bool = False) -> None:
-        self.assign_buffer(layer, buffer, new_recording=True, muted=muted)
+        self.assign_buffer(layer, buffer, muted=muted)
 
-    def assign_buffer(self, layer: Layer, buffer: np.ndarray, *, new_recording=False, muted=False) -> None:
+    def assign_buffer(self, layer: Layer, buffer: np.ndarray, *, muted=False) -> None:
         """assign a recorded buffer to a layer, making it active."""
         buffer = coerce_audio_buffer(buffer)
         if buffer.shape[0] == 0:
             raise ValueError("audio buffer must contain at least one sample")
 
         with layer._buf_lock:
-            if new_recording:
-                layer.source_type = SourceType.RECORDED
-                layer.is_generated = False
-                layer.generation_prompt = layer.parent_layer_id = None
-                layer.generation_depth = 0
-                layer.generation_engine = GenerationEngine.AUTO
-                layer.engine_provider = ""
-                layer.effects_applied = []
+            self._clear_provenance(layer)
             buffer.setflags(write=False)
             layer.buffer = buffer
             if layer.sample_rate > 0:
@@ -143,8 +179,7 @@ class LayerManager:
             layer.muted = muted
             self._reset_playback_modifiers(layer)
             self._reset_loop_region(layer)
-            layer.take_version += 1
-            layer.waveform_revision += 1
+            self._new_audio(layer, new_take=True)
         layer.compute_waveform()
 
     def swap_buffer(
@@ -201,7 +236,7 @@ class LayerManager:
             self._clamp_loop_region(layer)
             layer._swap_fade = swap_fade
             new_buf.setflags(write=False)
-            layer.waveform_revision += 1
+            self._new_audio(layer, new_take=False)
         layer.compute_waveform()
 
     @staticmethod
@@ -279,15 +314,9 @@ class LayerManager:
             layer.solo = False
             self._reset_playback_modifiers(layer)
             layer.waveform_data = []
-            layer.generation_prompt = None
-            layer.parent_layer_id = None
-            layer.generation_depth = 0
-            layer.is_generated = False
-            layer.source_type = SourceType.RECORDED
-            layer.inpaint_regions = []
+            self._clear_provenance(layer)
             self._reset_loop_region(layer)
-            layer.take_version += 1
-            layer.waveform_revision += 1
+            self._new_audio(layer, new_take=True)
 
     def silence_all(self) -> list[str]:
         """force every non-empty layer into a silent playback state."""
@@ -340,9 +369,9 @@ class LayerManager:
                 raise ValueError("take changed during overdub")
             buf.setflags(write=False)
             layer.buffer = buf
+            layer._effect_epoch += 1
             self._clamp_loop_region(layer)
-            layer.take_version += 1
-            layer.waveform_revision += 1
+            self._new_audio(layer, new_take=False)
         layer.compute_waveform()
 
     def get_active_layers(self) -> list[Layer]:
@@ -371,6 +400,7 @@ class LayerManager:
         parent: Layer | None = None,
         route: str | None = None,
         engine: str | None = None,
+        model: str = "",
         volume: float | None = None,
         expected_take: int | None = None,
     ) -> Layer | None:
@@ -395,18 +425,21 @@ class LayerManager:
             if volume is not None:
                 layer.volume = float(volume)
             self._reset_loop_region(layer)
+            # A variation may replace its own source. Capture the source
+            # identity before resetting metadata on the destination.
+            source = None if parent is None else (
+                parent.id, parent.take_id, parent.generation_depth, parent.listening_route, parent.generation_engine
+            )
+            self._clear_provenance(layer)
             layer.source_type = SourceType.GENERATED
             layer.is_generated = True
             layer.generation_prompt = prompt
             layer.engine_provider = provider
-            if parent is not None:
-                layer.parent_layer_id = parent.id
-                layer.generation_depth = parent.generation_depth + 1
-                layer.listening_route = parent.listening_route
-                layer.generation_engine = parent.generation_engine
-            else:
-                layer.parent_layer_id = None
-                layer.generation_depth = 0
+            layer.generation_model = model or engine or ""
+            if source is not None:
+                parent_id, layer.parent_take_id, depth, layer.listening_route, layer.generation_engine = source
+                layer.parent_layer_id = parent_id if parent_id != layer.id else None
+                layer.generation_depth = depth + 1
             if route is not None:
                 try:
                     layer.listening_route = ListeningRoute(route)
@@ -417,8 +450,7 @@ class LayerManager:
                     layer.generation_engine = GenerationEngine(engine)
                 except ValueError:
                     pass
-            layer.take_version += 1
-            layer.waveform_revision += 1
+            self._new_audio(layer, new_take=True)
         layer.compute_waveform()
         return layer
 
@@ -512,6 +544,8 @@ class LayerManager:
         layer._aa_cache = None
         layer._swap_fade = None
         layer.reverse = False
+        layer.looper.sync_to_master = False
+        layer.looper.free_loop = True
         layer.looper.reverse = False
         layer.looper.half_speed = layer.looper.double_speed = False
         layer.sampler.reverse = False
@@ -546,6 +580,10 @@ class LayerManager:
             LayerManager._reset_loop_region(layer)
             return
 
+        sampler = layer.sampler
+        sampler.start_point = max(0, min(int(sampler.start_point), length - 1))
+        if sampler.end_point:
+            sampler.end_point = max(sampler.start_point + 1, min(int(sampler.end_point), length))
         if not layer.looper.enabled:
             layer.looper.start_offset = max(0, min(int(layer.looper.start_offset), length - 1))
             if layer.looper.end_offset > 0:
@@ -600,81 +638,25 @@ class LayerManager:
         layer.inpaint_regions = sanitized
 
     def fork_layer(self, source: Layer) -> Layer | None:
-        """clone a layer into an empty slot with a new ID."""
-        target = self.find_empty_layer()
-        if target is None:
-            return None
-
-        with source._buf_lock:
-            source_audio = source.buffer.copy()
-            source_metadata = {
-                "volume": source.volume,
-                "pan": source.pan,
-                "source_type": source.source_type,
-                "is_generated": source.is_generated,
-                "parent_layer_id": source.parent_layer_id,
-                "generation_depth": source.generation_depth,
-                "generation_prompt": source.generation_prompt,
-                "layer_mode": source.layer_mode,
-                "looper_enabled": source.looper.enabled,
-                "looper_sync_to_master": source.looper.sync_to_master,
-                "looper_free_loop": source.looper.free_loop,
-                "looper_start_offset": source.looper.start_offset,
-                "looper_end_offset": source.looper.end_offset,
-                "looper_fade_in_samples": source.looper.fade_in_samples,
-                "looper_fade_out_samples": source.looper.fade_out_samples,
-                "looper_reverse": source.looper.reverse,
-                "looper_half_speed": source.looper.half_speed,
-                "looper_double_speed": source.looper.double_speed,
-                "reverse": source.reverse,
-                "sampler_reverse": source.sampler.reverse,
-                "speed": source.speed,
-                "pitch_semitones": source.pitch_semitones,
-                "filter_type": source.filter_type,
-                "filter_cutoff_hz": source.filter_cutoff_hz,
-                "reverb_amount": source.reverb_amount,
-                "grain_density": source.grain_density,
-                "grain_size_ms": source.grain_size_ms,
-                "grain_jitter": source.grain_jitter,
-                "inpaint_regions": source.inpaint_regions.copy(),
-                "effects_applied": source.effects_applied.copy(),
-            }
-
-        self.assign_buffer(target, source_audio)
-        with target._buf_lock:
-            target.volume = source_metadata["volume"]
-            target.pan = source_metadata["pan"]
-            target.source_type = source_metadata["source_type"]
-            target.is_generated = source_metadata["is_generated"]
-            target.parent_layer_id = source_metadata["parent_layer_id"]
-            target.generation_depth = source_metadata["generation_depth"]
-            target.generation_prompt = source_metadata["generation_prompt"]
-            target.layer_mode = source_metadata["layer_mode"]
-            target.looper.enabled = source_metadata["looper_enabled"]
-            target.looper.sync_to_master = source_metadata["looper_sync_to_master"]
-            target.looper.free_loop = source_metadata["looper_free_loop"]
-            target.looper.start_offset = source_metadata["looper_start_offset"]
-            target.looper.end_offset = source_metadata["looper_end_offset"]
-            target.looper.fade_in_samples = source_metadata["looper_fade_in_samples"]
-            target.looper.fade_out_samples = source_metadata["looper_fade_out_samples"]
-            target.looper.reverse = source_metadata["looper_reverse"]
-            target.looper.half_speed = source_metadata["looper_half_speed"]
-            target.looper.double_speed = source_metadata["looper_double_speed"]
-            target.reverse = source_metadata["reverse"]
-            target.sampler.reverse = source_metadata["sampler_reverse"]
-            target.speed = source_metadata["speed"]
-            target.pitch_semitones = source_metadata["pitch_semitones"]
-            target.filter_type = source_metadata["filter_type"]
-            target.filter_cutoff_hz = source_metadata["filter_cutoff_hz"]
-            target.reverb_amount = source_metadata["reverb_amount"]
-            target.grain_density = source_metadata["grain_density"]
-            target.grain_size_ms = source_metadata["grain_size_ms"]
-            target.grain_jitter = source_metadata["grain_jitter"]
-            target.inpaint_regions = source_metadata["inpaint_regions"]
-            target.effects_applied = source_metadata["effects_applied"]
-            self._clamp_loop_region(target)
-            target.waveform_revision += 1
-        return target
+        """Clone musical settings and the immutable audio into a new take."""
+        with self.edit_lock:
+            target = self.find_empty_layer()
+            if target is None or source.is_empty or source.state == LayerState.RECORDING:
+                return None
+            clone = copy_layer(source)
+            with target._buf_lock:
+                for item in fields(Layer):
+                    if item.name not in {"id", "slot", "take_version", "waveform_revision", "take_id", "name"}:
+                        setattr(target, item.name, getattr(clone, item.name))
+                target.take_id = uuid.uuid4().hex
+                target._effect_epoch += 1
+                target.take_version += 1
+                target.waveform_revision += 1
+                target._clock = target._swap_fade = None
+                target._phase = clone._phase
+                target._aa_cache = clone._aa_cache
+                target.agent_listening = False
+            return target
 
     def set_layer_mode(self, layer: Layer, mode: LayerMode) -> None:
         """set the behavior mode for a layer."""
@@ -693,12 +675,34 @@ class LayerManager:
         layer_map = {l.id: l for l in self.layers}
         current_id: str | None = layer_id
 
-        while current_id and current_id in layer_map:
-            chain.append(layer_map[current_id])
-            current_id = layer_map[current_id].parent_layer_id
+        visited = set()
+        while current_id in layer_map and current_id not in visited:
+            visited.add(current_id)
+            current = layer_map[current_id]
+            chain.append(current)
+            current_id = current.parent_layer_id
+            if current.parent_take_id and current_id in layer_map and layer_map[current_id].take_id != current.parent_take_id:
+                break
 
         chain.reverse()
         return chain
+
+
+def copy_layer(layer: Layer) -> Layer:
+    """Detach mutable settings and runtime state, sharing only read-only audio."""
+    with layer._buf_lock:
+        clone = replace(
+            layer, looper=replace(layer.looper), sampler=replace(layer.sampler),
+            effects_applied=list(layer.effects_applied), waveform_data=list(layer.waveform_data),
+            inpaint_regions=list(layer.inpaint_regions),
+        )
+        clone._phase = absolute_position(layer)
+        clone._aa_cache = layer._aa_cache
+    if clone.buffer.flags.writeable:
+        clone.buffer = clone.buffer.copy()
+        clone.buffer.setflags(write=False)
+    restore_after_recording(clone)
+    return clone
 
 
 def restore_after_recording(layer: Layer | None) -> None:

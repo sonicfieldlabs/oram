@@ -50,6 +50,18 @@ struct Health: Decodable {
     }
 }
 
+struct MasterWriterState: Decodable {
+    let error: String
+    let droppedFrames: Int
+    let partialPath: String
+
+    enum CodingKeys: String, CodingKey {
+        case error
+        case droppedFrames = "dropped_frames"
+        case partialPath = "partial_path"
+    }
+}
+
 struct EngineState: Decodable {
     let version: String
     let mode: String
@@ -63,6 +75,21 @@ struct EngineState: Decodable {
     let recording: Bool
     let masterRecording: Bool?
     let masterRecordingSeconds: Double?
+    let masterWriter: MasterWriterState?
+    let captureError: String?
+
+    var captureWarning: String? {
+        if let writer = masterWriter {
+            if !writer.error.isEmpty {
+                return writer.partialPath.isEmpty ? writer.error : writer.error + " · " + writer.partialPath
+            }
+            if writer.droppedFrames > 0 {
+                return String(writer.droppedFrames) + " missing master frames"
+            }
+        }
+        return captureError?.isEmpty == false ? captureError : nil
+    }
+
     let inputLevel: Double?
     let outputLevel: Double?
     let inputMode: String?
@@ -89,6 +116,8 @@ struct EngineState: Decodable {
         case recording
         case masterRecording = "master_recording"
         case masterRecordingSeconds = "master_recording_seconds"
+        case masterWriter = "master_writer"
+        case captureError = "capture_error"
         case inputLevel = "input_level"
         case outputLevel = "output_level"
         case inputMode = "input_mode"

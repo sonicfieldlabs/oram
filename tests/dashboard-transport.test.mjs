@@ -12,7 +12,7 @@ function element() {
   return {
     value: '', children: [], style: {}, dataset: {},
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    setAttribute() {}, querySelectorAll: () => [],
+    setAttribute() {}, setPointerCapture() {}, querySelector: () => null, querySelectorAll: () => [],
     appendChild(child) { this.children.push(child); },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
@@ -25,7 +25,7 @@ function element() {
   };
 }
 
-function dashboard(mode) {
+function dashboard(mode, strips = []) {
   const actions = [];
   const elements = new Map();
   function byId(id) {
@@ -34,7 +34,7 @@ function dashboard(mode) {
   }
   const document = {
     ...element(), body: element(), documentElement: element(), createElement: element,
-    getElementById: byId, querySelectorAll: () => [], querySelector: () => null,
+    getElementById: byId, querySelectorAll: selector => selector === '.vol-strip' ? strips : [], querySelector: () => null,
   };
   let socket;
   class Socket {
@@ -47,7 +47,7 @@ function dashboard(mode) {
   const window = element();
   script.runInNewContext({
     document, window, navigator: {}, location: { search: '' }, URLSearchParams,
-    WebSocket: Socket,
+    WebSocket: Socket, performance, setTimeout: () => 1, clearTimeout() {},
     async fetch(url, options) {
       if (options?.method === 'POST') actions.push({ url, body: JSON.parse(options.body) });
       return { status: 200, json: async () => null };
@@ -149,4 +149,22 @@ test('an unanswered Save cannot block typed Stop or keyboard Silence', () => {
     { url: '/api/stop', body: {} },
     { url: '/api/silence', body: {} },
   ]);
+});
+
+test('Fader key repeats share one gesture and consecutive drags stay distinct', () => {
+  const strip = element();
+  strip.dataset = { target: '1', value: '100' };
+  const { actions } = dashboard('local', [strip]);
+  for (const repeat of [false, true, false]) {
+    strip.emit('keydown', { key: 'ArrowUp', repeat, preventDefault() {} });
+  }
+  for (let id = 1; id <= 2; id++) {
+    strip.emit('pointerdown', { pointerId: id, clientY: 40, preventDefault() {} });
+    strip.emit('pointermove', { clientY: 60 });
+    strip.emit('pointerup', {});
+  }
+  assert.equal(actions.length, 5);
+  assert.ok(actions.every(action => action.type === 'fader' && action.gesture));
+  assert.equal(actions[0].gesture, actions[1].gesture);
+  assert.equal(new Set(actions.map(action => action.gesture)).size, 4);
 });

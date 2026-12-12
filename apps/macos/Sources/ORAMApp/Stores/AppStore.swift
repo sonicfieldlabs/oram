@@ -86,6 +86,7 @@ final class AppStore: ObservableObject {
     private var waveformFetches: Set<String> = []
     private var isShuttingDown = false
     private var liveVolumeTasks: [Int: Task<Void, Never>] = [:]
+    private var volumeGestures: [Int: String] = [:]
     private var pendingVolume: [Int: Double] = [:]
     private var volumeSentAt: [Int: Date] = [:]
     private var deviceWatcher: DeviceWatcher?
@@ -353,6 +354,8 @@ final class AppStore: ObservableObject {
     /// While a fader moves: send at most one update per interval per layer.
     /// The daemon folds a whole drag into one undo step.
     func setVolumeLive(layer target: Int, volume: Double) {
+        let gesture = volumeGestures[target] ?? UUID().uuidString
+        volumeGestures[target] = gesture
         pendingVolume[target] = volume
         guard liveVolumeTasks[target] == nil else { return }
         let elapsed = Date().timeIntervalSince(volumeSentAt[target] ?? .distantPast)
@@ -364,7 +367,7 @@ final class AppStore: ObservableObject {
             guard let self else { return }
             if let value = self.pendingVolume.removeValue(forKey: target) {
                 self.volumeSentAt[target] = Date()
-                try? await self.client.setVolume(layer: target, volume: value)
+                try? await self.client.setVolume(layer: target, volume: value, gesture: gesture)
             }
             self.liveVolumeTasks[target] = nil
             if let next = self.pendingVolume[target] {
@@ -375,12 +378,13 @@ final class AppStore: ObservableObject {
 
     /// The fader was released: send the final value after any update in flight.
     func setVolume(layer target: Int, volume: Double) async {
+        let gesture = volumeGestures.removeValue(forKey: target) ?? UUID().uuidString
         pendingVolume[target] = nil
         if let inFlight = liveVolumeTasks[target] {
             await inFlight.value
         }
         volumeSentAt[target] = Date()
-        await perform { try await client.setVolume(layer: target, volume: volume) }
+        await perform { try await client.setVolume(layer: target, volume: volume, gesture: gesture) }
     }
 
     // ── sessions ──
