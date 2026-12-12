@@ -68,11 +68,15 @@ Work through F1–F3, R6, A4, O1 and the slow paths in U6. First move full-buffe
 
 ## Sound and experience
 
-**Phase 6 — improve sound with an audible reference.** Finish A3–A8 and the one-shot behavior in U3. Prioritize alias suppression, transient position and pitch errors. Then assess normalization, loop blending, stereo phase and effect speed. Save the original sound and expose a reversible A/B path for timbral changes.
+**Phase 6 — implemented and reviewed locally.** [Measurements and listening procedure](PHASE6.md)
+
+Finish A3–A8 and the one-shot behavior in U3. Prioritize alias suppression, transient position and pitch errors. Then assess normalization, loop blending, stereo phase and effect speed. Save the original sound and expose a reversible A/B path for timbral changes.
 
 **Exit when** cold and warm speed tests both suppress the out-of-band tone, octave detection is correct on the clean fixture set, known onsets stay aligned, untouched inpaint samples remain identical and a one-shot ends once. Use a level-matched, randomized listening pass on percussion, voice, drones, field recordings, stereo ambience and intentionally rough loops. Rate clicks, transient clarity, stereo stability and preference. A human listening decision is essential for defaults.
 
-**Phase 7 — polish the interaction.** Finish U1–U7, S5 and O1. Keep ORAM's existing visual identity. Give the selected layer a clear transport, separate master capture, expose connection and job state, and make waveform editing usable by mouse and keyboard. Reconcile library search, delete, reveal and stale-result behavior. Cover the smallest supported window and a resized plug-in inside a host.
+**Phase 7 — implemented and reviewed locally.** [Interaction and library checks](PHASE7.md)
+
+Finish U1–U7, S5 and O1. Keep ORAM's existing visual identity. Give the selected layer a clear transport, separate master capture, expose connection and job state, and make waveform editing usable by mouse and keyboard. Reconcile library search, delete, reveal and stale-result behavior. Cover the smallest supported window and a resized plug-in inside a host.
 
 **Exit when** someone can record, overdub, mute, undo, trim, generate from a layer, cancel, save, reopen and export without guessing which layer or provider is involved. Verify keyboard-only operation, VoiceOver, both themes, reduced motion, offline startup, slow responses and repeated errors. The UI must stay responsive during a render.
 

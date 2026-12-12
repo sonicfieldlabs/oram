@@ -21,6 +21,9 @@ record eight seconds       -> record(duration=8.0)
 record 8 seconds           -> record(duration=8.0)
 record four bars           -> record(bars=4) (requires BPM)
 stop recording             -> stop_recording()
+stop overdub               -> stop_recording()
+retrigger layer two        -> retrigger(target=2)
+silence all                -> kill_audio()
 kill audio                 -> kill_audio()
 loop this                  -> (set mode to loop)
 overdub                    -> overdub(target=selected)
@@ -111,7 +114,7 @@ listen speculative         -> listen(target=selected, route="speculative")
 every action is a pydantic model in `src/oram/command/schemas.py`:
 
 - transport: `record`, `stop_recording`, `kill_audio`, `overdub`,
-  `set_loop_region`
+  `retrigger`, `set_loop_region`
 - layers: `select_layer`, `mute_layer`, `solo_layer`, `clear_layer`,
   `set_volume`, `set_pan`, `fork_layer`, `replace_layer`, `set_layer_mode`
 - effects: `apply_effect`, `remove_effect`

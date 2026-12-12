@@ -2,7 +2,9 @@
 
 [Audit home](README.md) · [Delivery plan](PLAN.md) · [Python probes](probes.py) · [Native probe](transport.cpp) · [Baseline](baseline.jsonl) · [Observations](observations.jsonl)
 
-## What ran
+## What ran at the audit baseline
+
+For current results and the outstanding platform checks, see [Phase 8](PHASE8.md).
 
 Snapshot `5dd0db12e53b83bdd24ded1769287f41646c0a48`. Apple M1 Max, macOS 27.2.1 arm64, Python 3.12.11, NumPy 2.5.5, SciPy 1.18.1, SoundFile 0.14.0 with libsndfile 1.2.2, Node 22.22.0, Apple Swift 6.4.2, CMake 4.5.1 and JUCE 8.0.17. Python dependencies came from the repository lockfile in an isolated environment. Build products, sessions and test libraries were kept outside the checkout.
 
@@ -19,7 +21,7 @@ Snapshot `5dd0db12e53b83bdd24ded1769287f41646c0a48`. Apple M1 Max, macOS 27.2.1 
 | SwiftPM native build system, SDK 26.5 | Debug passed in 45.46 s and release passed in 65.60 s. This build system is deprecated. |
 | Diagnostic programs | Completed and exposed the cases described in this report. A successful diagnostic exit means observations were collected. |
 
-The [packaging script](../../apps/macos/script/build_and_run.sh#L26) contains an SDK fallback. This audit also supplied the native build-system flag. A successful compile does not establish that the normal packaged application launches or that signing works. Confirm the default toolchain on a clean machine with full Xcode before assigning the failure to ORAM. The [Swift package](../../apps/macos/Package.swift) has an executable and no test target. The static UI check covers literal bindings and parser recognition only.
+The [packaging script](../../apps/macos/script/build_and_run.sh#L26) contains an SDK fallback. This audit also supplied the native build-system flag. A successful compile does not establish that the normal packaged application launches or that signing works. Confirm the default toolchain on a clean machine with full Xcode before assigning the failure to ORAM. At this revision, the [Swift package](../../apps/macos/Package.swift) had an executable and no test target. The static UI check covers literal bindings and parser recognition only.
 
 ## Running the checks
 

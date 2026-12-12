@@ -208,9 +208,10 @@ when a timed take ends, even in API mode. Manual Stop simply finishes the take.
 If an explicit engine is unavailable or conflicts with the selected provider,
 the request fails without switching providers.
 
-Prompt types: `generate [prompt]`, `generate bed [prompt]` and
-`generate texture [prompt]` (looping texture), `generate hit [prompt]` (a short
-clip that currently loops on playback), `regenerate`.
+Use `generate [prompt]`, `generate bed [prompt]` or `generate texture [prompt]`
+for looping sound. In the Mac app and dashboard, `generate hit metal clang`
+plays once. Choose **Retrigger** or type `retrigger layer 2` to hear it again.
+Setting a loop region makes the hit repeat. Use `regenerate` for a new variation.
 
 ### Session Archive (Trace of a State)
 
@@ -247,7 +248,8 @@ to validated operations.
 ```text
 record [layer N]          # capture into layer (also: record for 4 seconds / 2 bars)
 overdub [layer N]         # layer new audio over existing
-stop                      # stop recording
+stop / stop overdub       # finish the current take without generating
+retrigger [layer N]       # restart playback, keeping mute unchanged
 kill / silence            # hard-silence all audio
 select layer N
 fork [layer N]            # copy a layer into an empty slot
@@ -470,7 +472,9 @@ delay, near, far, wide, distort, fuzz, bitcrush, chorus, flanger, phaser,
 granulate, and normalize.
 
 Layer corners: top-left select/mute (right-click: solo), top-right export,
-bottom-left generate, bottom-right clear. Waveform drag sets loop region.
+bottom-left generate, bottom-right clear. Drag on the waveform to set a loop
+or use **Edit** to zoom and enter start and end times in seconds. Focus a
+fade handle and use the arrow keys to adjust it or Home to reset it.
 Volume strip supports drag, scroll, double-click for unity. Volume and pan move
 the sound while you drag, and one undo reverts the whole drag. The settings
 panel has a rescan button for audio devices; the dashboard also rescans by
@@ -480,8 +484,8 @@ Keyboard shortcuts in the dashboard:
 
 ```text
 1-4       select layer
-r         record
-o         overdub
+r         record selected layer or stop the current take
+o         overdub selected layer
 k         silence playback and retain takes
 g         generate
 l         listen (analyze selected layer)
@@ -508,6 +512,15 @@ open the Library, provider setup and privacy notes; Settings has the update
 check. The app needs a one-time [local engine install](docs/setup/local-engine.md)
 for local generation; its first launch downloads Python and the locked packages,
 which can take a few minutes.
+
+Press ⌘⇧R to record the selected layer or stop the active take. Press ⌘⇧O
+to overdub. **Record master** captures the whole mix independently.
+
+Deleting a managed sound moves its folder to **Library Trash**. To recover
+it, choose **Show Trash**, move the sound folder back under its original
+`Sounds/year/month` directory and choose **Check index**. Keep both copies
+if a conflict is reported. See [library recovery](docs/audit/PHASE7.md) and
+[the rollback instructions](docs/audit/PHASE8.md) before downgrading.
 
 Build and run locally:
 
