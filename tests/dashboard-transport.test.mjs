@@ -1,0 +1,152 @@
+// Run the real dashboard handlers with synthetic events and no network.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const script = new vm.Script(readFileSync(new URL('../src/oram/web/static/app.js', import.meta.url), 'utf8'),
+  { filename: 'app.js' });
+
+function element() {
+  const listeners = new Map();
+  return {
+    value: '', children: [], style: {}, dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {}, querySelectorAll: () => [],
+    appendChild(child) { this.children.push(child); },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    emit(type, event) {
+      assert.ok(listeners.has(type), 'missing handler for ' + type);
+      for (const fn of listeners.get(type)) fn(event);
+    },
+  };
+}
+
+function dashboard(mode) {
+  const actions = [];
+  const elements = new Map();
+  function byId(id) {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  }
+  const document = {
+    ...element(), body: element(), documentElement: element(), createElement: element,
+    getElementById: byId, querySelectorAll: () => [], querySelector: () => null,
+  };
+  let socket;
+  class Socket {
+    constructor() { socket = this; }
+    static OPEN = 1;
+    readyState = Socket.OPEN;
+    send(data) { actions.push(JSON.parse(data)); }
+  }
+  byId('runtime-mode-selector').value = mode;
+  const window = element();
+  script.runInNewContext({
+    document, window, navigator: {}, location: { search: '' }, URLSearchParams,
+    WebSocket: Socket,
+    async fetch(url, options) {
+      if (options?.method === 'POST') actions.push({ url, body: JSON.parse(options.body) });
+      return { status: 200, json: async () => null };
+    },
+  });
+  return { actions, document, byId, socket, window };
+}
+
+for (const mode of ['api', 'local']) {
+  for (const submit of ['Enter', 'button']) {
+    test(`U1: ${mode} ${submit} sends Stop to transport`, () => {
+      const { actions, byId } = dashboard(mode);
+      byId('cmd-input').value = 'stop';
+      if (submit === 'Enter') byId('cmd-input').emit('keydown', { key: 'Enter' });
+      else byId('btn-submit-command').emit('click', {});
+      assert.deepEqual(actions, [{ url: '/api/stop', body: {} }]);
+    });
+  }
+}
+
+test('U2: K silences existing layers without resetting the session', () => {
+  const { document, actions } = dashboard('local');
+  document.emit('keydown', { key: 'k' });
+  assert.deepEqual(actions, [{ url: '/api/silence', body: {} }]);
+});
+
+test('K in a text field leaves the session alone', () => {
+  const { document, actions } = dashboard('local');
+  document.activeElement = { tagName: 'INPUT' };
+  document.emit('keydown', { key: 'k' });
+  assert.deepEqual(actions, []);
+});
+
+for (const mode of ['local', 'api']) {
+  test(mode + ' keeps sound descriptions out of the command parser', () => {
+    const { byId, actions } = dashboard(mode);
+    byId('prompt-mode').value = 'sound';
+    byId('cmd-input').value = 'stop motion rain';
+    byId('btn-submit-command').emit('click', {});
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].url, mode === 'local' ? '/api/stable-audio/render' : '/api/generate/text');
+    assert.equal(actions[0].body.prompt, 'stop motion rain');
+    assert.equal(actions[0].body.provider, mode === 'local' ? 'local' : 'auto');
+  });
+}
+
+test('a command retains its source and local constraint, and keeps a rejected draft', async () => {
+  const { byId, actions, socket } = dashboard('local');
+  const draft = 'generate from layer 1';
+  byId('cmd-input').value = draft;
+  byId('btn-submit-command').emit('click', {});
+  assert.deepEqual(actions, [{ type: 'command', text: draft, provider: 'local' }]);
+  socket.onmessage({ data: JSON.stringify({ type: 'command_result', status: 'error', message: 'empty' }) });
+  await Promise.resolve();
+  assert.equal(byId('cmd-input').value, draft);
+  byId('btn-submit-command').emit('click', {});
+  socket.onmessage({ data: JSON.stringify({ type: 'command_result', status: 'ok', message: 'queued' }) });
+  await Promise.resolve();
+  assert.equal(byId('cmd-input').value, '');
+});
+
+test('silence keeps the session and reset requires confirmation', () => {
+  const { byId, actions, window } = dashboard('local');
+  byId('btn-kill').emit('click', {});
+  window.confirm = () => false;
+  byId('btn-reset-session').emit('click', {});
+  assert.deepEqual(actions, [{ url: '/api/silence', body: {} }]);
+  window.confirm = () => true;
+  byId('btn-reset-session').emit('click', {});
+  assert.equal(actions[1].url, '/api/reset');
+});
+
+test('FLAC selection removes 32-bit PCM and restores the option for WAV', () => {
+  const { byId } = dashboard('local');
+  const depth = byId('sel-bit-depth');
+  depth.options = [{ value: '32' }];
+  depth.value = '32';
+  byId('sel-format').value = 'flac';
+  byId('sel-format').emit('change', {});
+  assert.equal(depth.value, '24');
+  assert.equal(depth.options[0].disabled, true);
+  byId('sel-format').value = 'wav';
+  byId('sel-format').emit('change', {});
+  assert.equal(depth.options[0].disabled, false);
+});
+
+test('an unanswered Save cannot block typed Stop or keyboard Silence', () => {
+  const { byId, actions, document } = dashboard('local');
+  const field = byId('cmd-input');
+  field.value = 'save';
+  field.emit('keydown', { key: 'Enter' });
+  field.value = 'stop';
+  field.emit('input', {});
+  assert.equal(byId('btn-submit-command').disabled, false);
+  field.emit('keydown', { key: 'Enter' });
+  document.emit('keydown', { key: 'k' });
+  assert.deepEqual(actions, [
+    { type: 'command', text: 'save', provider: 'local' },
+    { url: '/api/stop', body: {} },
+    { url: '/api/silence', body: {} },
+  ]);
+});

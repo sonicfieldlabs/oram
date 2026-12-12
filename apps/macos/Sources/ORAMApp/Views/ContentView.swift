@@ -22,6 +22,9 @@ struct ContentView: View {
     @State private var inputDeviceDraft = -1
     @State private var outputDeviceDraft = -1
     @State private var selectedModel = "stable-audio-3-local"
+    @State private var soundInput = false
+    @State private var pendingPrompts: Set<String> = []
+    @State private var confirmReset = false
     @State private var runtimeMode = "local"
     @State private var stableMode = "generate"
     @State private var stableDuration = 8.0
@@ -91,9 +94,8 @@ struct ContentView: View {
                     search: $commandSearch,
                     close: { showCommandPalette = false },
                     run: { text in
-                        prompt = text
                         showCommandPalette = false
-                        Task { await store.sendCommand(text) }
+                        Task { await sendDashboardCommand(text) }
                     }
                 )
             }
@@ -107,6 +109,13 @@ struct ContentView: View {
         }
         .foregroundStyle(DashboardTheme.text(lightTheme))
         .font(.system(size: 13, design: .monospaced))
+        .alert("Reset the session and clear all layers?", isPresented: $confirmReset) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset session", role: .destructive) { Task { await store.resetSession() } }
+        }
+        .onChange(of: recFormatDraft) { format in
+            if format == "flac" && bitDepthDraft == 32 { bitDepthDraft = 24 }
+        }
         .sheet(isPresented: $showLibrary) {
             LibraryView()
                 .environmentObject(store)
@@ -229,9 +238,10 @@ struct ContentView: View {
                 HeaderSeparator()
 
                 HeaderGlyph("⊘", role: .danger, theme: lightTheme) {
-                    Task { await store.killAll() }
+                    Task { await store.sendCommand("kill audio") }
                 }
-                .onHoverHint("nuke reset — stop audio and return to the initial state", $hint)
+                .accessibilityLabel("Silence audio")
+                .onHoverHint("silence playback and keep takes", $hint)
 
                 HeaderSeparator()
 
@@ -259,7 +269,7 @@ struct ContentView: View {
                         .foregroundStyle(store.state?.autoListen == true ? DashboardTheme.accent(lightTheme) : DashboardTheme.ghost(lightTheme))
                 }
                 .buttonStyle(.plain)
-                .onHoverHint("auto mode — when on, recording automatically generates a second layer", $hint)
+                .onHoverHint("auto mode — timed takes generate a second layer locally", $hint)
 
                 HeaderGlyph("⚙", active: showSettings, theme: lightTheme) {
                     showSettings.toggle()
@@ -371,7 +381,7 @@ struct ContentView: View {
                 SettingMenu(
                     title: "bit depth",
                     selection: $bitDepthDraft,
-                    values: [16, 24, 32],
+                    values: recFormatDraft == "flac" ? [16, 24] : [16, 24, 32],
                     label: { "\($0)-bit" },
                     theme: lightTheme
                 )
@@ -399,6 +409,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(ApplyButtonStyle(theme: lightTheme))
                 Spacer(minLength: 0)
+                Button("Reset session…", role: .destructive) { confirmReset = true }
             }
 
             HStack(alignment: .bottom, spacing: 10) {
@@ -441,15 +452,27 @@ struct ContentView: View {
 
     private var promptModule: some View {
         HStack(spacing: 10) {
-            TextField("describe a sound or type a command...", text: $prompt)
+            Picker("Input type", selection: $soundInput) {
+                Text("Command").tag(false)
+                Text("Sound").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 165)
+            TextField(soundInput ? "describe a sound…" : "type a command…", text: $prompt)
                 .textFieldStyle(.plain)
                 .font(.system(size: 18, design: .monospaced))
                 .foregroundStyle(DashboardTheme.text(lightTheme))
                 .onSubmit { submitPrompt() }
 
-            Button("↵") {
+            Text(runtimeMode == "local" ? "Local" : (selectedProvider == "auto" ? "API / auto" : selectedProvider))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(DashboardTheme.dim(lightTheme))
+            Button(pendingPrompts.contains(submissionKey) ? "…" : "↵") {
                 submitPrompt()
             }
+            .disabled(pendingPrompts.contains(submissionKey))
+            .accessibilityLabel(soundInput ? "Generate sound" : "Send command")
             .buttonStyle(.plain)
             .font(.system(size: 20, weight: .semibold, design: .monospaced))
             .foregroundStyle(DashboardTheme.accent(lightTheme))
@@ -472,7 +495,7 @@ struct ContentView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
                 ForEach(fxCommands, id: \.name) { item in
                     Button {
-                        Task { await store.sendCommand(item.command) }
+                        Task { await sendDashboardCommand(item.command) }
                         showFX = false
                     } label: {
                         VStack(spacing: 4) {
@@ -504,7 +527,7 @@ struct ContentView: View {
                     onHint: { hint = $0 },
                     onClearHint: { hint = "hover over a button for details" },
                     onCommand: { command in
-                        Task { await store.sendCommand(command) }
+                        Task { await sendDashboardCommand(command) }
                     },
                     onGenerate: {
                         Task {
@@ -585,7 +608,7 @@ struct ContentView: View {
                         .foregroundStyle(DashboardTheme.logTime(lightTheme))
                     Text("·")
                         .foregroundStyle(DashboardTheme.dim(lightTheme))
-                    Text(store.state?.log.last ?? store.errorMessage ?? "ready")
+                    Text(store.errorMessage ?? store.state?.log.last ?? "ready")
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundStyle(DashboardTheme.secondary(lightTheme))
@@ -625,26 +648,41 @@ struct ContentView: View {
         )
     }
 
+    @discardableResult
+    private func sendDashboardCommand(_ text: String) async -> Bool {
+        await store.sendCommand(text, provider: runtimeMode == "local" ? "local" : selectedProvider,
+                                model: runtimeMode == "local" ? "auto" : selectedModel)
+    }
+
+    private var submissionKey: String {
+        if soundInput { return "sound" }
+        let first = prompt.lowercased().split { !$0.isLetter }.first
+        switch first {
+        case "stop", "kill", "silence": return String(first ?? "")
+        default: return "command"
+        }
+    }
+
     private func submitPrompt() {
-        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        prompt = ""
-        if runtimeMode == "local" {
-            Task {
-                await store.stableAudioRender(stableAudioTextPayload(prompt: text))
+        let draft = prompt
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sound = soundInput
+        let key = submissionKey
+        guard !text.isEmpty, pendingPrompts.insert(key).inserted else { return }
+        let local = runtimeMode == "local"
+        let provider = local ? "local" : selectedProvider
+        let model = local ? "auto" : selectedModel
+        Task {
+            defer { pendingPrompts.remove(key) }
+            let accepted: Bool
+            if !sound {
+                accepted = await store.sendCommand(text, provider: provider, model: model)
+            } else if local {
+                accepted = await store.stableAudioRender(stableAudioTextPayload(prompt: text))
+            } else {
+                accepted = await store.generate(prompt: text, duration: 8, provider: provider, model: model, tags: [])
             }
-        } else if text.lowercased().contains("generate") || text.lowercased().contains("summon") || text.count > 40 {
-            Task {
-                await store.generate(
-                    prompt: text,
-                    duration: 8,
-                    provider: selectedProvider,
-                    model: selectedModel,
-                    tags: []
-                )
-            }
-        } else {
-            Task { await store.sendCommand(text) }
+            if accepted && prompt == draft && soundInput == sound { prompt = "" }
         }
     }
 
@@ -794,7 +832,7 @@ struct ContentView: View {
     }
 
     private func stableAudioLayerPayload(sourceLayer: Int) -> StableAudioRenderPayload {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = soundInput ? prompt.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let sourcePrompt: String
         if trimmedPrompt.isEmpty {
             sourcePrompt = "transform layer \(sourceLayer) into a complementary texture"
@@ -2180,7 +2218,7 @@ private struct AboutOverlay: View {
                     .foregroundStyle(DashboardTheme.dim(theme))
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("macOS: quit sends kill-all audio first, then stops any daemon process launched by the app. The kill control stops recording and command capture, mutes every layer, and discards pending generation output.")
+                Text("Silence mutes playback and keeps the current take. Reset session in Settings clears all layers after confirmation. Auto Listen generates locally when a timed take ends.")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(DashboardTheme.dim(theme))
                     .fixedSize(horizontal: false, vertical: true)

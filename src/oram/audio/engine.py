@@ -25,6 +25,8 @@ class AudioEngine(Protocol):
     def is_running(self) -> bool: ...
     @property
     def is_recording(self) -> bool: ...
+    @property
+    def is_command_capturing(self) -> bool: ...
     def has_input(self) -> bool: ...
     def get_input_level(self) -> float: ...
     def get_output_level(self) -> float: ...
@@ -34,7 +36,7 @@ class AudioEngine(Protocol):
         duration_seconds: float | None = None,
         overdub: bool = False,
     ) -> None: ...
-    def stop_recording(self) -> np.ndarray | None: ...
+    def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None: ...
     def start_command_capture(self, max_duration_seconds: float = 10.0) -> None: ...
     def stop_command_capture(self) -> np.ndarray: ...
     def start_master_recording(self, output_path: Path) -> None: ...
@@ -86,6 +88,10 @@ class UnavailableAudioEngine:
     def is_recording(self) -> bool:
         return self._recording
 
+    @property
+    def is_command_capturing(self) -> bool:
+        return self._command_capture
+
     def has_input(self) -> bool:
         return False
 
@@ -103,7 +109,7 @@ class UnavailableAudioEngine:
     ) -> None:
         raise RuntimeError(f"real audio unavailable: {self.reason}")
 
-    def stop_recording(self) -> np.ndarray | None:
+    def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None:
         self._recording = False
         return None
 
@@ -215,6 +221,10 @@ class MockAudioEngine:
     def is_recording(self) -> bool:
         return self._recording
 
+    @property
+    def is_command_capturing(self) -> bool:
+        return self._command_capture
+
     def has_input(self) -> bool:
         return True
 
@@ -247,10 +257,10 @@ class MockAudioEngine:
 
     def start_command_capture(self, max_duration_seconds: float = 10.0) -> None:
         """capture microphone audio for push-to-talk command transcription."""
-        self._command_capture = True
         self._command_buffer = []
         self._command_samples = 0
         self._command_max_samples = int(max_duration_seconds * self.sample_rate)
+        self._command_capture = True
 
     def stop_command_capture(self) -> np.ndarray:
         """stop command capture and return mono command audio."""
@@ -275,7 +285,7 @@ class MockAudioEngine:
     def get_master_recording_seconds(self) -> float:
         return self._master_recorder.elapsed_seconds
 
-    def stop_recording(self) -> np.ndarray | None:
+    def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None:
         """stop recording and return the captured buffer."""
         with self._record_lock:
             if not self._recording:
@@ -290,27 +300,13 @@ class MockAudioEngine:
         layer = self.layers.get_layer(
             record_target if record_target is not None else "selected"
         )
-        if not record_buffer:
-            restore_after_recording(layer)
-            return None
-        buffer = np.concatenate(record_buffer, axis=0)
+        buffer = np.concatenate(record_buffer, axis=0) if record_buffer else None
 
-        if overdub:
-            self.layers.overdub(layer, buffer, transport=transport)
-        else:
-            self.layers.assign_recording(layer, buffer)
-
-        # restore layer state (a layer muted during the take stays muted)
-        restore_after_recording(layer)
-
-        # trigger callback for auto-listen/generate
-        if self._on_record_complete and not overdub:
-            threading.Thread(
-                target=self._on_record_complete,
-                args=(layer,),
-                daemon=True,
-            ).start()
-
+        self.layers.finish_recording(layer, buffer, overdub=overdub, transport=transport, silent=silent)
+        # Only timer completions opt into Auto Listen. The maintenance thread
+        # admits the job before releasing the edit lock, never in the callback.
+        if automatic and buffer is not None and self._on_record_complete and not overdub:
+            self._on_record_complete(layer)
         return buffer
 
     def _run_loop(self) -> None:
@@ -348,18 +344,15 @@ class MockAudioEngine:
                             and self._record_samples >= self._record_max_samples
                         )
                 if should_stop:
-                    self.stop_recording()
+                    with self.layers.edit_lock:
+                        if self._recording and self._record_samples >= self._record_max_samples:
+                            self.stop_recording(automatic=True)
 
-            if block is not None and self._command_capture:
+            if block is not None and self._command_capture and self._command_samples < self._command_max_samples:
                 remaining = self._command_max_samples - self._command_samples
                 mono = np.mean(block[:remaining], axis=1, keepdims=True)
                 self._command_buffer.append(mono.copy())
                 self._command_samples += len(mono)
-                if (
-                    self._command_max_samples is not None
-                    and self._command_samples >= self._command_max_samples
-                ):
-                    self._command_capture = False
 
             # decay input level when not recording and not capturing
             if not self._recording and not self._command_capture:

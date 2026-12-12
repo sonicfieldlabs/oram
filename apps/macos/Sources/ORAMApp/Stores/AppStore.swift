@@ -211,25 +211,30 @@ final class AppStore: ObservableObject {
     }
 
     /// Run an action, show the daemon's refusal if any, then refresh what it touched.
+    @discardableResult
     private func perform(
         library: Bool = false,
         sessions: Bool = false,
         _ body: () async throws -> Void
-    ) async {
+    ) async -> Bool {
         do {
             try await body()
+            errorMessage = nil
             await refreshStateIfStale()
             if library { await refreshLibrary() }
             if sessions { await refreshSessions() }
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
     // ── generation ──
 
-    func generate(prompt: String, duration: Double, provider: String, model: String, tags: [String]) async {
-        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    @discardableResult
+    func generate(prompt: String, duration: Double, provider: String, model: String, tags: [String]) async -> Bool {
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         isGenerating = true
         defer { isGenerating = false }
         do {
@@ -242,30 +247,37 @@ final class AppStore: ObservableObject {
                 tags: tags
             )
             let response = try await client.generate(payload)
+            errorMessage = nil
             handleGenerated(response)
             await refreshStateIfStale()
             await refreshLibrary()
+            return response.status == "ok"
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
-    func stableAudioRender(_ payload: StableAudioRenderPayload) async {
-        guard !payload.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    @discardableResult
+    func stableAudioRender(_ payload: StableAudioRenderPayload) async -> Bool {
+        guard !payload.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         isGenerating = true
         defer { isGenerating = false }
         do {
             let response = try await client.stableAudioRender(payload)
+            errorMessage = nil
             handleGenerated(response)
             await refreshStateIfStale()
             await refreshLibrary()
+            return response.status == "ok"
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
     private func handleGenerated(_ response: GenerateResponse) {
-        if response.status == "error" {
+        if response.status != "ok" {
             errorMessage = response.message ?? "generation failed"
         }
         if let sound = response.sound {
@@ -292,9 +304,10 @@ final class AppStore: ObservableObject {
         await perform { try await client.masterRecord(action: action) }
     }
 
-    func sendCommand(_ text: String) async {
+    @discardableResult
+    func sendCommand(_ text: String, provider: String = "", model: String = "auto") async -> Bool {
         // a typed command can generate (library) or save a session
-        await perform(library: true, sessions: true) { try await client.sendCommand(text) }
+        await perform(library: true, sessions: true) { try await client.sendCommand(text, provider: provider, model: model) }
     }
 
     func undo() async {
@@ -305,8 +318,8 @@ final class AppStore: ObservableObject {
         await perform { try await client.redo() }
     }
 
-    func killAll() async {
-        await perform { try await client.killAll() }
+    func resetSession() async {
+        await perform { try await client.resetSession() }
     }
 
     // ── layers ──

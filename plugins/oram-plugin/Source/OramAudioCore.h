@@ -103,7 +103,7 @@ public:
     void toggleSoloSelected();
     void setSelectedVolume (float volume);
     void setSelectedPan (float pan);
-    void setSelectedLoopRegion (float startPct, float endPct, bool enabled);
+    bool setSelectedLoopRegion (double startPct, double endPct, bool enabled);
     void setSelectedLoopFades (float fadeInPct, float fadeOutPct);
     void setSelectedPlaybackReverse (bool enabled);
     bool selectedPlaybackReverse() const;
@@ -151,6 +151,7 @@ private:
     bool writeBackSelectedAudio (juce::AudioBuffer<float>& src, int newLength, const EditTarget& target,
                                  bool restart, HistoryEntry* history);
 
+    void finishRecording() noexcept; // caller holds the state lock
     Layer* currentRecordingLayer() noexcept;
     const Layer* currentRecordingLayer() const noexcept;
     void beginHistory (HistoryEntry* history, bool includesAudio, size_t slotCount) const;
@@ -164,7 +165,7 @@ private:
     static int regionStart (const Layer& layer) noexcept;
     static int regionEnd (const Layer& layer) noexcept;
     static int regionLength (const Layer& layer) noexcept;
-    static float loopFadeGain (const Layer& layer, int phase) noexcept;
+    static float loopFadeGain (const Layer& layer, int phase, int length) noexcept;
     static void clampLoopFades (Layer& layer) noexcept;
     static void resetLayerMetadata (Layer& layer) noexcept;
     static float panLeftGain (float pan) noexcept;

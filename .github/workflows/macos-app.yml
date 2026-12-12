@@ -35,7 +35,7 @@ jobs:
         run: |
           git clone --depth 1 --branch 8.0.17-security https://github.com/juce-framework/JUCE.git plugins/oram-plugin/JUCE
           cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DCMAKE_BUILD_TYPE=Release -DORAM_BUILD_TESTS=ON
-          cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests ORAMAUSmoke ORAMPlugin_All --parallel 3
+          cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests ORAMAUSmoke ORAMVST3Smoke ORAMPlugin_All --parallel 3
           ctest --test-dir plugins/oram-plugin/build --output-on-failure
       - name: Package zip, dmg and SHA256SUMS
         # the app checks GitHub's latest-release API for updates; no appcast feed is needed

@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from oram.audio.publication import publish_audio, stage_audio
+
 
 class MasterBusRecorder:
     """stream copied master-output blocks to a WAV file on a worker thread."""
@@ -121,6 +123,14 @@ class MasterBusRecorder:
         if path is None or q is None:
             return
 
+        with stage_audio(path) as stage:
+            self._stream_blocks(stage, q)
+            self._path = publish_audio(
+                stage, path, frames=self._samples_written, rate=self.sample_rate,
+                channels=self.channels, subtype="FLOAT",
+            )
+
+    def _stream_blocks(self, path: Path, q: queue.Queue) -> None:
         with sf.SoundFile(
             str(path),
             mode="w",

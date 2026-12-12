@@ -1,4 +1,5 @@
 #include "../Source/PluginProcessor.h"
+#include "HostTimeline.h"
 
 #include <iostream>
 #include <memory>
@@ -103,13 +104,38 @@ static void checkHostStateRoundTrip()
     require (std::abs (duration (restored, 1) - restoredDuration) < 1e-12, "truncated state ignored");
 }
 
-int main()
+static void writeHostTake (const juce::File& file)
+{
+    OramAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 128);
+    processor.startRecordingSelected (false);
+    juce::MidiBuffer midi;
+    int offset = 0;
+    for (int frames : {31, 64, 102})
+    {
+        juce::AudioBuffer<float> buffer (2, frames);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < frames; ++i)
+                buffer.setSample (ch, i, HostTimeline::input (offset + i));
+        processor.processBlock (buffer, midi);
+        offset += frames;
+    }
+    processor.stopRecording();
+    require (offset == HostTimeline::length, "host fixture length");
+    juce::MemoryBlock state;
+    processor.getStateInformation (state);
+    require (file.replaceWithData (state.getData(), state.getSize()), "could not save host fixture");
+}
+
+int main (int argc, char** argv)
 {
     const juce::ScopedJuceInitialiser_GUI juce;
     try
     {
         checkUndoRedo();
         checkHostStateRoundTrip();
+        if (argc == 2)
+            writeHostTake (juce::File (argv[1]));
     }
     catch (const std::exception& error)
     {

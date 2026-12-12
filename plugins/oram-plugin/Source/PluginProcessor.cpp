@@ -472,16 +472,24 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "set_loop_region")
     {
-        pushControlsUndo();
-        const auto startPct = (float) (double) action.getProperty ("start_pct", juce::var (0.0));
-        const auto endPct = (float) (double) action.getProperty ("end_pct", juce::var (100.0));
+        auto controls = core.captureControls();
         const auto enabled = (bool) action.getProperty ("enabled", juce::var (true));
         const auto duration = core.snapshot()[(size_t) core.selectedLayer() - 1].durationSeconds;
-        const auto pct = [&](const char* key, float fallback) {
-            const auto seconds = action.getProperty(key, {});
-            return seconds.isVoid() || duration <= 0 ? fallback : (float)((double)seconds * 100.0 / duration);
+        const auto pct = [&] (const char* secondsKey, const char* percentKey, double fallback)
+        {
+            const auto seconds = action.getProperty (secondsKey, {});
+            const auto percent = action.getProperty (percentKey, {});
+            if (! seconds.isVoid() && duration > 0.0)
+                return (double) seconds * 100.0 / duration;
+            return percent.isVoid() ? fallback : (double) percent;
         };
-        core.setSelectedLoopRegion (pct("start_seconds", startPct), pct("end_seconds", endPct), enabled);
+        if (! core.setSelectedLoopRegion (pct ("start_seconds", "start_pct", 0.0),
+                                          pct ("end_seconds", "end_pct", 100.0), enabled))
+        {
+            setStatus ("invalid loop region");
+            return false;
+        }
+        pushUndo (std::move (controls));
         setStatus (enabled ? "set loop region" : "cleared loop region");
         return true;
     }

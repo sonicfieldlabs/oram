@@ -49,6 +49,13 @@ LLM_BACKENDS = ("none", "codex", "opencode")
 ROUTER_MODES = ("auto", "manual")
 
 
+def validate_export_format(rec_format: str, bit_depth: int) -> None:
+    if rec_format not in REC_FORMATS or bit_depth not in BIT_DEPTHS:
+        raise ConfigError("unsupported recording format or bit depth")
+    if rec_format == "flac" and bit_depth == 32:
+        raise ConfigError("FLAC requires 16-bit or 24-bit PCM")
+
+
 def _int_env(key: str, *, allowed: tuple[int, ...] = (), low: int | None = None, high: int | None = None) -> int | None:
     raw = os.environ.get(key, "").strip()
     if not raw:
@@ -146,6 +153,9 @@ class OramConfig:
     # v2: dashboard security
     dashboard_token: str = ""
 
+    def __post_init__(self) -> None:
+        validate_export_format(self.rec_format, self.bit_depth)
+
     @classmethod
     def from_env(cls) -> OramConfig:
         """build config from environment variables, falling back to defaults."""
@@ -160,6 +170,7 @@ class OramConfig:
             cfg.bit_depth = v
         if v := _choice_env("ORAM_REC_FORMAT", REC_FORMATS):
             cfg.rec_format = v
+        validate_export_format(cfg.rec_format, cfg.bit_depth)
         if (v := _device_env("ORAM_INPUT_DEVICE")) is not None:
             cfg.input_device = v
         if (v := _device_env("ORAM_OUTPUT_DEVICE")) is not None:

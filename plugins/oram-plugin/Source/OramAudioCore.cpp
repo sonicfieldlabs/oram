@@ -19,6 +19,11 @@ constexpr uint32_t stateMagic = 0x4f52414d; // ORAM
 constexpr uint32_t stateVersion = 2;
 constexpr int copyChunk = 2048;
 
+int markerFrame (double percent, int length)
+{
+    return (int) std::lround (juce::jlimit (0.0, 100.0, percent) * length / 100.0);
+}
+
 // windowed-sinc resampler design: 24 zero crossings per side under a Kaiser
 // window (β = 8, ~80 dB stopband), cutoff at 97% of the lower Nyquist.
 constexpr int sincZeroCrossings = 24;
@@ -445,107 +450,103 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
     auto* left = buffer.getWritePointer (0);
     auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : left;
 
-    auto* recordingLayer = currentRecordingLayer();
-    if (recordingLayer != nullptr)
-    {
-        const int captureFrames = juce::jmin(numSamples, recordFramesRemaining);
-        recordFramesRemaining -= captureFrames;
-        for (int sample = 0; sample < captureFrames; ++sample)
-        {
-            if (overdub && recordingLayer->lengthSamples > 0)
-            {
-                const auto start = regionStart (*recordingLayer);
-                const auto length = regionLength (*recordingLayer);
-                const auto phase = (juce::jmax (0, recordingLayer->playhead - start) + sample) % length;
-                const auto position = start + (recordingLayer->playbackReverse ? length - 1 - phase : phase);
-                recordingLayer->audio.setSample (
-                    0, position, recordingLayer->audio.getSample (0, position) + left[sample] * 0.7f);
-                recordingLayer->audio.setSample (
-                    1, position, recordingLayer->audio.getSample (1, position) + right[sample] * 0.7f);
-                continue;
-            }
-
-            if (recordWritePosition >= juce::jmin (maxRecordSamples, recordingLayer->audio.getNumSamples()))
-                break;
-
-            recordingLayer->audio.setSample (0, recordWritePosition, left[sample]);
-            recordingLayer->audio.setSample (1, recordWritePosition, right[sample]);
-            ++recordWritePosition;
-            recordingLayer->lengthSamples = juce::jmax (recordingLayer->lengthSamples, recordWritePosition);
-        }
-    }
-
-    const auto anySolo = std::any_of (layers.begin(), layers.end(), [] (const Layer& layer)
-    {
-        return layer.solo && layer.lengthSamples > 0;
-    });
-
-    // per-block gain smoothing coefficient (~5 ms time constant)
     const float smoothing = (float) std::exp (-1.0 / (0.005 * juce::jmax (1.0, sampleRate)));
 
-    std::array<float, maxLayers> leftGains{}, rightGains{};
-    for (size_t i = 0; i < layers.size(); ++i)
+    // At most two ranges per callback. A timed take can end between host
+    // samples. The rest of that buffer is already playback, from frame zero.
+    auto mixRange = [&] (int offset, int frames, Layer* capturing)
     {
-        const auto& layer = layers[i];
-        if (anySolo ? layer.solo : !layer.muted)
+        auto* fresh = overdub ? nullptr : capturing;
+        const auto anySolo = std::any_of (layers.begin(), layers.end(), [fresh] (const Layer& layer)
         {
-            leftGains[i] = panLeftGain(layer.pan) * layer.volume;
-            rightGains[i] = panRightGain(layer.pan) * layer.volume;
-        }
-    }
-    for (int sample = 0; sample < numSamples; ++sample)
-    {
-        auto loopLeft = 0.0f;
-        auto loopRight = 0.0f;
+            return &layer != fresh && layer.solo && layer.lengthSamples > 0;
+        });
 
+        struct Voice
+        {
+            Layer* layer;
+            int start, length, phase;
+            float targetLeft, targetRight;
+        };
+        std::array<Voice, maxLayers> voices;
+        size_t count = 0;
         for (auto& layer : layers)
         {
-            if (layer.lengthSamples <= 0 || (&layer == recordingLayer && ! overdub))
+            if (layer.lengthSamples <= 0 || &layer == fresh)
                 continue;
-
-            const bool audible = anySolo ? layer.solo : ! layer.muted;
-            const auto index = (size_t) (&layer - layers.data());
-            const auto targetLeft = leftGains[index];
-            const auto targetRight = rightGains[index];
-            layer.smoothedLeftGain = targetLeft + (layer.smoothedLeftGain - targetLeft) * smoothing;
-            layer.smoothedRightGain = targetRight + (layer.smoothedRightGain - targetRight) * smoothing;
-
-            // skip the read only once the layer is inaudible and fully ramped
-            if (! audible && layer.smoothedLeftGain < 1.0e-5f && layer.smoothedRightGain < 1.0e-5f)
-                continue;
-
             const auto start = regionStart (layer);
-            const auto end = regionEnd (layer);
             const auto length = regionLength (layer);
-            const auto phase = (juce::jmax (0, layer.playhead - start) + sample) % length;
-            const auto position = layer.playbackReverse ? end - 1 - phase : start + phase;
-            const auto fadeGain = loopFadeGain (layer, phase);
-            loopLeft += layer.audio.getSample (0, position) * layer.smoothedLeftGain * fadeGain;
-            loopRight += layer.audio.getSample (1, position) * layer.smoothedRightGain * fadeGain;
+            const auto phase = layer.playhead - start;
+            const auto audible = anySolo ? layer.solo : ! layer.muted;
+            voices[count++] = { &layer, start, length, phase >= 0 && phase < length ? phase : 0,
+                                audible ? panLeftGain (layer.pan) * layer.volume : 0.0f,
+                                audible ? panRightGain (layer.pan) * layer.volume : 0.0f };
         }
 
-        if (numChannels == 1)
-            left[sample] = left[sample] * inputMonitor + (loopLeft + loopRight) * (0.5f * loopLevel);
-        else
+        for (int sample = offset; sample < offset + frames; ++sample)
         {
-            left[sample] = left[sample] * inputMonitor + loopLeft * loopLevel;
-            right[sample] = right[sample] * inputMonitor + loopRight * loopLevel;
+            auto loopLeft = 0.0f;
+            auto loopRight = 0.0f;
+            for (size_t i = 0; i < count; ++i)
+            {
+                auto& voice = voices[i];
+                auto& layer = *voice.layer;
+                const auto phase = voice.phase;
+                if (++voice.phase == voice.length)
+                    voice.phase = 0;
+                const auto position = voice.start + (layer.playbackReverse ? voice.length - 1 - phase : phase);
+                if (&layer == capturing)
+                {
+                    // Commit just this input, even on a muted track. A short
+                    // loop can revisit the same cell many times in this block.
+                    layer.audio.addSample (0, position, left[sample] * 0.7f);
+                    layer.audio.addSample (1, position, right[sample] * 0.7f);
+                }
+
+                layer.smoothedLeftGain = voice.targetLeft + (layer.smoothedLeftGain - voice.targetLeft) * smoothing;
+                layer.smoothedRightGain = voice.targetRight + (layer.smoothedRightGain - voice.targetRight) * smoothing;
+                if (voice.targetLeft == 0.0f && voice.targetRight == 0.0f
+                    && layer.smoothedLeftGain < 1.0e-5f && layer.smoothedRightGain < 1.0e-5f)
+                    continue;
+
+                const auto gain = loopFadeGain (layer, phase, voice.length);
+                loopLeft += layer.audio.getSample (0, position) * layer.smoothedLeftGain * gain;
+                loopRight += layer.audio.getSample (1, position) * layer.smoothedRightGain * gain;
+            }
+
+            if (numChannels == 1)
+                left[sample] = left[sample] * inputMonitor + (loopLeft + loopRight) * (0.5f * loopLevel);
+            else
+            {
+                left[sample] = left[sample] * inputMonitor + loopLeft * loopLevel;
+                right[sample] = right[sample] * inputMonitor + loopRight * loopLevel;
+            }
         }
-    }
 
-    // advance every non-empty layer so muted layers stay in time (and a
-    // just-muted layer resumes at the right position when unmuted)
-    for (auto& layer : layers)
+        for (size_t i = 0; i < count; ++i)
+            voices[i].layer->playhead = voices[i].start + voices[i].phase;
+    };
+
+    int captured = 0;
+    if (auto* layer = currentRecordingLayer())
     {
-        if (layer.lengthSamples <= 0)
-            continue;
-        const auto start = regionStart (layer);
-        const auto length = regionLength (layer);
-        layer.playhead = start + ((juce::jmax (0, layer.playhead - start) + numSamples) % length);
+        captured = juce::jmin (numSamples, recordFramesRemaining);
+        if (! overdub)
+        {
+            // Record capacity was reserved before publishing the take.
+            jassert (recordWritePosition + captured <= layer->audio.getNumSamples());
+            layer->audio.copyFrom (0, recordWritePosition, left, captured);
+            layer->audio.copyFrom (1, recordWritePosition, right, captured);
+            recordWritePosition += captured;
+            layer->lengthSamples = recordWritePosition;
+        }
+        mixRange (0, captured, layer);
+        recordFramesRemaining -= captured;
+        if (recordFramesRemaining == 0)
+            finishRecording();
     }
-
-    if (recordingLayer != nullptr && recordFramesRemaining == 0)
-        recordingLayerIndex = -1;
+    if (captured < numSamples)
+        mixRange (captured, numSamples - captured, nullptr);
 
     for (int channel = 2; channel < buffer.getNumChannels(); ++channel)
         buffer.clear (channel, 0, numSamples);
@@ -689,7 +690,26 @@ bool OramAudioCore::startRecordingSelected (bool shouldOverdub, double duration,
 void OramAudioCore::stopRecording()
 {
     const ScopedState lock (*this);
+    finishRecording();
+}
+
+void OramAudioCore::finishRecording() noexcept
+{
+    if (auto* layer = currentRecordingLayer(); layer != nullptr && ! overdub)
+    {
+        layer->playhead = regionStart (*layer);
+        // Prime the new voice so the first transient has its intended gain.
+        // Later changes still use the normal gain smoother.
+        const auto anySolo = std::any_of (layers.begin(), layers.end(), [] (const Layer& other)
+        {
+            return other.solo && other.lengthSamples > 0;
+        });
+        const auto audible = anySolo ? layer->solo : ! layer->muted;
+        layer->smoothedLeftGain = audible ? panLeftGain (layer->pan) * layer->volume : 0.0f;
+        layer->smoothedRightGain = audible ? panRightGain (layer->pan) * layer->volume : 0.0f;
+    }
     recordingLayerIndex = -1;
+    recordFramesRemaining = 0;
     recordWritePosition = 0;
     overdub = false;
 }
@@ -761,24 +781,22 @@ void OramAudioCore::setSelectedPan (float pan)
     layers[(size_t) selectedLayerIndex].pan = std::isfinite (pan) ? juce::jlimit (-1.0f, 1.0f, pan) : 0.0f;
 }
 
-void OramAudioCore::setSelectedLoopRegion (float startPct, float endPct, bool enabled)
+bool OramAudioCore::setSelectedLoopRegion (double startPct, double endPct, bool enabled)
 {
     const ScopedState lock (*this);
     auto& layer = layers[(size_t) selectedLayerIndex];
-    if (layer.lengthSamples <= 0)
-        return;
-    if (! std::isfinite (startPct)) startPct = 0.0f;
-    if (! std::isfinite (endPct)) endPct = 100.0f;
-
-    auto start = juce::roundToInt (juce::jlimit (0.0f, 100.0f, startPct) * 0.01f * (float) layer.lengthSamples);
-    auto end = juce::roundToInt (juce::jlimit (0.0f, 100.0f, endPct) * 0.01f * (float) layer.lengthSamples);
-    start = juce::jlimit (0, juce::jmax (0, layer.lengthSamples - 1), start);
-    end = juce::jlimit (start + 1, layer.lengthSamples, end);
+    if (layer.lengthSamples <= 0 || ! std::isfinite (startPct) || ! std::isfinite (endPct))
+        return false;
+    const auto start = markerFrame (startPct, layer.lengthSamples);
+    const auto end = markerFrame (endPct, layer.lengthSamples);
+    if (start >= end)
+        return false;
     layer.loopStart = start;
     layer.loopEnd = end;
     layer.loopEnabled = enabled;
     clampLoopFades (layer);
-    layer.playhead = regionStart (layer);
+    keepPlayheadInRegion (layer);
+    return true;
 }
 
 void OramAudioCore::setSelectedLoopFades (float fadeInPct, float fadeOutPct)
@@ -790,9 +808,9 @@ void OramAudioCore::setSelectedLoopFades (float fadeInPct, float fadeOutPct)
     if (! std::isfinite (fadeInPct)) fadeInPct = 0.0f;
     if (! std::isfinite (fadeOutPct)) fadeOutPct = 0.0f;
 
-    layer.loopFadeIn = juce::roundToInt (juce::jlimit (0.0f, 100.0f, fadeInPct) * 0.01f * (float) layer.lengthSamples);
-    layer.loopFadeOut = juce::roundToInt (juce::jlimit (0.0f, 100.0f, fadeOutPct) * 0.01f * (float) layer.lengthSamples);
-    if (! layer.loopEnabled)
+    layer.loopFadeIn = markerFrame (fadeInPct, layer.lengthSamples);
+    layer.loopFadeOut = markerFrame (fadeOutPct, layer.lengthSamples);
+    if (! layer.loopEnabled && (layer.loopFadeIn > 0 || layer.loopFadeOut > 0))
     {
         layer.loopStart = 0;
         layer.loopEnd = layer.lengthSamples;
@@ -1029,14 +1047,13 @@ bool OramAudioCore::trimSelected (bool trimStart, double seconds, HistoryEntry* 
 void OramAudioCore::silenceAll()
 {
     const ScopedState lock (*this);
-    recordingLayerIndex = -1;
-    recordWritePosition = 0;
-    overdub = false;
-
+    finishRecording();
     for (auto& layer : layers)
     {
-        layer.playhead = 0;
+        layer.playhead = regionStart (layer);
         layer.solo = false;
+        // Emergency silence bypasses the ordinary mute ramp.
+        layer.smoothedLeftGain = layer.smoothedRightGain = 0.0f;
         if (layer.lengthSamples > 0)
             layer.muted = true;
     }
@@ -1499,7 +1516,7 @@ void OramAudioCore::keepPlayheadInRegion (Layer& layer) noexcept
     const auto length = regionLength (layer);
     const auto offset = layer.playhead - start;
     if (offset < 0 || offset >= length)
-        layer.playhead = start + ((offset % length) + length) % length;
+        layer.playhead = start;
 }
 
 OramAudioCore::Layer* OramAudioCore::currentRecordingLayer() noexcept
@@ -1589,37 +1606,23 @@ int OramAudioCore::regionLength (const Layer& layer) noexcept
     return juce::jmax (1, regionEnd (layer) - regionStart (layer));
 }
 
-float OramAudioCore::loopFadeGain (const Layer& layer, int phase) noexcept
+float OramAudioCore::loopFadeGain (const Layer& layer, int phase, int length) noexcept
 {
-    const auto length = regionLength (layer);
+    if (! layer.loopEnabled || length <= 1)
+        return 1.0f;
     auto gain = 1.0f;
     if (layer.loopFadeIn > 0 && phase < layer.loopFadeIn)
-        gain = juce::jmin (gain, (float) phase / (float) juce::jmax (1, layer.loopFadeIn));
-    if (layer.loopFadeOut > 0)
-    {
-        const auto fadeOutStart = length - layer.loopFadeOut;
-        if (phase >= fadeOutStart)
-            gain = juce::jmin (gain, (float) juce::jmax (0, length - phase - 1) / (float) juce::jmax (1, layer.loopFadeOut));
-    }
-    return juce::jlimit (0.0f, 1.0f, gain);
+        gain = (float) phase / (float) layer.loopFadeIn;
+    if (layer.loopFadeOut > 0 && phase >= length - layer.loopFadeOut)
+        gain = juce::jmin (gain, (float) (length - phase - 1) / (float) layer.loopFadeOut);
+    return gain;
 }
 
 void OramAudioCore::clampLoopFades (Layer& layer) noexcept
 {
-    const auto length = regionLength (layer);
-    layer.loopFadeIn = juce::jlimit (0, length, layer.loopFadeIn);
-    layer.loopFadeOut = juce::jlimit (0, length, layer.loopFadeOut);
-    if (layer.loopFadeIn + layer.loopFadeOut > length)
-    {
-        const auto excess = layer.loopFadeIn + layer.loopFadeOut - length;
-        if (layer.loopFadeOut >= excess)
-            layer.loopFadeOut -= excess;
-        else
-        {
-            layer.loopFadeIn = juce::jmax (0, layer.loopFadeIn - (excess - layer.loopFadeOut));
-            layer.loopFadeOut = 0;
-        }
-    }
+    const auto maxFade = layer.loopEnabled ? regionLength (layer) - 1 : 0;
+    layer.loopFadeIn = juce::jlimit (0, maxFade, layer.loopFadeIn);
+    layer.loopFadeOut = juce::jlimit (0, maxFade, layer.loopFadeOut);
 }
 
 void OramAudioCore::resetLayerMetadata (Layer& layer) noexcept

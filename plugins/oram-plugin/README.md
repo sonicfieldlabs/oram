@@ -38,12 +38,14 @@ with the same AU installed, set `ORAM_RUN_AUVAL=1` to validate its registered co
 plugins/oram-plugin/scripts/validate_macos.sh
 ```
 
-To build and run the native regression tests (audio core, processor
-undo/recall, and an Audio Unit smoke test against the staged bundle):
+The native regression tests cover the audio core, processor undo and recall,
+and the staged AU and VST3 bundles. CTest records a 197-frame take through
+the processor. AudioToolbox and a JUCE VST3 host each restore it and check
+the marker positions across irregular buffers. Neither host installs a plug-in.
 
 ```bash
 cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DORAM_BUILD_TESTS=ON
-cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests ORAMAUSmoke
+cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests ORAMAUSmoke ORAMVST3Smoke
 ctest --test-dir plugins/oram-plugin/build --output-on-failure
 ```
 

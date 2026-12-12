@@ -11,6 +11,11 @@ on:
     - main
   workflow_dispatch:
     inputs:
+      benchmarks:
+        description: Collect audio timing distributions separately from pass/fail tests
+        type: boolean
+        required: false
+        default: false
       full:
         description: Run complete platform and release qualification (prefer local execution)
         type: boolean
@@ -109,6 +114,10 @@ jobs:
       - name: Build the macOS app (debug)
         working-directory: apps/macos
         run: swift build
+      - name: Verify update staging and collision handling
+        run: |
+          swiftc apps/macos/Sources/ORAMApp/Services/VerifiedDownload.swift tests/VerifiedDownloadTests.swift -o "$RUNNER_TEMP/download-tests"
+          "$RUNNER_TEMP/download-tests"
 
   dashboard-syntax:
     runs-on: ubuntu-24.04
@@ -121,3 +130,23 @@ jobs:
         with:
           node-version: "22"
       - run: node --check src/oram/web/static/app.js
+      - run: node --test tests/dashboard-transport.test.mjs
+
+  audio-benchmarks:
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmarks
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+      - run: uv run --locked --extra dev python docs/audit/probes.py --benchmarks-only > timings.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audio-timings-${{ github.sha }}
+          path: timings.jsonl
+          retention-days: 7
+          if-no-files-found: error

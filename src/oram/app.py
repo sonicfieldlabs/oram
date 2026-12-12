@@ -117,7 +117,7 @@ def run(config: OramConfig) -> None:
         style="oram.status",
     )
     console.print(
-        "          l=listen  g=generate  f=fork  k=kill  tab=mode  s=save  e=export  q=quit",
+        "          l=listen  g=generate  f=fork  k=silence  tab=mode  s=save  e=export  q=quit",
         style="oram.status",
     )
     console.print(
@@ -165,6 +165,7 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
         tty.setcbreak(fd)
 
         while not router.quit_requested:
+            tui.set_ptt(ptt.is_active)
             if pending and pending.done():
                 try:
                     text, action = pending.result()
@@ -189,17 +190,17 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
                             runtime.route(action, raw_text="key:space")
                     else:
                         # push-to-talk prompt toggle
-                        was_active = ptt.is_active
                         try:
-                            result = ptt.toggle(runtime.engine)
+                            with runtime.mutate_lock:
+                                was_active = ptt.is_active
+                                result = ptt.toggle(runtime.engine)
+                                session.listening = ptt.is_active
                         except RuntimeError as e:
                             tui.set_ptt(False)
                             session.listening = False
                             tui.add_log(str(e))
                             continue
                         if was_active:
-                            tui.set_ptt(False)
-                            session.listening = False
                             if result is None:
                                 tui.add_log("no command audio captured")
                             elif stt is not None:
@@ -211,8 +212,6 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
                             else:
                                 tui.add_log("stt unavailable: use keyboard commands")
                         else:
-                            tui.set_ptt(True)
-                            session.listening = True
                             tui.add_log("listening...")
 
                 elif key == "/":

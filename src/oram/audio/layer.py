@@ -7,9 +7,13 @@ and mode-specific behavior (recorder, looper, sampler).
 from __future__ import annotations
 
 import math
+import threading
+from collections.abc import Callable
 
 import numpy as np
 
+from oram.audio.mixer import Mixer
+from oram.audio.transport import FilteredRegion, absolute_position, antialias_key, playback_transport, snap_frame
 from oram.constants import MAX_LAYERS
 from oram.dsp.safety import coerce_audio_buffer, smoothstep
 from oram.types import GenerationEngine, Layer, LayerMode, LayerState, ListeningRoute, SourceType
@@ -47,6 +51,9 @@ class LayerManager:
             )
             for i in range(MAX_LAYERS)
         ]
+        # Control-side only. The audio callback never acquires this lock.
+        self.edit_lock = threading.RLock()
+        self.on_take_finished: Callable[[bool], None] | None = None
         self.selected: int = 0  # index into self.layers
 
     @property
@@ -91,10 +98,25 @@ class LayerManager:
 
         raise ValueError(f"invalid layer target: {target}")
 
-    def assign_recording(self, layer: Layer, buffer: np.ndarray) -> None:
-        self.assign_buffer(layer, buffer, new_recording=True)
+    def finish_recording(self, layer: Layer, buffer, *, overdub=False, transport=None, silent=False) -> None:
+        """Publish a take and its undo step together, including timed completions."""
+        with self.edit_lock:
+            version = layer.take_version
+            try:
+                if buffer is not None and len(buffer):
+                    if overdub:
+                        self.overdub(layer, buffer, transport=transport)
+                    else:
+                        self.assign_recording(layer, buffer, muted=silent)
+            finally:
+                restore_after_recording(layer)
+                if self.on_take_finished:
+                    self.on_take_finished(layer.take_version != version)
 
-    def assign_buffer(self, layer: Layer, buffer: np.ndarray, *, new_recording=False) -> None:
+    def assign_recording(self, layer: Layer, buffer: np.ndarray, *, muted: bool = False) -> None:
+        self.assign_buffer(layer, buffer, new_recording=True, muted=muted)
+
+    def assign_buffer(self, layer: Layer, buffer: np.ndarray, *, new_recording=False, muted=False) -> None:
         """assign a recorded buffer to a layer, making it active."""
         buffer = coerce_audio_buffer(buffer)
         if buffer.shape[0] == 0:
@@ -116,8 +138,9 @@ class LayerManager:
             else:
                 layer.duration_seconds = 0.0
             layer.playhead = 0
-            layer.state = LayerState.ACTIVE
-            layer.muted = False
+            layer._phase = 0.0
+            layer.state = LayerState.MUTED if muted else LayerState.ACTIVE
+            layer.muted = muted
             self._reset_playback_modifiers(layer)
             self._reset_loop_region(layer)
             layer.take_version += 1
@@ -155,21 +178,24 @@ class LayerManager:
                 raise ValueError("take changed during effect processing")
             old_buf = layer.buffer
             old_length = source_length if source_length is not None else layer.length_samples
-            old_playhead = source_playhead if source_playhead is not None else layer.playhead
+            old_playhead = source_playhead if source_playhead is not None else absolute_position(layer)
             fade = 0
             if crossfade_ms > 0.0 and old_buf.shape[0] > 0 and layer.sample_rate > 0:
                 fade = int(layer.sample_rate * crossfade_ms / 1000.0)
                 fade = min(fade, old_buf.shape[0], new_buf.shape[0])
-            swap_fade = self._capture_swap_fade(layer, old_buf, fade) if fade >= 2 else None
+            swap_fade = self._capture_swap_fade(layer, fade) if fade >= 2 else None
             layer.buffer = new_buf
             if layer.sample_rate > 0:
                 layer.duration_seconds = len(new_buf) / layer.sample_rate
             else:
                 layer.duration_seconds = 0.0
-            if preserve_playhead:
-                layer.playhead = self._project_playhead(old_playhead, old_length, len(new_buf))
+            layer._clock = None
+            if preserve_playhead and old_length:
+                layer._phase = (old_playhead % old_length) * (len(new_buf) / old_length)
+                layer.playhead = int(layer._phase)
             else:
                 layer.playhead = 0
+                layer._phase = 0.0
             if metadata_update is not None:
                 metadata_update(layer)
             self._clamp_loop_region(layer)
@@ -179,38 +205,9 @@ class LayerManager:
         layer.compute_waveform()
 
     @staticmethod
-    def _playback_region(layer: Layer, length: int) -> tuple[int, int, bool]:
-        """(start, end, reverse) the mixer uses for this layer's current mode."""
-        start, end, reverse = 0, length, bool(layer.reverse)
-        mode = getattr(layer.layer_mode, "value", layer.layer_mode)
-        if mode == "looper" and layer.looper.enabled:
-            start = max(0, int(layer.looper.start_offset))
-            end = int(layer.looper.end_offset) if layer.looper.end_offset > 0 else length
-            reverse = bool(layer.looper.reverse)
-        elif mode == "sampler":
-            start = max(0, int(layer.sampler.start_point))
-            end = int(layer.sampler.end_point) if layer.sampler.end_point > 0 else length
-            reverse = bool(layer.sampler.reverse)
-        end = min(max(start + 1, end), length)
-        start = min(start, max(0, end - 1))
-        return start, end, reverse
-
-    @classmethod
-    def _read_indices(cls, layer: Layer, playhead: int, length: int, count: int,
-                      speed: float = 1.0) -> np.ndarray:
-        """buffer indices the mixer will read for the next *count* frames."""
-        start, end, reverse = cls._playback_region(layer, length)
-        span = max(1, end - start)
-        phase = max(0, int(playhead) - start)
-        steps = np.floor(phase + np.arange(count) * speed).astype(np.int64) % span
-        return (end - 1 - steps) if reverse else (start + steps)
-
-    @classmethod
-    def _capture_swap_fade(cls, layer: Layer, old_buf: np.ndarray, fade: int) -> SwapFade:
-        """the next *fade* frames of the old audio, pre-multiplied by the
-        fade-out curve, for the mixer to blend into the new buffer."""
-        speed = cls.overdub_transport(layer)[3]
-        tail = old_buf[cls._read_indices(layer, layer.playhead, old_buf.shape[0], fade, speed)]
+    def _capture_swap_fade(layer: Layer, fade: int) -> SwapFade:
+        """Read the outgoing signal with the same phase, filter and fades as playback."""
+        tail = Mixer()._pull_block(layer, fade)
         ramp = smoothstep(fade)
         faded_tail = np.ascontiguousarray(tail * (1.0 - ramp)[:, np.newaxis], dtype=np.float32)
         return SwapFade(faded_tail=faded_tail, ramp=ramp[:, np.newaxis].astype(np.float32))
@@ -218,68 +215,35 @@ class LayerManager:
     # --- band-limited playback for speeds above unity ---
 
     def refresh_antialias_caches(self) -> None:
-        """build (or drop) band-limited playback copies for layers playing
-        faster than unity speed.
-
-        runs off the audio thread (engine maintenance thread, export). the
-        mixer only ever reads a cache whose source buffer is still the
-        layer's current buffer, so a stale copy is never heard.
-        """
-        from oram.audio.mixer import antialias_key
-
+        """Prepare sped-up playback outside the audio callback."""
         for layer in self.layers:
-            with layer._buf_lock:
-                buf = layer.buffer
-                speed = self.overdub_transport(layer)[3] if buf.shape[0] else 1.0
-                cache = layer._aa_cache
-            key = antialias_key(speed)
-            if key is None or buf.shape[0] == 0:
-                if cache is not None:
-                    layer._aa_cache = None
-                continue
-            if cache is not None and cache[0] is buf and cache[1] == key:
-                continue
-            layer._aa_cache = (buf, key, _band_limit_for_speed(buf, key))
+            self.refresh_antialias_cache(layer)
 
     @staticmethod
-    def overdub_transport(layer: Layer, *, latency_frames: float = 0.0):
-        """(phase, start, end, speed, reverse) for writing a take into *layer*.
+    def refresh_antialias_cache(layer: Layer) -> None:
+        with layer._buf_lock:
+            if layer.is_empty:
+                layer._aa_cache = None
+                return
+            playback = playback_transport(layer)
+            key = antialias_key(playback.speed)
+            if key is None:
+                layer._aa_cache = None
+                return
+            if layer._aa_cache is not None and layer._aa_cache.matches(layer, playback):
+                return
+            buf = layer.buffer
 
-        phase is the fractional region position the listener hears now,
-        moved back by the round-trip audio latency so a take played in time
-        with the loop lands in time with it.
-        """
-        length = layer.length_samples
-        start, end = 0, length
-        speed, reverse = layer.speed, layer.reverse
-        if layer.layer_mode == LayerMode.LOOPER and layer.looper.enabled:
-            loop = layer.looper
-            start, end = loop.start_offset, loop.end_offset or end
-            speed *= 0.5 if loop.half_speed else (2.0 if loop.double_speed else 1.0)
-            reverse = loop.reverse
-        elif layer.layer_mode == LayerMode.SAMPLER:
-            sampler = layer.sampler
-            start, end = sampler.start_point, sampler.end_point or end
-            speed = 2 ** ((sampler.transpose + sampler.fine_tune / 100) / 12)
-            reverse = sampler.reverse
-        speed = max(0.01, float(speed or 1.0))
-        end = min(end, length)
-        position = float(getattr(layer, "_phase", layer.playhead))
-        if int(position) != int(layer.playhead):
-            position = float(layer.playhead)
-        phase = max(0.0, position - start) - float(latency_frames) * speed
-        span = end - start
-        if span > 0:
-            phase %= span
-        return phase, start, end, speed, reverse
+        # Only the audible region is periodic. The immutable source identity
+        # also distinguishes revisions that have identical loop boundaries.
+        start, end = playback.start, playback.end
+        audio = _band_limit_for_speed(buf[start:end], key)
+        candidate = FilteredRegion(buf, key, start, end, audio)
+        with layer._buf_lock:
+            if candidate.matches(layer, playback_transport(layer)):
+                layer._aa_cache = candidate
 
-    @staticmethod
-    def _project_playhead(old_playhead: int, old_length: int | None, new_length: int) -> int:
-        """Map a playhead into a resized buffer without jumping to the start."""
-        if new_length <= 0 or not old_length or old_length <= 0:
-            return 0
-        phase = (int(old_playhead) % int(old_length)) / float(old_length)
-        return min(new_length - 1, max(0, int(phase * new_length)))
+    overdub_transport = staticmethod(playback_transport)
 
     def mute(self, layer: Layer) -> None:
         """toggle mute on a layer."""
@@ -309,6 +273,7 @@ class LayerManager:
             layer.buffer = np.zeros((0, self.channels), dtype=np.float32)
             layer.duration_seconds = 0.0
             layer.playhead = 0
+            layer._phase = 0.0
             layer.state = LayerState.EMPTY
             layer.muted = False
             layer.solo = False
@@ -331,6 +296,9 @@ class LayerManager:
             with layer._buf_lock:
                 layer.solo = False
                 layer.playhead = 0
+                layer._phase = 0.0
+                layer._clock = None
+                layer._swap_fade = None
                 if layer.is_empty:
                     layer.muted = False
                     continue
@@ -373,12 +341,13 @@ class LayerManager:
             buf.setflags(write=False)
             layer.buffer = buf
             self._clamp_loop_region(layer)
+            layer.take_version += 1
             layer.waveform_revision += 1
         layer.compute_waveform()
 
     def get_active_layers(self) -> list[Layer]:
         """return layers that should produce sound (respecting solo)."""
-        any_solo = any(l.solo for l in self.layers)
+        any_solo = any(l.solo and not l.is_empty for l in self.layers)
         if any_solo:
             return [l for l in self.layers if l.solo and not l.is_empty]
         return [l for l in self.layers if not l.muted and not l.is_empty]
@@ -388,7 +357,7 @@ class LayerManager:
     def find_empty_layer(self) -> Layer | None:
         """find the first empty layer slot."""
         for layer in self.layers:
-            if layer.is_empty:
+            if layer.is_empty and layer.state != LayerState.RECORDING:
                 return layer
         return None
 
@@ -411,12 +380,15 @@ class LayerManager:
             raise ValueError("audio buffer must contain at least one sample")
 
         with layer._buf_lock:
+            if layer.state == LayerState.RECORDING:
+                return None
             if expected_take is not None and layer.take_version != expected_take:
                 return None
             audio.setflags(write=False)
             layer.buffer = audio
             layer.duration_seconds = len(audio) / layer.sample_rate if layer.sample_rate > 0 else 0.0
             layer.playhead = 0
+            layer._phase = 0.0
             layer.state = LayerState.ACTIVE
             layer.muted = False
             self._reset_playback_modifiers(layer)
@@ -475,6 +447,9 @@ class LayerManager:
             self._clamp_loop_fades(layer)
             if enabled:
                 layer.layer_mode = LayerMode.LOOPER
+                if not start <= absolute_position(layer) < end:
+                    layer.playhead = start
+                    layer._phase = float(start)
 
     def set_loop_fades(
         self,
@@ -490,6 +465,10 @@ class LayerManager:
                 layer.looper.fade_out_samples = 0
                 return
 
+            if not layer.looper.enabled and (fade_in_samples or fade_out_samples):
+                layer.looper.start_offset = 0
+                layer.looper.end_offset = length
+                layer.looper.enabled = True
             if fade_in_samples is not None:
                 layer.looper.fade_in_samples = max(0, int(fade_in_samples))
             if fade_out_samples is not None:
@@ -529,9 +508,16 @@ class LayerManager:
     @staticmethod
     def _reset_playback_modifiers(layer: Layer) -> None:
         """clear per-buffer playback/DSP state when fresh audio is assigned."""
+        layer._clock = None
+        layer._aa_cache = None
+        layer._swap_fade = None
         layer.reverse = False
         layer.looper.reverse = False
+        layer.looper.half_speed = layer.looper.double_speed = False
         layer.sampler.reverse = False
+        layer.sampler.start_point = layer.sampler.end_point = 0
+        layer.sampler.transpose = 0
+        layer.sampler.fine_tune = 0.0
         layer.speed = 1.0
         layer.pitch_semitones = 0.0
         layer.filter_type = None
@@ -735,8 +721,9 @@ def _band_limit_for_speed(buf: np.ndarray, speed: float) -> np.ndarray:
 
     length = buf.shape[0]
     sos = butter(6, min(0.95, 0.9 / speed), btype="low", output="sos")
-    pad = min(length, 4096)
-    padded = np.concatenate((buf[length - pad:], buf, buf[:pad]), axis=0) if pad else buf
+    # Even a one-sample cycle needs more than sosfiltfilt's 21-frame pad.
+    pad = max(64, min(length, 4096))
+    padded = np.pad(buf, ((pad, pad), (0, 0)), mode="wrap")
     filtered = sosfiltfilt(sos, padded, axis=0)[pad:pad + length]
     out = np.ascontiguousarray(filtered, dtype=np.float32)
     out.setflags(write=False)
@@ -775,8 +762,9 @@ def _mix_take_into(
             take = sosfiltfilt(sos, take, axis=0).astype(np.float32)
         except ValueError:
             pass
+    phase = snap_frame(phase)
     first = math.ceil(phase)
-    last = phase + (frames - 1) * speed
+    last = snap_frame(phase + (frames - 1) * speed)
     count = int(math.floor(last)) - first + 1
     if count <= 0:
         count = 1

@@ -35,7 +35,7 @@
         </button>
         <button class="hdr-btn" id="btn-master-export" data-hint="export mix — bounce all layers to a WAV (⌘E)" aria-label="Export mix">◉</button>
         <button class="hdr-btn hdr-mixer" id="btn-mixer" data-hint="mixer — volume, pan, mute, solo for all layers" aria-label="Open mixer" aria-haspopup="true" aria-expanded="false">☰</button>
-        <button class="hdr-btn hdr-kill" id="btn-kill" data-hint="nuke/reset — stop all audio and clear every layer (k)" aria-label="Reset all audio">⊘</button>
+        <button class="hdr-btn hdr-kill" id="btn-kill" data-hint="silence playback and keep takes (k)" aria-label="Silence audio">⊘</button>
         <span class="hdr-sep"></span>
         <button class="hdr-btn hdr-add-layer" id="btn-add-layer" data-hint="add another layer slot" aria-label="Add layer">+</button>
       </div>
@@ -46,7 +46,7 @@
         <span class="meter-dot meter-dot-in" id="meter-dot-in"></span>
         <span class="meter-dot meter-dot-out" id="meter-dot-out"></span>
       </div>
-      <button id="btn-auto-mode" class="hdr-btn hdr-auto-mode" data-hint="auto mode — when on, recording automatically generates a second layer" aria-label="Toggle auto mode" aria-pressed="false"><span class="auto-mode-label">auto</span></button>
+      <button id="btn-auto-mode" class="hdr-btn hdr-auto-mode" data-hint="auto mode — timed takes generate a second layer locally" aria-label="Toggle auto mode" aria-pressed="false"><span class="auto-mode-label">auto</span></button>
       <button id="btn-settings" class="hdr-btn" data-hint="audio settings" aria-label="Audio settings">⚙</button>
       <button id="btn-theme-toggle" class="hdr-btn hdr-theme" data-hint="toggle theme (light / dark)" aria-label="Toggle theme" aria-pressed="false">☾</button>
     </div>
@@ -103,7 +103,7 @@
       </div>
       <div class="setting-group setting-engine-group">
         <label class="setting-label" for="runtime-mode-selector">runtime mode</label>
-        <select id="runtime-mode-selector" class="setting-select" aria-label="Runtime mode" data-hint="API keeps existing provider routing; local uses the configured local audio runtime">
+        <select id="runtime-mode-selector" class="setting-select" aria-label="Runtime mode" data-hint="API / auto can send prompts and source audio to configured cloud providers. Local uses the local audio runtime.">
           <option value="api">API / auto</option>
           <option value="local" selected>Local</option>
         </select>
@@ -115,6 +115,7 @@
         </select>
       </div>
       <div class="setting-group">
+        <button id="btn-reset-session" class="setting-apply">reset session…</button>
         <button id="btn-rescan-devices" class="setting-apply" data-hint="re-read audio hardware after plugging a device in or out">rescan devices</button>
         <button id="btn-apply-settings" class="setting-apply">apply</button>
       </div>
@@ -352,7 +353,12 @@
   <!-- ═══ PROMPT MODULE — command input below layers ═══ -->
   <section id="prompt-module">
     <div class="prompt-frame prompt-frame-lg" id="prompt-frame">
-      <input type="text" id="cmd-input" name="oram-command" aria-label="Command prompt" placeholder="describe a sound or type a command…" autocomplete="off" spellcheck="false">
+      <select class="setting-select" id="prompt-mode" aria-label="Input type">
+        <option value="command">Command</option>
+        <option value="sound">Sound</option>
+      </select>
+      <input type="text" id="cmd-input" name="oram-command" aria-label="Command prompt" placeholder="type a command…" autocomplete="off" spellcheck="false">
+      <span class="prompt-mode" id="prompt-provider"></span>
       <button id="btn-submit-command" class="prompt-submit" aria-label="Submit command">↵</button>
     </div>
   </section>
@@ -404,7 +410,7 @@
       <li><strong>fx</strong> open DSP transforms (reverse, granulate, reverb…)</li>
       <li><strong>✦</strong> summon — listen to what's sounding and generate a new layer</li>
       <li><strong>auto</strong> auto-generative mode: record → listen → generate automatically</li>
-      <li><strong>◉</strong> export mix · <strong>⊘</strong> hard-silence capture/layers/pending output · <strong>+</strong> add layer</li>
+      <li><strong>◉</strong> export mix · <strong>⊘</strong> silence playback and keep the current take · <strong>+</strong> add layer</li>
     </ul>
 
     <h3>layers</h3>
@@ -418,7 +424,7 @@
     <h3>keys</h3>
     <ul class="about-list about-keys">
       <li><kbd>1</kbd>–<kbd>4</kbd> select · <kbd>m</kbd> mute · <kbd>u</kbd> unmute all</li>
-      <li><kbd>r</kbd> record · <kbd>o</kbd> overdub · <kbd>k</kbd> kill · <kbd>g</kbd> generate · <kbd>l</kbd> listen</li>
+      <li><kbd>r</kbd> record · <kbd>o</kbd> overdub · <kbd>k</kbd> silence · <kbd>g</kbd> generate · <kbd>l</kbd> listen</li>
       <li><kbd>⌘K</kbd> command palette · <kbd>/</kbd> focus prompt · <kbd>esc</kbd> close</li>
     </ul>
 

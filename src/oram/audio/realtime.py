@@ -196,9 +196,9 @@ class RealAudioEngine:
             while self._running:
                 try:
                     if self._auto_stop_pending:
-                        self._auto_stop_pending = False
-                        if self._recording:
-                            self.stop_recording()
+                        with self.layers.edit_lock:
+                            if self._auto_stop_pending and self._recording:
+                                self.stop_recording(automatic=True)
                     self.layers.refresh_antialias_caches()
                     last_error = ""
                 except Exception as exc:  # keep the maintenance thread alive
@@ -246,6 +246,10 @@ class RealAudioEngine:
     @property
     def is_recording(self) -> bool:
         return self._recording
+
+    @property
+    def is_command_capturing(self) -> bool:
+        return self._command_capture
 
     def get_input_level(self) -> float:
         return self._input_level
@@ -329,42 +333,27 @@ class RealAudioEngine:
     def get_master_recording_seconds(self) -> float:
         return self._master_recorder.elapsed_seconds
 
-    def stop_recording(self) -> np.ndarray | None:
+    def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None:
         with self._control_lock:
             if not self._recording:
                 return None
             self._recording = False
+            self._auto_stop_pending = False
             self._overdub_anchor_pending = False
             target = self._record_target if self._record_target is not None else "selected"
             layer = self.layers.get_layer(target)
             self._record_layer = None
-            if self._record_ring.samples_written == 0:
-                restore_after_recording(layer)
-                return None
-
             overdub = self._overdub_mode
             transport = self._overdub_transport
-            buffer = self._record_ring.read()
-            if self._record_max_samples and buffer.shape[0] > self._record_max_samples:
+            buffer = self._record_ring.read() if self._record_ring.samples_written else None
+            if buffer is not None and self._record_max_samples and buffer.shape[0] > self._record_max_samples:
                 buffer = buffer[: self._record_max_samples]
 
-        if overdub:
-            self.layers.overdub(layer, buffer, transport=transport)
-        else:
-            self.layers.assign_recording(layer, buffer)
-
-        # restore layer state (a layer muted during the take stays muted)
-        restore_after_recording(layer)
-
-        # trigger callback for auto-listen/generate — in a separate thread,
-        # but NOT from the audio callback
-        if self._on_record_complete and not overdub:
-            threading.Thread(
-                target=self._on_record_complete,
-                args=(layer,),
-                daemon=True,
-            ).start()
-
+        self.layers.finish_recording(layer, buffer, overdub=overdub, transport=transport, silent=silent)
+        # Only timer completions opt into Auto Listen. The maintenance thread
+        # admits the job before releasing the edit lock, never in the callback.
+        if automatic and buffer is not None and self._on_record_complete and not overdub:
+            self._on_record_complete(layer)
         return buffer
 
     def _audio_callback(self, indata, outdata, frames, time_info, status):
@@ -407,7 +396,8 @@ class RealAudioEngine:
                 ):
                     self._auto_stop_pending = True
 
-            if self._command_capture:
+            # Keep the captured command owned until the user releases push-to-talk.
+            if self._command_capture and self._command_ring.samples_written < self._command_limit:
                 if frames <= self._command_mono_scratch.shape[0] and indata.shape[1] >= 2:
                     mono = self._command_mono_scratch[:frames]
                     np.add(indata[:, 0:1], indata[:, 1:2], out=mono)
@@ -417,8 +407,6 @@ class RealAudioEngine:
                     mono[:] = indata[:, 0:1]
                 remaining = self._command_limit - self._command_ring.samples_written
                 self._command_ring.write(mono[:remaining])
-                if self._command_ring.samples_written >= self._command_limit:
-                    self._command_capture = False
         else:
             self._input_level *= 0.95
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from oram.audio.transport import marker_frame
 from oram.command.schemas import (
     AnalyzeMixAction,
     ApplyEffectAction,
@@ -50,7 +53,7 @@ from oram.command.schemas import (
     UndoAction,
     UnknownAction,
 )
-from oram.types import CommandLogEntry, LayerMode, Mode
+from oram.types import CommandLogEntry, Layer, LayerMode, LayerState, Mode
 from oram_security import redact_mapping, redact_text
 
 logger = logging.getLogger(__name__)
@@ -83,6 +86,7 @@ class ActionRouter:
         session_dir: Path | str | None = None,
         on_status=None,
         on_before_layer_mutation=None,
+        generation_step=None,
         on_generated_audio=None,
     ):
         self.session = session
@@ -97,11 +101,11 @@ class ActionRouter:
         self.llm_adapter = llm_adapter
         self.config = config
         self.session_dir = Path(session_dir) if session_dir is not None else Path("./oram_sessions")
-        self._archive_folder: Path | None = None
-        self._pending_clear_target: int | str | None = None
+        self._pending_clear_target: tuple[int, int, int] | None = None
         self._pending_clear_ts: float = 0.0  # monotonic timestamp
         self._on_status = on_status or (lambda msg: None)
         self._on_before_layer_mutation = on_before_layer_mutation
+        self._generation_step = generation_step
         # (audio, prompt, provider, engine) after a worker places generated audio
         self._on_generated_audio = on_generated_audio
         self._quit_requested = False
@@ -169,8 +173,8 @@ class ActionRouter:
         self._audio_kill_epoch += 1
         results: list[str] = []
 
-        was_recording = bool(getattr(self.engine, "_recording", False))
-        was_capturing = bool(getattr(self.engine, "_command_capture", False))
+        was_recording = bool(getattr(self.engine, "is_recording", False))
+        was_capturing = bool(getattr(self.engine, "is_command_capturing", False))
         if hasattr(self.engine, "stop_all_audio"):
             self.engine.stop_all_audio()
         else:
@@ -231,7 +235,7 @@ class ActionRouter:
             UndoAction: self._handle_history_unavailable,
             RedoAction: self._handle_history_unavailable,
             GenerateLayerAction: self._handle_generate,
-            RegenerateAction: lambda a: self._handle_regenerate(),
+            RegenerateAction: lambda a: self._handle_regenerate(a.provider),
             NameSessionAction: self._handle_name_session,
             OpenSessionAction: self._handle_open_session,
             # v2 actions
@@ -259,6 +263,8 @@ class ActionRouter:
     # --- transport ---
 
     def _handle_record(self, action: RecordAction) -> str:
+        if self.engine.is_recording:
+            return "busy: a take is already recording"
         duration = self._duration_from_action(action.duration, action.bars)
         if action.bars is not None and duration is None:
             return "cannot record bars without bpm"
@@ -281,18 +287,27 @@ class ActionRouter:
     def _handle_stop_recording(self) -> str:
         captured = self.engine.stop_recording()
         self.session.mode = Mode.RECORD  # stay in recorder mode
-        layer = self.layers.selected_layer
-        if not layer.is_empty:
-            layer.compute_waveform()
+        # The engine computed the waveform for the recorded slot during
+        # publication. Selection may have moved to another layer since Start.
         if captured is None:
             return "recording stopped (no audio captured)"
         return "recording stopped"
 
     def _handle_kill_audio(self) -> str:
-        results = self.kill_all_audio()
+        results = self.layers.silence_all()
+        try:
+            if self.engine.is_recording:
+                # Commit the captured prefix silently. Emergency silence must
+                # never schedule an automatic render, even with Auto Listen on.
+                self.engine.stop_recording(silent=True)
+                results.append("stopped recording")
+        finally:
+            results.extend(self.kill_all_audio())
         return "killed all audio" if results else "audio already silent"
 
     def _handle_overdub(self, action: OverdubAction) -> str:
+        if self.engine.is_recording:
+            return "busy: a take is already recording"
         target = self._target_for_recording(action.target)
         if action.target != "selected" and target is None:
             return f"invalid layer target: {action.target}"
@@ -343,7 +358,7 @@ class ActionRouter:
         layer = self.layers.get_layer(action.target)
         if layer.is_empty:
             return f"layer {layer.slot + 1} is empty"
-        pending_target = layer.slot + 1
+        pending_target = (layer.slot, layer.take_version, layer.waveform_revision)
         now = time.monotonic()
         # expire stale confirmations after 5 seconds
         if (
@@ -416,10 +431,9 @@ class ActionRouter:
         return f"applying {action.effect} to {action.target}"
 
     def _apply_dsp(self, layer, action: ApplyEffectAction, take_version=None) -> None:
-        if take_version is None or layer.take_version == take_version:
-            self._apply_dsp_locked(layer, action)
+        self._apply_dsp_locked(layer, action, take_version)
 
-    def _apply_dsp_locked(self, layer, action: ApplyEffectAction) -> None:
+    def _apply_dsp_locked(self, layer, action: ApplyEffectAction, take_version=None) -> None:
         """run one DSP transform for a layer after per-layer serialization."""
         try:
             from oram.dsp.bitcrush import bitcrush
@@ -439,16 +453,18 @@ class ActionRouter:
             from oram.dsp.spatial import spatial_near, spatial_wide
             from oram.dsp.stutter import stutter
 
-            if action.effect == "speed":
-                speed = action.parameters.speed or 1.0
-                self._apply_playback_speed(layer, speed)
-                self._on_status(f"applied {action.effect} to layer {layer.slot + 1}")
-                return
-
-            with layer._buf_lock:
-                source_revision = layer.waveform_revision
-                source_buf = layer.buffer
-                source_length = layer.length_samples
+            with self.layers.edit_lock:
+                if layer.state == LayerState.RECORDING or (take_version is not None and layer.take_version != take_version):
+                    return
+                if action.effect == "speed":
+                    self._apply_playback_speed(layer, action.parameters.speed or 1.0)
+                    self._on_status(f"applied {action.effect} to layer {layer.slot + 1}")
+                    return
+                with layer._buf_lock:
+                    take_version = layer.take_version
+                    source_revision = layer.waveform_revision
+                    source_buf = layer.buffer
+                    source_length = layer.length_samples
 
             if source_buf.shape[0] == 0:
                 self._on_status(f"dsp error: layer {layer.slot + 1} has no audio")
@@ -593,9 +609,13 @@ class ActionRouter:
                 self._remember_effect(target, source_buf)
                 self._commit_dsp_metadata(target, action.effect, metadata_updates)
 
-            self.layers.swap_buffer(layer, buf, preserve_playhead=True, source_length=source_length,
-                                    metadata_update=commit, expected_revision=source_revision,
-                                    crossfade_ms=8.0)
+            with self.layers.edit_lock:
+                if layer.state == LayerState.RECORDING or layer.take_version != take_version:
+                    self._on_status("discarded effect because the take changed")
+                    return
+                self.layers.swap_buffer(layer, buf, preserve_playhead=True, source_length=source_length,
+                                        metadata_update=commit, expected_revision=source_revision,
+                                        crossfade_ms=8.0)
 
             self._on_status(f"applied {action.effect} to layer {layer.slot + 1}")
 
@@ -684,15 +704,15 @@ class ActionRouter:
         self.session.mode = Mode.LISTEN
         self._on_status(f"listening to layer {layer.slot + 1} ({action.route})...")
 
-        self._run_reserved(self._listen_worker, layer, action.route)
+        self._run_reserved(self._listen_worker, layer, action.route, action.provider)
 
         return f"listening to layer {layer.slot + 1} via {action.route} route"
 
-    def _listen_worker(self, layer, route_name: str) -> None:
+    def _listen_worker(self, layer, route_name: str, provider: str = "") -> None:
         """run listening analysis in background."""
         try:
             from oram.ears.routes import create_route
-            route = create_route(route_name, llm_adapter=self.llm_adapter)
+            route = create_route(route_name, llm_adapter=None if provider == "local" else self.llm_adapter)
             snapshot = self._snapshot_layer_for_generation(layer)
             report = route.listen(snapshot.buffer, snapshot.sample_rate)
             self._listening_reports[layer.id] = report
@@ -720,23 +740,62 @@ class ActionRouter:
 
     # --- v2: generate from listening ---
 
+    def generation_targets(self, target, source_layer=None) -> list[tuple[Layer, int]]:
+        """Remember eligible takes without holding a control lock during inference."""
+        with self.layers.edit_lock:
+            if target in ("first_empty", "generated_bed"):
+                candidates = [layer for layer in self.layers.layers if layer.is_empty]
+            elif target == "source" and source_layer is not None:
+                candidates = [source_layer]
+            else:
+                candidates = [self.layers.get_layer(target)]
+            return [(layer, layer.take_version) for layer in candidates if layer.state != LayerState.RECORDING]
+
+    def place_generation(
+        self, candidates: list[tuple[Layer, int]], audio: np.ndarray, *, label: str,
+        audio_epoch: int, source_take: int | None = None, **metadata,
+    ) -> Layer | None:
+        """Commit to the first still-eligible slot, with exactly one undo step."""
+        with self.layers.edit_lock:
+            if not self.is_audio_epoch_current(audio_epoch):
+                return None
+            if source_take is not None and metadata["parent"].take_version != source_take:
+                return None
+            for layer, version in candidates:
+                if layer.state == LayerState.RECORDING or layer.take_version != version:
+                    continue
+                self._before_layer_mutation(label, layer)
+                context = self._generation_step(label, layer) if self._generation_step else nullcontext()
+                with context as step:
+                    assigned = self.layers.assign_generated_buffer(layer, audio, expected_take=version, **metadata)
+                    if step is not None:
+                        step.keep = assigned is not None
+                if assigned is not None:
+                    self.session.generated_bed_id = layer.slot
+                    return assigned
+            return None
+
     def on_record_complete(self, layer) -> None:
         if self.session.auto_listen:
-            self.route(GenerateFromAction(target=layer.slot + 1), raw_text="auto-listen")
+            self.route(
+                GenerateFromAction(target=layer.slot + 1, provider="local"),
+                raw_text="auto-listen",
+            )
 
     def _handle_generate_from(self, action: GenerateFromAction) -> str:
         """listen → compile prompt → generate → create layer."""
-        layer = self.layers.get_layer(action.target)
-        if layer.is_empty:
-            return f"layer {layer.slot + 1} is empty"
-
-        empty = self.layers.find_empty_layer()
-        if empty is None:
-            return "no empty layer slots available"
-
-        if not self._reserve_background():
-            return self._BUSY.format(n=self.MAX_BACKGROUND_JOBS)
-        self.session.mode = Mode.SUMMON
+        with self.layers.edit_lock:
+            layer = self.layers.get_layer(action.target)
+            if layer.is_empty:
+                return f"layer {layer.slot + 1} is empty"
+            targets = self.generation_targets("first_empty")
+            if not targets:
+                return "no empty layer slots available"
+            if not self._reserve_background():
+                return self._BUSY.format(n=self.MAX_BACKGROUND_JOBS)
+            audio_epoch = self._audio_kill_epoch
+            source_take = layer.take_version
+            self.session.mode = Mode.SUMMON
         self._on_status(f"listening and generating from layer {layer.slot + 1}...")
 
         self._run_reserved(
@@ -745,7 +804,9 @@ class ActionRouter:
             action.route,
             action.engine,
             action.duration,
-            self._audio_kill_epoch,
+            audio_epoch,
+            targets,
+            source_take,
             action.provider,
             action.intent,
         )
@@ -759,6 +820,8 @@ class ActionRouter:
         engine_mode: str,
         duration: float | None,
         audio_epoch: int,
+        targets: list[tuple[Layer, int]],
+        source_take: int,
         provider: str = "",
         intent: str = "auto",
     ) -> None:
@@ -773,7 +836,10 @@ class ActionRouter:
 
             # 1. listen
             source_snapshot = self._snapshot_layer_for_generation(source_layer)
-            route = create_route(route_name, llm_adapter=self.llm_adapter)
+            if source_snapshot.take_version != source_take:
+                self._on_status("source changed before generation")
+                return
+            route = create_route(route_name, llm_adapter=None if provider == "local" else self.llm_adapter)
             report = route.listen(source_snapshot.buffer, source_snapshot.sample_rate)
             self._listening_reports[source_layer.id] = report
 
@@ -816,7 +882,7 @@ class ActionRouter:
                 duration or min(source_snapshot.duration_seconds * 1.2, 30.0),
                 kind="generated",
             )
-            provenance = {}
+            provenance = {"sample_rate": self.session.sample_rate}
             audio = self._call_engine(
                 decision.engine,
                 prompt,
@@ -835,45 +901,31 @@ class ActionRouter:
                 self._on_status("generation discarded after kill")
                 return
 
-            # 5. create derived layer
-            target_layer = self.layers.find_empty_layer()
-            if target_layer is None:
-                self._on_status("no empty layer slot for generated audio")
-                return
-            if source_snapshot.take_version != source_layer.take_version:
-                self._on_status("source take changed during generation")
-                return
-            expected_take = target_layer.take_version
-            self._before_layer_mutation("generate from layer", target_layer)
-            new_layer = self.layers.assign_generated_buffer(
-                target_layer,
-                audio,
-                prompt=prompt,
-                parent=source_layer,
-                route=route_name,
-                engine=provenance.get("engine", decision.engine),
-                provider=provenance.get("provider", provider),
-                expected_take=expected_take,
+            new_layer = self.place_generation(
+                targets, audio, label="generate from layer", audio_epoch=audio_epoch,
+                prompt=prompt, parent=source_layer, source_take=source_snapshot.take_version, route=route_name,
+                engine=provenance.get("engine", decision.engine), provider=provenance.get("provider", provider),
             )
             if new_layer is None:
                 self._on_status("destination changed during generation")
                 return
             self._generated_audio(
-                audio, prompt,
+                audio, prompt, sample_rate=provenance["sample_rate"],
                 provider=provenance.get("provider", provider),
                 engine=provenance.get("engine", decision.engine),
             )
 
-            self.session.mode = Mode.RECORD
             self._on_status(
                 f"generated → layer {new_layer.slot + 1} "
                 f"(from layer {source_layer.slot + 1}, depth {new_layer.generation_depth})"
             )
 
         except Exception as e:
-            self.session.mode = Mode.RECORD
             logger.warning("generation error", exc_info=True)
             self._on_status(redact_text(f"generation error: {e}"))
+        finally:
+            if self.is_audio_epoch_current(audio_epoch) and self.session.mode == Mode.SUMMON:
+                self.session.mode = Mode.RECORD
 
     def _call_engine(
         self,
@@ -887,15 +939,18 @@ class ActionRouter:
         allow_mock_fallback: bool = True,
         provenance: dict | None = None,
     ) -> np.ndarray | None:
-        """call the appropriate engine adapter via the EngineRouter.
+        """Dispatch once. A failed call may already have incurred a charge."""
+        target_rate = self.session.sample_rate
+        if provenance is not None:
+            provenance["sample_rate"] = target_rate
+        generic = engine in ("", "auto", "sfx", "music", "voice")
+        backend = getattr(self.config, "generator_backend", "")
+        if generic and not provider and backend in ("local", "elevenlabs"):
+            provider = backend
+        if generic and provider in ("", "auto") and backend == "mock" and allow_mock_fallback:
+            engine = "local-mock"
+            generic = False
 
-        priority:
-        1. engine router (new capability-based system)
-        2. legacy gateway dict (backward compat)
-        3. mock generator (fallback)
-        """
-
-        # 1. try the new engine router
         if self.engine_router is not None:
             try:
                 from oram.engines.adapter import GenerationRequest
@@ -915,11 +970,6 @@ class ActionRouter:
                     "mock": "local-mock",
                 }
                 engine_id = engine_aliases.get(engine, engine)
-                if not allow_mock_fallback and "-" in engine_id:
-                    adapter = self.engine_registry.get(engine_id) if self.engine_registry is not None else None
-                    if adapter is None or not adapter.is_available():
-                        raise RuntimeError(f"engine {engine_id} unavailable")
-
                 # resolve intent
                 if intent != "auto" and intent != "":
                     sonic_intent = resolve_intent(intent)
@@ -928,12 +978,7 @@ class ActionRouter:
                 else:
                     sonic_intent = SonicIntent.SOUND_EFFECT
 
-                provider_enum = None
-                if provider and provider != "auto":
-                    try:
-                        provider_enum = EngineProvider(provider)
-                    except ValueError:
-                        provider_enum = None
+                provider_enum = EngineProvider(provider) if provider not in ("", "auto") else None
 
                 source_audio = None
                 source_sample_rate = self.session.sample_rate
@@ -956,8 +1001,7 @@ class ActionRouter:
                     duration_seconds=duration,
                     source_audio=source_audio,
                     source_sample_rate=source_sample_rate,
-                    # if engine contains "-" it's a provider-specific ID
-                    engine_id=engine_id if "-" in engine_id else None,
+                    engine_id=None if generic else engine_id,
                     provider=provider_enum,
                     parameters=dict(parameters or {}),
                 )
@@ -978,7 +1022,6 @@ class ActionRouter:
                 from oram.audio.resample import ensure_stereo_float32
 
                 mode = request.parameters.get("stable_audio_mode")
-                target_rate = self.session.sample_rate
                 normalizer = AudioNormalizer(target_sr=target_rate)
 
                 def prepare_clip(audio, rate):
@@ -1013,8 +1056,10 @@ class ActionRouter:
                 logger.warning("engine router error", exc_info=True)
                 self._on_status(redact_text(f"engine router error: {e}"))
 
-        # 2. legacy gateway dict fallback
-        if self.gateway and engine in self.gateway:
+                return None
+
+        # Compatibility for standalone routers constructed without a registry.
+        if generic and provider in ("", "auto", "elevenlabs") and self.gateway and engine in self.gateway:
             try:
                 adapter = self.gateway[engine]
                 params = {"duration_seconds": duration}
@@ -1037,20 +1082,22 @@ class ActionRouter:
                 return ensure_stereo_float32(
                     result.audio,
                     source_sr=result.sample_rate,
-                    target_sr=self.session.sample_rate,
+                    target_sr=target_rate,
                 )
             except Exception as e:
                 logger.warning("engine %s error", engine, exc_info=True)
                 self._on_status(redact_text(f"engine {engine} error: {e}"))
 
-        # 3. mock generator fallback
-        if allow_mock_fallback and self.generator:
+                return None
+
+        if (allow_mock_fallback and self.generator and provider in ("", "auto", "local")
+                and (generic or engine in ("mock", "local-mock"))):
             try:
                 safe_duration = self._clamp_duration(duration, kind="generated") or 0.5
                 if provenance is not None:
                     provenance.update(engine="local-mock", provider="mock", model="local-mock")
                 self._on_status("engine: generated with local-mock (procedural mock audio)")
-                return self.generator.generate(prompt, safe_duration, self.session.sample_rate)
+                return self.generator.generate(prompt, safe_duration, target_rate)
             except Exception as e:
                 logger.warning("mock generator error", exc_info=True)
                 self._on_status(redact_text(f"mock generator error: {e}"))
@@ -1083,6 +1130,7 @@ class ActionRouter:
             target=action.target,
             route=action.route,
             engine=action.engine,
+            provider=action.provider,
         ))
 
     # --- v2: layer mode ---
@@ -1105,34 +1153,12 @@ class ActionRouter:
         length = layer.length_samples
         sr = layer.sample_rate
 
-        # resolve start/end to sample offsets
-        if action.start_seconds is not None and action.end_seconds is not None:
-            start = int(action.start_seconds * sr)
-            end = int(action.end_seconds * sr)
-        elif action.start_pct is not None and action.end_pct is not None:
-            start = int(action.start_pct / 100.0 * length)
-            end = int(action.end_pct / 100.0 * length)
-        else:
-            # partial: fill missing with defaults
-            start = int((action.start_pct or 0.0) / 100.0 * length) if action.start_pct is not None else (
-                int(action.start_seconds * sr) if action.start_seconds is not None else 0
-            )
-            end = int((action.end_pct or 100.0) / 100.0 * length) if action.end_pct is not None else (
-                int(action.end_seconds * sr) if action.end_seconds is not None else length
-            )
-
-        # clamp
-        start = max(0, min(start, length))
-        end = max(0, min(end, length))
-
-        # enforce start < end
+        start = marker_frame(layer, action.start_seconds, action.start_pct)
+        end = marker_frame(layer, action.end_seconds, action.end_pct)
+        start = 0 if start is None else start
+        end = length if end is None else end
         if start >= end:
             return f"invalid loop region: start ({start}) must be before end ({end})"
-
-        # enforce minimum duration (20ms or one block)
-        min_samples = max(int(0.02 * sr), 1024)
-        if (end - start) < min_samples:
-            return f"loop region too short: minimum {min_samples / sr * 1000:.0f}ms"
 
         self.layers.set_loop_region(layer, start, end, action.enabled)
 
@@ -1148,36 +1174,38 @@ class ActionRouter:
         if self.generator is None and not self.gateway and self.engine_router is None:
             return "generator not available"
 
-        if not self._reserve_background():
-            return self._BUSY.format(n=self.MAX_BACKGROUND_JOBS)
-        self._last_generate = action
-        self.session.mode = Mode.SUMMON
+        with self.layers.edit_lock:
+            targets = self.generation_targets(action.target)
+            if not targets:
+                return "no empty layer slots available"
+            if not self._reserve_background():
+                return self._BUSY.format(n=self.MAX_BACKGROUND_JOBS)
+            audio_epoch = self._audio_kill_epoch
+            self._last_generate = action
+            self.session.mode = Mode.SUMMON
         self._on_status(f"summon: generating \"{action.prompt}\"")
 
-        self._run_reserved(self._generate_worker, action, self._audio_kill_epoch)
+        self._run_reserved(self._generate_worker, action, audio_epoch, targets)
 
         return f"summoning: {action.prompt}"
 
-    def _generate_worker(self, action: GenerateLayerAction, audio_epoch: int) -> None:
+    def _generate_worker(
+        self, action: GenerateLayerAction, audio_epoch: int, targets: list[tuple[Layer, int]] | None = None,
+    ) -> None:
         """generate sound in a worker thread."""
         try:
             if not self.is_audio_epoch_current(audio_epoch):
                 return
 
-            if action.target in {"generated_bed", "first_empty"}:
-                target_layer = self.layers.find_empty_layer()
-            else:
-                target_layer = self.layers.get_layer(int(action.target) if action.target.isdigit() else action.target)
-            if target_layer is None:
-                self._on_status("generation failed: no empty layer slots available")
-                self.session.mode = Mode.RECORD
+            if targets is None:
+                targets = self.generation_targets(action.target)
+            if not targets:
+                self._on_status("generation failed: no available layer slots")
                 return
-
-            expected_take = target_layer.take_version
 
             engine = action.engine if action.engine != "auto" else "sfx"
             duration = self._clamp_duration(action.duration, kind="generated") or action.duration
-            provenance = {}
+            provenance = {"sample_rate": self.session.sample_rate}
             audio = self._call_engine(
                 engine,
                 action.prompt,
@@ -1189,46 +1217,45 @@ class ActionRouter:
 
             if audio is None:
                 self._on_status("generation failed")
-                self.session.mode = Mode.RECORD
                 return
 
             if not self.is_audio_epoch_current(audio_epoch):
                 self._on_status("generation discarded after kill")
-                self.session.mode = Mode.RECORD
                 return
 
-            self._before_layer_mutation("generate", target_layer)
-            assigned = self.layers.assign_generated_buffer(
-                target_layer,
-                audio,
-                prompt=action.prompt,
+            assigned = self.place_generation(
+                targets, audio, label="generate", audio_epoch=audio_epoch, prompt=action.prompt,
                 engine=provenance.get("engine", action.engine),
-                provider=provenance.get("provider", action.provider),
-                volume=action.mix_level, expected_take=expected_take,
+                provider=provenance.get("provider", action.provider), volume=action.mix_level,
             )
             if assigned is None:
                 self._on_status("destination changed during generation")
                 return
             self._generated_audio(
-                audio, action.prompt,
+                audio, action.prompt, sample_rate=provenance["sample_rate"],
                 provider=provenance.get("provider", action.provider),
                 engine=provenance.get("engine", engine),
             )
-            self.session.generated_bed_id = target_layer.slot
-            self.session.mode = Mode.RECORD
 
-            self._on_status(f"generated \"{action.prompt}\" → layer {target_layer.slot + 1}")
+            self._on_status(f"generated \"{action.prompt}\" → layer {assigned.slot + 1}")
 
         except Exception as e:
-            self.session.mode = Mode.RECORD
             logger.warning("generation failed", exc_info=True)
             self._on_status(redact_text(f"generation failed: {e}"))
+        finally:
+            if self.is_audio_epoch_current(audio_epoch) and self.session.mode == Mode.SUMMON:
+                self.session.mode = Mode.RECORD
 
-    def _handle_regenerate(self) -> str:
+    def _handle_regenerate(self, provider: str = "") -> str:
         """re-summon with the most recent generation prompt."""
         if self._last_generate is None:
             return "nothing to regenerate — no generation yet this session"
-        return self._handle_generate(self._last_generate.model_copy())
+        previous = self._last_generate
+        if provider not in ("", "auto"):
+            if previous.provider not in ("", "auto", provider):
+                return "invalid provider for previous generation"
+            previous = previous.model_copy(update={"provider": provider})
+        return self._handle_generate(previous.model_copy())
 
     def _handle_name_session(self, action: NameSessionAction) -> str:
         self.session.scene = action.name
@@ -1252,9 +1279,9 @@ class ActionRouter:
             self.session,
             self.layers,
             self.session_dir,
-            self._archive_folder.name if self._archive_folder is not None else None,
+            self.session.archive_folder.name if self.session.archive_folder is not None else None,
         )
-        self._archive_folder = folder
+        self.session.archive_folder = folder
 
         # save usage if tracker exists
         if self.usage_tracker:
@@ -1290,13 +1317,20 @@ class ActionRouter:
         self.layers.selected = 0
         self.session.layers = self.layers.layers
         self.session.selected_layer = 0
+        self.session.id = str(meta["session"])
         self.session.scene = str(meta["scene"])
         self.session.bpm = meta["bpm"]
-        self._archive_folder = None
+        self.session.archive_folder = None
         return f"opened session {folder.name} ({meta['layers']} layers)"
 
     def _handle_export(self) -> str:
-        return self._handle_save()
+        from oram.archive.session import create_session_folder
+
+        # Export a separate archive. Only Save can update the working archive.
+        folder = create_session_folder(replace(self.session), self.layers, self.session_dir)
+        if self.usage_tracker:
+            self.usage_tracker.save(folder / "usage.json")
+        return f"session exported: {folder}"
 
     def _handle_set_mode(self, action: SetModeAction) -> str:
         try:
@@ -1340,12 +1374,12 @@ class ActionRouter:
             logger.warning("history warning", exc_info=True)
             self._on_status(redact_text(f"history warning: {exc}"))
 
-    def _generated_audio(self, audio, prompt: str, *, provider: str, engine: str) -> None:
+    def _generated_audio(self, audio, prompt: str, *, sample_rate: int, provider: str, engine: str) -> None:
         """Hand newly generated audio to the host (the sound library)."""
         if self._on_generated_audio is None:
             return
         try:
-            self._on_generated_audio(audio, prompt, provider or "", engine or "")
+            self._on_generated_audio(audio, prompt, provider or "", engine or "", sample_rate=sample_rate)
         except Exception as exc:
             logger.warning("library warning", exc_info=True)
             self._on_status(redact_text(f"library warning: {exc}"))

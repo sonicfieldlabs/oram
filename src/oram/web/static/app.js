@@ -5,6 +5,8 @@
 
   // ── websocket ──
   let ws = null;
+  // The server processes commands on a socket in order, including shortcuts.
+  const commandReplies = [];
   let state = {};
   const _urlParams = new URLSearchParams(location.search);
   const _authToken = _urlParams.get('token')
@@ -21,6 +23,7 @@
     };
 
     ws.onclose = (evt) => {
+      for (const reply of commandReplies.splice(0)) reply(false);
       if (evt.code === 4001) {
         addLog('auth failed — set ?token= in URL', 'error', '✕');
         return;
@@ -32,6 +35,7 @@
     ws.onmessage = (evt) => {
       const data = JSON.parse(evt.data);
       if (data.type === 'command_result') {
+        commandReplies.shift()?.(data.status === 'ok');
         addLog(data.message, data.status === 'error' ? 'error' : 'system',
                data.status === 'error' ? '✕' : '→');
       } else if (data.type === 'listen_result' || data.type === 'generate_result') {
@@ -46,11 +50,42 @@
     };
   }
 
-  function sendCommand(text) {
+  function generationChoice() {
+    if (localStableAudioEnabled()) return { provider: 'local' };
+    const option = selectedEngineOption();
+    return { provider: option?.dataset.provider || 'auto', model: option?.value || 'auto' };
+  }
+
+  function transportEndpoint(text) {
+    const command = text.trim().toLowerCase().replace(/[.!?]+$/, '');
+    if (/^stop(?:\s+(?:it|that|the take|recording))?$/.test(command)) return '/api/stop';
+    if (/^(kill|silence|stop all)(?:\s+(?:audio|sounds?))?$/.test(command)) return '/api/silence';
+    return null;
+  }
+
+  function sendCommand(text, reply = () => {}) {
     if (!text.trim()) return;
+    const endpoint = transportEndpoint(text);
+    // A save or analysis ahead of us can occupy the socket. Never queue
+    // transport behind its acknowledgement.
+    if (endpoint) {
+      apiPost(endpoint).then(res => {
+        reply(res?.status === 'ok');
+        if (res) addLog(res.message, res.status === 'ok' ? 'system' : 'error');
+      });
+      return;
+    }
+    const payload = { text, ...generationChoice() };
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'command', text: text }));
+      ws.send(JSON.stringify({ type: 'command', ...payload }));
+      commandReplies.push(reply);
       addLog(text, 'system', '›');
+    } else {
+      // A disconnected state feed need not prevent a transport command.
+      apiPost('/api/command', payload).then(res => {
+        reply(res?.status === 'ok');
+        if (res) addLog(res.message, res.status === 'ok' ? 'system' : 'error');
+      });
     }
   }
 
@@ -203,7 +238,7 @@
   function selectedEngineOption() {
     const engineSel = document.getElementById('engine-selector');
     if (!engineSel) return null;
-    return engineSel.options[engineSel.selectedIndex] || null;
+    return engineSel.options?.[engineSel.selectedIndex] || null;
   }
 
   function selectedApiEngineReady() {
@@ -236,7 +271,7 @@
 
   function stableAudioPrompt(fallbackLayer) {
     const text = (document.getElementById('cmd-input')?.value || '').trim();
-    if (text) return text;
+    if (text && fieldValue('prompt-mode') === 'sound') return text;
     return fallbackLayer
       ? `transform layer ${fallbackLayer} into a complementary texture`
       : 'detailed experimental sound texture, no speech';
@@ -915,19 +950,72 @@
 
   // ── events ──
 
+  function syncDepthChoices() {
+    const depth = document.getElementById('sel-bit-depth');
+    const flac = document.getElementById('sel-format').value === 'flac';
+    for (const option of depth.options || []) {
+      if (option.value === '32') option.disabled = flac;
+    }
+    if (flac && depth.value === '32') depth.value = '24';
+  }
+  document.getElementById('sel-format').addEventListener('change', syncDepthChoices);
+
   // command input
   const cmdInput = document.getElementById('cmd-input');
-  cmdInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      if (localStableAudioEnabled()) {
-        const sel = (state.selected_layer || 0) + 1;
-        renderLocalStableAudio(sel, cmdInput.value.trim(), { mode: 'generate' });
-      } else {
-        sendCommand(cmdInput.value);
+  const promptMode = document.getElementById('prompt-mode');
+  const btnSubmit = document.getElementById('btn-submit-command');
+  const pendingPrompts = new Set();
+
+  function submissionKey() {
+    if (promptMode.value === 'sound') return 'sound';
+    return transportEndpoint(cmdInput.value) || 'command';
+  }
+
+  function updatePrompt() {
+    const sound = promptMode.value === 'sound';
+    const pending = pendingPrompts.has(submissionKey());
+    const choice = generationChoice();
+    document.getElementById('prompt-provider').textContent = choice.provider === 'auto' ? 'API / auto' : choice.provider;
+    cmdInput.placeholder = sound ? 'describe a sound…' : 'type a command…';
+    cmdInput.setAttribute('aria-label', sound ? 'Sound description' : 'Command');
+    btnSubmit.setAttribute('aria-label', sound ? 'Generate sound' : 'Send command');
+    btnSubmit.disabled = pending;
+    btnSubmit.textContent = pending ? '…' : '↵';
+  }
+
+  async function submitPrompt() {
+    const mode = promptMode.value;
+    const draft = cmdInput.value;
+    const text = draft.trim();
+    const key = submissionKey();
+    if (!text || pendingPrompts.has(key)) return;
+    pendingPrompts.add(key);
+    updatePrompt();
+    let ok = false;
+    try {
+      if (mode !== 'sound') {
+        ok = await new Promise(resolve => sendCommand(text, resolve));
+      } else if (localStableAudioEnabled()) {
+        ok = await renderLocalStableAudio((state.selected_layer || 0) + 1, text, { mode: 'generate' });
+      } else if (selectedApiEngineReady()) {
+        const res = await apiPost('/api/generate/text', { prompt: text, ...generationChoice() });
+        ok = res?.status === 'ok';
+        if (res) addLog(res.message || 'generation failed', ok ? 'generated' : 'error');
       }
-      cmdInput.value = '';
+      if (ok && promptMode.value === mode && cmdInput.value === draft) cmdInput.value = '';
+    } finally {
+      pendingPrompts.delete(key);
+      updatePrompt();
     }
+  }
+
+  promptMode.addEventListener('change', updatePrompt);
+  cmdInput.addEventListener('input', updatePrompt);
+  updatePrompt();
+  cmdInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) submitPrompt();
   });
+  btnSubmit.addEventListener('click', submitPrompt);
 
   // auto-mode toggle button
   const btnAutoMode = document.getElementById('btn-auto-mode');
@@ -938,7 +1026,7 @@
         const isOn = res.auto_listen;
         btnAutoMode.classList.toggle('active', isOn);
         btnAutoMode.setAttribute('aria-pressed', String(isOn));
-        addLog('auto mode: ' + (isOn ? 'on — recording will auto-generate' : 'off'), 'system', '⚙');
+        addLog('auto mode: ' + (isOn ? 'on — timed takes will generate locally' : 'off'), 'system', '⚙');
       }
     });
   }
@@ -1062,6 +1150,7 @@
       formatSel.value = data.current_format.toString();
     }
 
+    syncDepthChoices();
     addLog(`${inputDevices.length} input / ${outputDevices.length} output device(s) available`, 'system', '⚙');
   }
 
@@ -1280,6 +1369,7 @@
       target: layerNum,
       route: 'hybrid',
       engine: selectedEngine,
+      provider: generationChoice().provider,
     });
 
     if (btn) btn.classList.remove('generating');
@@ -1350,20 +1440,6 @@
     } else {
       addLog('export: ' + (res?.message || 'failed'), 'error', '✕');
     }
-  }
-
-  // submit button
-  const btnSubmit = document.getElementById('btn-submit-command');
-  if (btnSubmit) {
-    btnSubmit.addEventListener('click', () => {
-      if (localStableAudioEnabled()) {
-        const sel = (state.selected_layer || 0) + 1;
-        renderLocalStableAudio(sel, cmdInput.value.trim(), { mode: 'generate' });
-      } else {
-        sendCommand(cmdInput.value);
-      }
-      cmdInput.value = '';
-    });
   }
 
   // ── volume strips — vertical column with exponential curve ──
@@ -1978,12 +2054,14 @@
   btnUndo?.addEventListener('click', performUndo);
   btnRedo?.addEventListener('click', performRedo);
 
-  // nuke/reset all audio
-  document.getElementById('btn-kill').addEventListener('click', async () => {
-    addLog('resetting all audio…', 'error', '⊘');
-    const res = await apiPost('/api/kill');
-    if (res) addLog(res.message, 'error', '⊘');
-  });
+  async function resetSession() {
+    if (!window.confirm('Reset the session and clear all layers?')) return;
+    const res = await apiPost('/api/reset');
+    if (res) addLog(res.message, res.status === 'ok' ? 'system' : 'error', '⊘');
+  }
+
+  document.getElementById('btn-kill').addEventListener('click', () => sendCommand('kill audio'));
+  document.getElementById('btn-reset-session').addEventListener('click', resetSession);
 
   function updateMasterRecordButton(isRecording, seconds = 0) {
     const btn = document.getElementById('btn-master-rec');
@@ -2113,6 +2191,7 @@
       target: sel,
       route: 'hybrid',
       engine: selectedEngine,
+      provider: generationChoice().provider,
     });
 
     if (btn) btn.classList.remove('generating');
@@ -2660,8 +2739,7 @@
         addLog('unmuted all layers', 'system', '♪');
         break;
       case 'k':
-        apiPost('/api/kill');
-        addLog('killed all audio', 'error', '⊘');
+        sendCommand('kill audio');
         break;
       case 'g': {
         const sel = (state.selected_layer || 0) + 1;
@@ -2671,7 +2749,7 @@
       case 'l': {
         // listen: analyze the selected layer through the default route
         const sel = (state.selected_layer || 0) + 1;
-        apiPost('/api/listen', { target: sel, route: 'hybrid' });
+        apiPost('/api/listen', { target: sel, route: 'hybrid', provider: generationChoice().provider });
         addLog('listening to layer ' + sel + '…', 'listen', '👂');
         break;
       }
@@ -2719,6 +2797,7 @@
     const local = localStableAudioEnabled();
     if (stableAudioPanel) stableAudioPanel.classList.toggle('hidden', !local);
     if (engineSelector) engineSelector.disabled = local;
+    updatePrompt();
     document.body.classList.toggle('stable-audio-local', !!local);
     if (state.layers) render(state);
   }
@@ -2772,6 +2851,7 @@
       engines.forEach(engine => {
         const opt = document.createElement('option');
         opt.value = engine.id;
+        opt.dataset.provider = engine.provider;
         const needsKey = engine.requires_api_key && !engine.available;
         const avail = needsKey ? ' [key needed]' : (engine.available ? '' : ' [offline]');
         const caps = engine.capabilities.map(c => c.replace('text_to_', '').replace('audio_', '')).join(', ');
@@ -2790,6 +2870,7 @@
 
   if (engineSelector) {
     engineSelector.addEventListener('change', () => {
+      updatePrompt();
       const val = engineSelector.value;
       const opt = engineSelector.options[engineSelector.selectedIndex];
       const label = opt ? opt.textContent : val;
@@ -2824,7 +2905,8 @@
     { group: 'transport', label: 'Redo', icon: '↷', shortcut: '⇧⌘Z', action: () => performRedo() },
     { group: 'transport', label: 'Master Record Start/Stop', icon: '●', action: () => { if (state.master_recording) stopMasterRecording(); else startMasterRecording(); } },
     { group: 'transport', label: 'Overdub', icon: '⊕', shortcut: 'o', action: () => sendCommand('overdub') },
-    { group: 'transport', label: 'Kill All Sound', icon: '⊘', shortcut: 'k', action: () => { apiPost('/api/kill'); addLog('killed all audio', 'error', '⊘'); } },
+    { group: 'transport', label: 'Silence audio', icon: '⊘', shortcut: 'k', action: () => sendCommand('kill audio') },
+    { group: 'transport', label: 'Reset session…', icon: '↺', action: resetSession },
     // layers
     { group: 'layers', label: 'Select Layer 1', icon: 'L1', shortcut: '1', action: () => sendCommand('select layer 1') },
     { group: 'layers', label: 'Select Layer 2', icon: 'L2', shortcut: '2', action: () => sendCommand('select layer 2') },
@@ -2854,7 +2936,7 @@
     { group: 'dsp', label: 'Widen', icon: '↔', action: () => sendCommand('make it wider') },
     { group: 'dsp', label: 'Stretch Breathe', icon: '≈', action: () => sendCommand('stretch until it breathes') },
     // agent
-    { group: 'agent', label: 'Listen (Analyze Layer)', icon: '👂', shortcut: 'l', action: () => { const sel = (state.selected_layer || 0) + 1; apiPost('/api/listen', { target: sel, route: 'hybrid' }); } },
+    { group: 'agent', label: 'Listen (Analyze Layer)', icon: '👂', shortcut: 'l', action: () => { const sel = (state.selected_layer || 0) + 1; apiPost('/api/listen', { target: sel, route: 'hybrid', provider: generationChoice().provider }); } },
     { group: 'agent', label: 'Toggle Auto Mode', icon: '⚙', shortcut: '⇧A', action: () => { const autoBtn = document.getElementById('btn-auto-mode'); if (autoBtn) autoBtn.click(); } },
     { group: 'agent', label: 'Auto-Generate', icon: '✦', shortcut: 'g', action: () => { const sel = (state.selected_layer || 0) + 1; autoGenerate(sel); } },
     { group: 'agent', label: 'Summon (Listen + Generate)', icon: '✦', action: () => { document.getElementById('btn-summon')?.click(); } },

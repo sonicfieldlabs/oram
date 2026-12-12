@@ -34,7 +34,7 @@ COALESCE_SECONDS = 1.5
 
 # fields restored specially (or not at all) rather than copied verbatim
 _RUNTIME_FIELDS = frozenset({"take_version", "waveform_revision"})
-_SESSION_FIELDS = ("mode", "selected_layer", "listening", "auto_listen", "input_mode", "bpm", "generated_bed_id")
+_SESSION_FIELDS = ("id", "scene", "archive_folder", "mode", "selected_layer", "listening", "auto_listen", "input_mode", "bpm", "generated_bed_id")
 
 
 def snapshot_layer(layer: Layer) -> dict[str, Any]:
@@ -82,6 +82,10 @@ def restore_layer(layer: Layer, snapshot: dict[str, Any]) -> None:
                 value = list(value)
             setattr(layer, name, value)
         layer.playhead = min(int(layer.playhead), max(0, layer.length_samples - 1))
+        layer._phase = float(layer.playhead)
+        layer._clock = None
+        layer._swap_fade = None
+        layer._aa_cache = None
         layer.waveform_revision = max(previous_revision + 1, int(snapshot.get("waveform_revision", 0)) + 1)
     if layer.is_empty:
         layer.waveform_data = [0.0] * 64
@@ -121,6 +125,10 @@ class _Step:
         self.keep = True
 
 
+class HistoryBusy(RuntimeError):
+    """A restore would disturb active capture. Leave both stacks intact."""
+
+
 class SessionHistory:
     """Bounded undo/redo of session and layer snapshots."""
 
@@ -133,6 +141,7 @@ class SessionHistory:
         max_bytes: int = DEFAULT_HISTORY_BYTES,
         mutate_lock: threading.RLock | None = None,
         before_session_restore: Callable[[], Any] | None = None,
+        capture_active: Callable[[], bool] | None = None,
     ):
         self.session = session
         self.layers = layer_manager
@@ -141,9 +150,11 @@ class SessionHistory:
         # serialises restores with slot reservation in the callers
         self.mutate_lock = mutate_lock or threading.RLock()
         self._before_session_restore = before_session_restore
+        self._capture_active = capture_active
         self._lock = threading.Lock()
         self._undo: list[HistoryEntry] = []
         self._redo: list[HistoryEntry] = []
+        self._pending_take: HistoryEntry | None = None
 
     # ── inspection ──
 
@@ -158,7 +169,9 @@ class SessionHistory:
     @property
     def undo_label(self) -> str:
         with self._lock:
-            return self._undo[-1].label if self._undo else ""
+            if self._undo:
+                return self._undo[-1].label
+            return self._pending_take.label if self._pending_take else ""
 
     @property
     def redo_label(self) -> str:
@@ -174,10 +187,23 @@ class SessionHistory:
 
     def clear(self) -> None:
         with self._lock:
+            self._pending_take = None
             self._undo.clear()
             self._redo.clear()
 
     # ── recording ──
+
+    def begin_take(self, label: str, layer: Layer) -> None:
+        """Remember the pre-take layer without consuming redo or exposing an undo."""
+        entry = self._capture(label, [layer.slot])
+        with self._lock:
+            self._pending_take = entry
+
+    def finish_take(self, committed: bool) -> None:
+        with self._lock:
+            entry, self._pending_take = self._pending_take, None
+        if committed and entry is not None:
+            self._push(entry)
 
     def push_session(self, label: str) -> None:
         """Record every layer before a change that may touch several."""
@@ -244,8 +270,15 @@ class SessionHistory:
         with self.mutate_lock:
             with self._lock:
                 if not source:
+                    if self._pending_take and source is self._undo:
+                        raise HistoryBusy("busy: finish recording before undoing this take")
                     return None
-                entry = source.pop()
+                entry = source[-1]
+                if (entry.whole_session and self._capture_active and self._capture_active()) or any(
+                    self.layers.layers[slot].state == LayerState.RECORDING for slot in entry.layers
+                ):
+                    raise HistoryBusy("busy: finish recording before restoring this edit")
+                source.pop()
             inverse = self._capture(entry.label, entry.layers.keys(), whole_session=entry.whole_session)
             self._restore(entry)
             with self._lock:
@@ -267,7 +300,7 @@ class SessionHistory:
         return HistoryEntry(
             label=label,
             selected=int(self.layers.selected),
-            session={name: getattr(self.session, name) for name in _SESSION_FIELDS},
+            session={name: getattr(self.session, name) for name in _SESSION_FIELDS} if whole_session else {},
             layers={slot: snapshot_layer(layers[slot]) for slot in slots if 0 <= slot < len(layers)},
             whole_session=whole_session,
             coalesce=coalesce,
@@ -280,7 +313,12 @@ class SessionHistory:
             except Exception:  # never block the undo itself
                 logger.warning("pre-restore hook failed", exc_info=True)
         for slot, snapshot in entry.layers.items():
-            restore_layer(self.layers.layers[slot], snapshot)
+            layer = self.layers.layers[slot]
+            restore_layer(layer, snapshot)
+            if layer.is_empty:
+                layer.sample_rate = self.layers.sample_rate
+        if not entry.whole_session:
+            return
         self.layers.selected = max(0, min(len(self.layers.layers) - 1, entry.selected))
         self.session.layers = self.layers.layers
         for name, value in entry.session.items():

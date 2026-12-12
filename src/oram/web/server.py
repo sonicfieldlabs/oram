@@ -56,7 +56,7 @@ _NOT_READY = {"status": "error", "error": "not initialized", "message": "not ini
 def _respond(payload: dict[str, Any], *, error_status: int = 400):
     """Map a runtime result to an HTTP response."""
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=error_status)
+        return JSONResponse(payload, status_code=409 if payload.get("error") == "busy" else error_status)
     return payload
 
 
@@ -275,6 +275,8 @@ async def dashboard(request: Request):
 
 
 class CommandRequest(BaseModel):
+    provider: str = ""
+    model: str = "auto"
     text: str
 
 
@@ -285,7 +287,7 @@ async def send_command(req: CommandRequest):
         return _not_ready()
     # a prompt may resolve to DSP or generation: keep it off the event loop
     # so the state broadcast keeps running
-    return await asyncio.to_thread(_runtime.command, req.text)
+    return await asyncio.to_thread(_runtime.command, **req.model_dump())
 
 
 @app.get("/api/state")
@@ -388,11 +390,19 @@ async def engine_health():
 # ── listening and generation ──
 
 class ListenRequest(BaseModel):
+    provider: str = ""
     target: int | str = "selected"
     route: str = "hybrid"
 
 
+class SoundRequest(BaseModel):
+    prompt: str
+    provider: str = "auto"
+    model: str = "auto"
+
+
 class GenerateRequest(BaseModel):
+    provider: str = ""
     target: int | str = "selected"
     route: str = "hybrid"
     engine: str = "auto"
@@ -417,7 +427,14 @@ async def _route(action, raw_text: str) -> dict[str, Any]:
 async def listen_to_layer(req: ListenRequest):
     if _runtime is None:
         return _not_ready()
-    return await _route(ListenAction(target=req.target, route=req.route), f"api:listen {req.route}")
+    return await _route(ListenAction(**req.model_dump()), f"api:listen {req.route}")
+
+
+@app.post("/api/generate/text")
+async def generate_sound(req: SoundRequest):
+    if _runtime is None:
+        return _not_ready()
+    return _respond(await asyncio.to_thread(_runtime.generate, **req.model_dump(), require_layer=True))
 
 
 @app.post("/api/generate")
@@ -598,10 +615,14 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
         return
     kind = msg.get("type")
     if kind == "command" and msg.get("text"):
-        result = await asyncio.to_thread(runtime.command, str(msg["text"]))
+        result = await asyncio.to_thread(
+            runtime.command, str(msg["text"]), str(msg.get("provider", "")), str(msg.get("model", "auto")),
+        )
         await ws.send_text(json.dumps({"type": "command_result", **result}))
     elif kind == "listen":
-        action = ListenAction(target=msg.get("target", "selected"), route=msg.get("route", "hybrid"))
+        action = ListenAction(
+            target=msg.get("target", "selected"), route=msg.get("route", "hybrid"), provider=str(msg.get("provider", "")),
+        )
         message = await asyncio.to_thread(runtime.route, action, "ws:listen")
         await ws.send_text(json.dumps({"type": "listen_result", "message": message}))
     elif kind == "generate":
@@ -610,6 +631,7 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
             target=msg.get("target", "selected"),
             route=msg.get("route", "hybrid"),
             engine=msg.get("engine", "auto"),
+            provider=str(msg.get("provider", "")),
         )
         await ws.send_text(json.dumps({"type": "generate_result", "message": result["message"]}))
     elif kind == "set_input_mode" and msg.get("mode") in ("prompt", "audio"):
@@ -678,8 +700,7 @@ class RecordRequest(BaseModel):
 async def start_recording(req: RecordRequest):
     """start recording from the input into a layer.
 
-    when the take ends and auto-listen is on, ORAM listens to it, compiles a
-    prompt and generates a new layer from it.
+    Timed completion can trigger local Auto Listen. Manual Stop never does.
     """
     if _runtime is None:
         return _not_ready()
@@ -690,15 +711,23 @@ async def start_recording(req: RecordRequest):
 async def stop_recording():
     if _runtime is None:
         return _not_ready()
-    return _runtime.record_stop()
+    return await asyncio.to_thread(_runtime.record_stop)
 
 
-@app.post("/api/kill")
-async def kill_all():
-    """Nuke/reset all audio and return the dashboard to startup audio state."""
+@app.post("/api/silence")
+async def silence():
     if _runtime is None:
         return _not_ready()
-    return await asyncio.to_thread(_runtime.reset)
+    return await asyncio.to_thread(_runtime.command, "kill audio")
+
+
+@app.post("/api/kill", deprecated=True)
+@app.post("/api/reset")
+async def reset_session():
+    """Reset the session. The old kill path remains for existing clients."""
+    if _runtime is None:
+        return _not_ready()
+    return _respond(await asyncio.to_thread(_runtime.reset))
 
 
 @app.post("/api/auto-listen")

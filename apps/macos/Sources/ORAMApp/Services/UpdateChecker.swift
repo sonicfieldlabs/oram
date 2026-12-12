@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import Foundation
 
 struct ORAMReleaseInfo: Equatable, Sendable {
@@ -136,47 +135,15 @@ final class ORAMUpdateChecker: ObservableObject {
         defer { isDownloading = false }
 
         do {
-            let (tmpURL, _) = try await URLSession.shared.download(from: url)
-            let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            let dest = downloads.appendingPathComponent(name)
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: tmpURL, to: dest)
-
-            // fail closed: a download is only kept when SHA256SUMS lists it
-            // and the digest matches
-            do {
-                guard let sumsURL = rel.sha256URL else {
-                    throw Self.verificationError("the release has no SHA256SUMS file")
-                }
-                let (sumsData, sumsResponse) = try await URLSession.shared.data(from: sumsURL)
-                if let http = sumsResponse as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    throw Self.verificationError("SHA256SUMS could not be downloaded (HTTP \(http.statusCode))")
-                }
-                guard let sumsText = String(data: sumsData, encoding: .utf8),
-                      let expected = Self.extractExpectedSHA256(for: name, from: sumsText) else {
-                    throw Self.verificationError("SHA256SUMS does not list \(name)")
-                }
-                let fileData = try Data(contentsOf: dest)
-                let actual = SHA256.hash(data: fileData).map { String(format: "%02x", $0) }.joined()
-                guard actual.lowercased() == expected.lowercased() else {
-                    throw Self.verificationError("SHA-256 mismatch for \(name)")
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: dest)
-                throw error
-            }
-            statusMessage = "Verified & saved to Downloads/\(name)"
+            let downloads = try FileManager.default.url(
+                for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+            )
+            let dest = try await VerifiedDownload.save(name: name, from: url, manifestURL: rel.sha256URL, in: downloads)
+            statusMessage = "Verified & saved to Downloads/\(dest.lastPathComponent)"
             NSWorkspace.shared.activateFileViewerSelecting([dest])
         } catch {
             statusMessage = "Download failed: \(error.localizedDescription)"
         }
-    }
-
-    private static func verificationError(_ reason: String) -> NSError {
-        NSError(domain: "ORAMUpdater", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "Could not verify the download: \(reason). It was not kept."
-        ])
     }
 
     /// The Mac's hardware architecture ("arm64" or "x86_64"), reporting Apple
@@ -200,18 +167,5 @@ final class ORAMUpdateChecker: ObservableObject {
         }
         return names.first(where: { $0.hasSuffix(".app.zip") && runs($0) })
             ?? names.first(where: { $0.hasSuffix(".dmg") && runs($0) })
-    }
-
-    static func extractExpectedSHA256(for fileName: String, from manifest: String) -> String? {
-        for line in manifest.split(whereSeparator: \.isNewline) {
-            let parts = line.split(whereSeparator: \.isWhitespace)
-            if parts.count >= 2 {
-                let candidate = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
-                if URL(fileURLWithPath: candidate).lastPathComponent == fileName {
-                    return String(parts[0])
-                }
-            }
-        }
-        return nil
     }
 }

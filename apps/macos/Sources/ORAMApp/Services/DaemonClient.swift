@@ -112,8 +112,8 @@ final class DaemonClient {
         try await get("/waveform/\(target)?points=\(points)")
     }
 
-    func sendCommand(_ text: String) async throws {
-        let payload = ["text": text]
+    func sendCommand(_ text: String, provider: String, model: String) async throws {
+        let payload = ["text": text, "provider": provider, "model": model]
         try await action("/command", payload: payload)
     }
 
@@ -198,8 +198,8 @@ final class DaemonClient {
         try await action("/layer/pan", payload: payload)
     }
 
-    func killAll() async throws {
-        try await action("/kill", payload: EmptyPayload())
+    func resetSession() async throws {
+        try await action("/reset", payload: EmptyPayload())
     }
 
     func setInputMode(_ mode: String) async throws {

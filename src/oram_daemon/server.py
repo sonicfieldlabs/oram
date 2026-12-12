@@ -45,6 +45,8 @@ def package_version() -> str:
 
 
 class CommandRequest(BaseModel):
+    provider: str = ""
+    model: str = "auto"
     text: str = Field(min_length=1)
 
 
@@ -376,7 +378,7 @@ class LocalOramService(OramRuntime):
 
 def _ok_or_400(payload: dict[str, Any]):
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=400)
+        return JSONResponse(payload, status_code=409 if payload.get("error") == "busy" else 400)
     return payload
 
 
@@ -444,7 +446,7 @@ def create_app(
     @app.post("/command")
     async def command(req: CommandRequest):
         # a text prompt can resolve to generation/DSP — never on the loop
-        return await asyncio.to_thread(service.command, req.text)
+        return await asyncio.to_thread(service.command, **req.model_dump())
 
     @app.post("/actions/parse")
     async def parse_action(req: ParseActionRequest):
@@ -601,9 +603,14 @@ def create_app(
     async def open_session(req: OpenSessionRequest):
         return _ok_or_400(await asyncio.to_thread(service.open_session, req.name))
 
-    @app.post("/kill")
-    async def kill_all():
-        return await asyncio.to_thread(service.reset)
+    @app.post("/silence")
+    async def silence():
+        return await asyncio.to_thread(service.command, "kill audio")
+
+    @app.post("/kill", deprecated=True)
+    @app.post("/reset")
+    async def reset_session():
+        return _ok_or_400(await asyncio.to_thread(service.reset))
 
     @app.post("/undo")
     async def undo():
@@ -633,9 +640,9 @@ def create_app(
     @app.post("/settings")
     async def settings(req: SettingsRequest):
         # may stop/start the hardware stream — keep it off the loop
-        return await asyncio.to_thread(
+        return _ok_or_400(await asyncio.to_thread(
             service.update_settings, fields_set=req.model_fields_set, **req.model_dump(),
-        )
+        ))
 
     @app.post("/export")
     async def export(req: ExportRequest):

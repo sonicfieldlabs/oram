@@ -31,34 +31,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from oram.types import LoopLayer
+from oram.audio.transport import PHASE_EPSILON, Playback, playback_transport
+from oram.types import LayerMode, LoopLayer
 
 # limiter release time constant (seconds): the gain recovers ~63% of the way
 # back to unity per LIMITER_RELEASE_SECONDS of below-threshold audio
 LIMITER_RELEASE_SECONDS = 0.15
-
-
-def antialias_key(speed: float) -> float | None:
-    """quantized speed used to key band-limited playback copies.
-
-    rounded up, so the copy is always filtered for at least the speed used.
-    None means no band-limiting is needed (speed at or below unity).
-    """
-    if speed <= 1.0 + 1e-3:
-        return None
-    return math.ceil(speed * 20.0) / 20.0
-
-
-def playback_source(layer: LoopLayer, buf: np.ndarray, speed: float) -> np.ndarray:
-    """the buffer the mixer should read for *speed*: the band-limited copy
-    when one has been built for this exact buffer and speed, else *buf*."""
-    key = antialias_key(speed)
-    if key is None:
-        return buf
-    cache = getattr(layer, "_aa_cache", None)
-    if cache is not None and cache[0] is buf and cache[1] == key:
-        return cache[2]
-    return buf
 
 
 @dataclass
@@ -76,7 +54,7 @@ class MixerWorkspace:
     scratch_next2: np.ndarray  # (max_block, channels), float32 — p3
     poly_a: np.ndarray   # (max_block, channels), float32 — cubic temp
     poly_b: np.ndarray   # (max_block, channels), float32 — cubic temp
-    frame_offsets: np.ndarray  # (max_block,), float32
+    frame_offsets: np.ndarray  # (max_block,), float64
     positions: np.ndarray  # (max_block,), float64 — block-relative read positions
     fractions: np.ndarray  # (max_block,), float64 — floor of positions / fade temp
     interp: np.ndarray  # (max_block,), float32 — Catmull-Rom fraction t
@@ -102,7 +80,7 @@ class MixerWorkspace:
             scratch_next2=_f2(),
             poly_a=_f2(),
             poly_b=_f2(),
-            frame_offsets=np.arange(max_block, dtype=np.float32),
+            frame_offsets=np.arange(max_block, dtype=np.float64),
             positions=np.zeros(max_block, dtype=np.float64),
             fractions=np.zeros(max_block, dtype=np.float64),
             interp=np.zeros(max_block, dtype=np.float32),
@@ -122,23 +100,6 @@ class Mixer:
         self.channels = channels
         self._limiter_threshold = 0.95
         self._limiter_gain = 1.0  # smoothed gain state across blocks
-
-    # --- fractional playhead helpers ---
-
-    @staticmethod
-    def _effective_position(layer: LoopLayer) -> float:
-        """current playback position as a float, resyncing after external
-        playhead writes (assign/clear/silence set playhead directly)."""
-        phase = float(getattr(layer, "_phase", 0.0))
-        if int(phase) != int(layer.playhead):
-            phase = float(layer.playhead)
-            layer._phase = phase
-        return phase
-
-    @staticmethod
-    def _store_position(layer: LoopLayer, position: float) -> None:
-        layer._phase = float(position)
-        layer.playhead = int(position)
 
     def mix_block(
         self,
@@ -259,160 +220,48 @@ class Mixer:
         workspace: MixerWorkspace | None = None,
     ) -> tuple[np.ndarray, float, float] | None:
         if layer.is_empty:
-            self._store_position(layer, 0.0)
+            layer.playhead, layer._phase, layer._clock = 0, 0.0, None
             return None
+        playback = playback_transport(layer)
         if (any_solo and not layer.solo) or (not any_solo and layer.muted):
             layer._swap_fade = None
-            self.advance_playhead(layer, block_size)
+            playback.advance(layer, block_size)
             return None
 
-        block = self._pull_block(layer, block_size, workspace=workspace)
+        block = self._pull_block(layer, block_size, workspace, playback)
         self._apply_swap_fade(layer, block)
-        volume = float(layer.volume)
-        pan = float(layer.pan)
-        self.advance_playhead(layer, block_size)
-        return block, volume, pan
+        playback.advance(layer, block_size)
+        return block, float(layer.volume), float(layer.pan)
 
     def _pull_block(
         self,
         layer: LoopLayer,
         block_size: int,
         workspace: MixerWorkspace | None = None,
+        playback: Playback | None = None,
     ) -> np.ndarray:
-        """pull a block from a layer, wrapping around the loop boundary."""
-        buf = layer.buffer
-        length = buf.shape[0]
-        if length == 0:
+        """Read without advancing. Preview and callback use the same interpolation."""
+        if layer.is_empty:
             return np.zeros((block_size, self.channels), dtype=np.float32)
 
-        layer_mode = getattr(layer.layer_mode, "value", layer.layer_mode)
-        if layer_mode == "looper" and layer.looper.enabled:
-            return self._pull_looper_block(layer, block_size, workspace=workspace)
-        if layer_mode == "sampler":
-            return self._pull_sampler_block(layer, block_size, workspace=workspace)
-
-        pos = self._effective_position(layer) % length
-        speed = max(0.01, float(getattr(layer, "speed", 1.0) or 1.0))
-        buf = playback_source(layer, buf, speed)
-        if workspace is not None:
-            return self._resample_region_into(
-                buf,
-                start=0,
-                end=length,
-                phase=float(pos),
-                speed=speed,
-                block_size=block_size,
-                reverse=bool(getattr(layer, "reverse", False)),
-                workspace=workspace,
-                out=workspace.scratch[:block_size],
-            )
-
-        steps = pos + np.arange(block_size, dtype=np.float64) * speed
-        if getattr(layer, "reverse", False):
-            indices = length - 1 - (steps.astype(np.int64) % length)
-        else:
-            indices = steps.astype(np.int64) % length
-        return buf[indices]
-
-    def _pull_sampler_block(
-        self,
-        layer: LoopLayer,
-        block_size: int,
-        workspace: MixerWorkspace | None = None,
-    ) -> np.ndarray:
-        """pull a block using sampler start/end/reverse/transpose parameters."""
+        playback = playback or playback_transport(layer)
+        phase, start, end, speed, reverse = playback
         buf = layer.buffer
-        length = buf.shape[0]
-        start = max(0, int(layer.sampler.start_point))
-        end = int(layer.sampler.end_point) if layer.sampler.end_point > 0 else length
-        end = min(max(start + 1, end), length)
-        region_len = end - start
-        if region_len <= 0:
-            return np.zeros((block_size, self.channels), dtype=np.float32)
+        cache = layer._aa_cache
+        if cache is not None and cache.matches(layer, playback):
+            buf = cache.audio
+            start, end = 0, len(buf)
 
-        pitch_ratio = 2.0 ** ((layer.sampler.transpose + layer.sampler.fine_tune / 100.0) / 12.0)
-        buf = playback_source(layer, buf, pitch_ratio)
-        phase = max(0.0, self._effective_position(layer) - start)
-        if workspace is not None:
-            return self._resample_region_into(
-                buf,
-                start=start,
-                end=end,
-                phase=phase,
-                speed=pitch_ratio,
-                block_size=block_size,
-                reverse=bool(layer.sampler.reverse),
-                workspace=workspace,
-                out=workspace.scratch[:block_size],
-            )
-
-        steps = phase + np.arange(block_size, dtype=np.float64) * pitch_ratio
-        if layer.sampler.reverse:
-            indices = end - 1 - (steps.astype(np.int64) % region_len)
-        else:
-            indices = start + (steps.astype(np.int64) % region_len)
-        return buf[indices]
-
-    def _pull_looper_block(
-        self,
-        layer: LoopLayer,
-        block_size: int,
-        workspace: MixerWorkspace | None = None,
-    ) -> np.ndarray:
-        """pull a block using the layer's looper region and speed flags."""
-        buf = layer.buffer
-        length = buf.shape[0]
-        start = max(0, int(layer.looper.start_offset))
-        end = int(layer.looper.end_offset) if layer.looper.end_offset > 0 else length
-        end = min(max(start + 1, end), length)
-        loop_len = end - start
-        if loop_len <= 0:
-            return np.zeros((block_size, self.channels), dtype=np.float32)
-
-        speed = max(0.01, float(getattr(layer, "speed", 1.0) or 1.0))
-        if layer.looper.half_speed:
-            speed *= 0.5
-        elif layer.looper.double_speed:
-            speed *= 2.0
-
-        buf = playback_source(layer, buf, speed)
-        phase = max(0.0, self._effective_position(layer) - start)
-        if workspace is not None:
-            block = self._resample_region_into(
-                buf,
-                start=start,
-                end=end,
-                phase=phase,
-                speed=speed,
-                block_size=block_size,
-                reverse=bool(layer.looper.reverse),
-                workspace=workspace,
-                out=workspace.scratch[:block_size],
-            )
-            positions = workspace.positions[:block_size]
-            self._apply_loop_fades_inplace(
-                block,
-                positions,
-                loop_len,
-                layer.looper.fade_in_samples,
-                layer.looper.fade_out_samples,
-                workspace=workspace,
-            )
-            return block
-
-        steps = phase + np.arange(block_size, dtype=np.float64) * speed
-        if layer.looper.reverse:
-            indices = end - 1 - (steps.astype(np.int64) % loop_len)
-        else:
-            indices = start + (steps.astype(np.int64) % loop_len)
-        block = buf[indices].copy()
-        self._apply_loop_fades_inplace(
-            block,
-            steps,
-            loop_len,
-            layer.looper.fade_in_samples,
-            layer.looper.fade_out_samples,
+        if workspace is None:
+            workspace = MixerWorkspace.create(block_size, channels=buf.shape[1])
+        block = self._resample_region_into(
+            buf, start=start, end=end, phase=phase, speed=speed, block_size=block_size,
+            reverse=reverse, workspace=workspace, out=workspace.scratch[:block_size],
         )
+        if layer.layer_mode == LayerMode.LOOPER and layer.looper.enabled:
+            self._apply_loop_fades_inplace(
+                block, end - start, layer.looper.fade_in_samples, layer.looper.fade_out_samples, workspace,
+            )
         return block
 
     def _resample_region_into(
@@ -520,8 +369,7 @@ class Mixer:
 
         # raw region positions (phase + i·speed) for the loop-fade pass; only
         # their value modulo the region matters, so keep them small
-        np.multiply(offsets, speed, out=positions)
-        positions += (base % region_len) + frac_phase
+        positions += base % region_len
         return out
 
     @staticmethod
@@ -543,104 +391,45 @@ class Mixer:
     @staticmethod
     def _apply_loop_fades_inplace(
         block: np.ndarray,
-        positions: np.ndarray,
         loop_len: int,
         fade_in_samples: int,
         fade_out_samples: int,
-        workspace: MixerWorkspace | None = None,
+        workspace: MixerWorkspace,
     ) -> None:
-        """apply non-destructive edge fades to a pulled looper block."""
-        if loop_len <= 1:
+        """Both endpoint samples reach zero, in playback order even in reverse."""
+        if loop_len <= 1 or not (fade_in_samples or fade_out_samples):
             return
         fade_in = max(0, min(int(fade_in_samples), loop_len - 1))
         fade_out = max(0, min(int(fade_out_samples), loop_len - 1))
-        if fade_in == 0 and fade_out == 0:
-            return
-
-        if workspace is not None:
-            pos = workspace.positions[:block.shape[0]]
-            gain = workspace.gains[:block.shape[0]]
-            fade = workspace.fractions[:block.shape[0]]  # float64 scratch
-            np.remainder(positions, loop_len, out=pos)
-            gain[:] = 1.0
-            if fade_in > 0:
-                np.divide(pos, float(fade_in), out=fade)
-                np.clip(fade, 0.0, 1.0, out=fade)
-                np.minimum(gain, fade, out=gain)
-            if fade_out > 0:
-                np.subtract(float(loop_len), pos, out=fade)
-                np.divide(fade, float(fade_out), out=fade)
-                np.clip(fade, 0.0, 1.0, out=fade)
-                np.minimum(gain, fade, out=gain)
-        else:
-            pos = np.mod(positions, loop_len).astype(np.float32, copy=False)
-            gain = np.ones(block.shape[0], dtype=np.float32)
-            if fade_in > 0:
-                gain = np.minimum(gain, np.clip(pos / float(fade_in), 0.0, 1.0))
-            if fade_out > 0:
-                remaining = loop_len - pos
-                gain = np.minimum(gain, np.clip(remaining / float(fade_out), 0.0, 1.0))
-        if block.ndim == 1:
-            block *= gain
-        else:
-            block *= gain[:, np.newaxis]
+        pos = workspace.positions[:len(block)]
+        gain = workspace.gains[:len(block)]
+        fade = workspace.fractions[:len(block)]
+        # Include near-exact wraps in the next cycle, as Playback.advance
+        # does at a block boundary. Keep exact zeroes exact on every lap.
+        np.add(pos, PHASE_EPSILON, out=fade)
+        np.divide(fade, loop_len, out=fade)
+        np.floor(fade, out=fade)
+        fade *= loop_len
+        pos -= fade
+        np.maximum(pos, 0.0, out=pos)
+        gain[:] = 1.0
+        if fade_in:
+            np.divide(pos, float(fade_in), out=fade)
+            np.minimum(gain, fade, out=gain)
+        if fade_out:
+            np.subtract(float(loop_len - 1), pos, out=fade)
+            np.maximum(fade, 0.0, out=fade)
+            np.divide(fade, float(fade_out), out=fade)
+            np.minimum(gain, fade, out=gain)
+        block *= gain[:, np.newaxis]
 
     def advance_playhead(self, layer: LoopLayer, frames: int) -> None:
-        """advance one layer's playhead according to its mode.
-
-        positions accumulate fractionally in layer._phase; layer.playhead
-        stays the public integer view.
-        """
-        if layer.is_empty:
-            self._store_position(layer, 0.0)
-            return
-        length = layer.length_samples
-        if length <= 0:
-            self._store_position(layer, 0.0)
-            return
-        position = self._effective_position(layer)
-        layer_mode = getattr(layer.layer_mode, "value", layer.layer_mode)
-        if layer_mode == "looper" and layer.looper.enabled:
-            start = max(0, int(layer.looper.start_offset))
-            end = int(layer.looper.end_offset) if layer.looper.end_offset > 0 else length
-            end = min(max(start + 1, end), length)
-            loop_len = end - start
-            if loop_len <= 0:
-                self._store_position(layer, 0.0)
-                return
-            speed = max(0.01, float(getattr(layer, "speed", 1.0) or 1.0))
-            if layer.looper.half_speed:
-                speed *= 0.5
-            elif layer.looper.double_speed:
-                speed *= 2.0
-            self._store_position(layer, start + ((position - start + frames * speed) % loop_len))
-            return
-        if layer_mode == "sampler":
-            start = max(0, int(layer.sampler.start_point))
-            end = int(layer.sampler.end_point) if layer.sampler.end_point > 0 else length
-            end = min(max(start + 1, end), length)
-            region_len = end - start
-            if region_len <= 0:
-                self._store_position(layer, 0.0)
-                return
-            pitch_ratio = 2.0 ** ((layer.sampler.transpose + layer.sampler.fine_tune / 100.0) / 12.0)
-            self._store_position(layer, start + ((position - start + frames * pitch_ratio) % region_len))
-            return
-        speed = max(0.01, float(getattr(layer, "speed", 1.0) or 1.0))
-        self._store_position(layer, (position + frames * speed) % length)
+        playback_transport(layer).advance(layer, frames)
 
     def advance_playheads(self, layers: list[LoopLayer], frames: int) -> None:
-        """advance all sounding layer playheads."""
-        any_solo = any(l.solo and not l.is_empty for l in layers)
+        """Keep muted and non-solo clocks running as in the live mixer."""
         for layer in layers:
-            if layer.is_empty:
-                continue
-            if any_solo:
-                # when solo is active, advance solo'd layers regardless of mute
-                if layer.solo:
-                    self.advance_playhead(layer, frames)
-            elif not layer.muted:
-                self.advance_playhead(layer, frames)
+            self.advance_playhead(layer, frames)
 
     # --- in-place operations (no allocations) ---
 

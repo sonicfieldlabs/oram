@@ -202,12 +202,15 @@ engines are used only when asked for by name. Engines:
 | `stable-audio-25` | Stable Audio 2.5 via fal | `FAL_KEY` |
 | `elevenlabs-sfx`, `elevenlabs-music`, `elevenlabs-tts`, … | ElevenLabs | `ELEVENLABS_API_KEY` |
 
-`auto` picks among the available engines by intent. An engine you name is
-never replaced by another one: if it is unavailable the request fails.
+API / auto can send prompts and source audio to a configured cloud provider.
+Local keeps generation on the configured local service. Auto Listen uses Local
+when a timed take ends, even in API mode. Manual Stop simply finishes the take.
+If an explicit engine is unavailable or conflicts with the selected provider,
+the request fails without switching providers.
 
 Prompt types: `generate [prompt]`, `generate bed [prompt]` and
 `generate texture [prompt]` (looping texture), `generate hit [prompt]` (a short
-one-shot), `regenerate`.
+clip that currently loops on playback), `regenerate`.
 
 ### Session Archive (Trace of a State)
 
@@ -423,9 +426,19 @@ fx open DSP transforms (grouped: motion / tone / space / character)
 ✦  summon — listen to what's sounding and generate a new layer
 ●  record the master bus to a timed WAV
 ◉  export mix — bounce all layers to a WAV
-⊘  nuke/reset — stop all audio and clear every layer (undoable)
+⊘  silence playback and retain takes
 +  add layer
 ```
+
+The dashboard and macOS app open in **Command** mode. Type `stop` to finish a
+take or `generate from layer 1` to use a source. Choose **Sound** for a literal
+description such as “stop motion rain”. **Silence** mutes every layer and keeps
+audio already captured. **Reset session** in Settings asks for confirmation,
+clears the layers and can be undone. Finish active recordings before resetting.
+
+Layer exports support WAV and AIFF at 16, 24 or 32 bits, and FLAC at 16 or 24
+bits. Repeated exports receive numbered filenames. Session archives use 24-bit
+WAV and live master recordings use 32-bit floating-point WAV.
 
 The `fx` panel now offers the full effect set as one-click chips: reverse,
 slower, faster, stretch, stutter, darker, thinner, pitch up/down, reverb,
@@ -445,7 +458,7 @@ Keyboard shortcuts in the dashboard:
 1-4       select layer
 r         record
 o         overdub
-k         nuke/reset all audio
+k         silence playback and retain takes
 g         generate
 l         listen (analyze selected layer)
 ⇧A        toggle auto mode

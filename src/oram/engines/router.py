@@ -97,6 +97,8 @@ class EngineRouter:
         # 1. explicit engine override
         if request.engine_id:
             adapter = self._registry.get(request.engine_id)
+            if adapter and request.provider and adapter.spec.provider != request.provider:
+                raise EngineUnavailableError(f"requested engine {request.engine_id} conflicts with provider")
             if adapter and adapter.is_available():
                 return RoutingDecision(
                     engine_id=request.engine_id,
@@ -124,15 +126,21 @@ class EngineRouter:
         """
         if decision is None:
             decision = self.route(request)
-        self._record_decision(decision)
-
+        if request.engine_id and decision.engine_id != request.engine_id:
+            raise EngineUnavailableError("routing decision conflicts with requested engine")
         adapter = self._registry.get(decision.engine_id)
         if adapter is None:
             raise RuntimeError(
                 f"engine {decision.engine_id} not found in registry"
             )
 
+        if request.provider and adapter.spec.provider != request.provider:
+            raise EngineUnavailableError("routing decision conflicts with requested provider")
+        self._record_decision(decision)
+
         if not adapter.is_available():
+            if request.engine_id:
+                raise EngineUnavailableError(f"requested engine {request.engine_id} is unavailable")
             # try alternatives from the same provider only — never move a
             # request from a local engine to a cloud one (or between clouds)
             for alt_id in decision.alternatives:

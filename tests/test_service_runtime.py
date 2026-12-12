@@ -414,3 +414,17 @@ def test_rescan_is_refused_while_recording(runtime, monkeypatch):
     assert runtime.rescan_devices()["error"] == "busy"
     monkeypatch.setattr(runtime.engine, "_recording", False, raising=False)
     assert runtime.rescan_devices()["status"] == "ok"
+
+
+def test_short_regions_and_fades_use_nearest_frame(runtime):
+    layer = runtime.layers.layers[0]
+    runtime.layers.assign_buffer(layer, np.ones((10, 2), np.float32) * 0.1)
+    assert runtime.set_loop_fades(1, fade_in_pct=15)["status"] == "ok"
+    assert layer.looper.enabled and layer.looper.fade_in_samples == 2
+    assert runtime.set_loop_region(1, start_pct=15, end_pct=26)["status"] == "ok"
+    assert (layer.looper.start_offset, layer.looper.end_offset) == (2, 3)
+    assert layer.looper.fade_in_samples == 0
+    assert runtime.set_loop_region(1, start_pct=20, end_pct=21)["status"] == "error"
+    assert (layer.looper.start_offset, layer.looper.end_offset) == (2, 3)
+    assert runtime.set_loop_region(1, enabled=False)["status"] == "ok"
+    assert not layer.looper.enabled

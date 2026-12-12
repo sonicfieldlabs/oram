@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 
@@ -185,7 +186,8 @@ class Layer:
         # int(playhead) stays the public integer view; the mixer resyncs
         # _phase whenever control code rewrites playhead directly.
         object.__setattr__(self, "_phase", 0.0)
-        # (source buffer, speed key, band-limited copy) read by the mixer above
+        object.__setattr__(self, "_clock", None)  # constant-speed run, mixer-owned
+        # FilteredRegion for the current buffer and range, read by the mixer above
         # unity speed; built off the audio thread, never serialized
         object.__setattr__(self, "_aa_cache", None)
         # one-shot crossfade from the previous buffer after a swap (mixer-owned)
@@ -267,6 +269,7 @@ class OramSession:
 
     # v1 compat
     generated_bed_id: int | None = None
+    archive_folder: Path | None = None
 
     def __post_init__(self):
         if not self.layers:

@@ -1,0 +1,62 @@
+{"around_512": [633, 634, 512, 513, 514, 515], "frames": 2000, "probe": "loop", "wrong_frames": 1488}
+{"end": 36000, "fades": [480, 960], "frames": 44100, "inpaint": [], "probe": "reopen", "start": 12000}
+{"end": 0, "probe": "fork", "start": 0, "transpose": 0}
+{"end": 500, "probe": "replace", "start": 100, "transpose": 7}
+{"child": "layer-001", "parent": "layer-001", "probe": "lineage"}
+{"empty": false, "message": "confirm clear layer 1 by repeating clear", "probe": "confirmation", "redo_after": false, "redo_before": true, "undo": "clear layer 1"}
+{"engine": 44100, "frames": 48000, "layer": 48000, "probe": "undo_rate", "session": 44100}
+{"count": 1, "probe": "export_again", "same_path": true}
+{"probe": "undo_scene", "restored": false}
+{"captured": 512, "layer_frames": 0, "old_ring": 0, "probe": "restart", "recording": false, "result": "ok"}
+{"probe": "undo_during_capture", "recording": false}
+{"after": 0.0, "before": 0.14, "message": "undid speed on layer 1", "probe": "effect_after_overdub"}
+{"chosen": "stability", "explicit_local": false, "probe": "routing"}
+{"chosen": "stability", "explicit_local": true, "probe": "routing"}
+{"legacy_calls": 1, "probe": "local_fallback"}
+{"calls": 5, "probe": "direct_jobs", "successes": 5}
+{"available": 3, "probe": "concurrent_renders", "slots": [0, 1], "undo_steps": 2}
+{"occupied": 1, "probe": "after_one_undo"}
+{"layer_state": "active", "probe": "render_during_take", "recording": true, "recording_slot": 1, "rendered_slot": 1}
+{"hz": 60, "lufs": -14.63, "probe": "level"}
+{"hz": 1000, "lufs": -11.05, "probe": "level"}
+{"hz": 6000, "lufs": -7.71, "probe": "level"}
+{"confidence": 0.999455, "found": 109.975, "hz": 110, "note": "A2", "probe": "pitch", "rate": 44100}
+{"confidence": 0.999763, "found": 220.5, "hz": 220, "note": "A3", "probe": "pitch", "rate": 44100}
+{"confidence": 0.999865, "found": 441.0, "hz": 440, "note": "A4", "probe": "pitch", "rate": 44100}
+{"confidence": 0.99989, "found": 882.0, "hz": 880, "note": "A5", "probe": "pitch", "rate": 44100}
+{"confidence": 0.999892, "found": 1002.273, "hz": 1000, "note": "B5", "probe": "pitch", "rate": 44100}
+{"confidence": 0.999444, "found": 110.092, "hz": 110, "note": "A2", "probe": "pitch", "rate": 48000}
+{"confidence": 0.999851, "found": 220.183, "hz": 220, "note": "A3", "probe": "pitch", "rate": 48000}
+{"confidence": 0.999952, "found": 440.367, "hz": 440, "note": "A4", "probe": "pitch", "rate": 48000}
+{"confidence": 0.999911, "found": 440.367, "hz": 880, "note": "A4", "probe": "pitch", "rate": 48000}
+{"confidence": 0.999993, "found": 1000.0, "hz": 1000, "note": "B5", "probe": "pitch", "rate": 48000}
+{"centroid": 999.8, "pitch": 0.0, "probe": "opposite_polarity"}
+{"frames": 48000, "probe": "transpose", "rms_10ms": [0.17916, 0.18023, 0.00037], "semitones": -12}
+{"frames": 48000, "probe": "transpose", "rms_10ms": [0.00083, 0.1766, 0.17435], "semitones": 12}
+{"cold_dbfs": -18.07, "probe": "varispeed_alias", "warm_dbfs": -108.19}
+{"probe": "tiny_cache", "result": "The length of the input vector x must be greater than padlen, which is 21."}
+{"flac32": false, "probe": "formats"}
+{"block": 64, "budget_ms": 1.3333, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1299, 0.1331, 0.1644, 1.2655], "probe": "callback", "speed": 1.0}
+{"block": 64, "budget_ms": 1.3333, "errors": 0, "over": 3, "p50_p95_p99_max_ms": [0.13, 0.1334, 0.3962, 5.5767], "probe": "callback", "speed": 1.5}
+{"block": 128, "budget_ms": 2.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1344, 0.1395, 0.1484, 0.2807], "probe": "callback", "speed": 1.0}
+{"block": 128, "budget_ms": 2.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1346, 0.1398, 0.1452, 0.237], "probe": "callback", "speed": 1.5}
+{"block": 512, "budget_ms": 10.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1971, 0.1989, 0.2045, 0.2147], "probe": "callback", "speed": 1.0}
+{"block": 512, "budget_ms": 10.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1984, 0.2017, 0.2097, 0.3476], "probe": "callback", "speed": 1.5}
+{"median_ms": 134.81, "probe": "offline_8s", "task": "pitch+7"}
+{"median_ms": 128.99, "probe": "offline_8s", "task": "phaser"}
+{"median_ms": 28.5, "probe": "offline_8s", "task": "chorus"}
+{"median_ms": 77.67, "probe": "offline_8s", "task": "distortion"}
+{"median_ms": 109.26, "probe": "offline_8s", "task": "technical"}
+{"median_ms": 11.24, "probe": "offline_120s", "task": "peaks_512"}
+{"median_ms": 299.48, "probe": "offline_120s", "task": "filter_2x"}
+{"probe": "fork_120s", "source_lock_ms": [1.048, 1.013, 1.144, 1.203, 1.122]}
+{"action": "record", "duration": 5.0, "loop": null, "probe": "command", "text": "record for 1.5 seconds"}
+{"action": "record", "duration": 25.0, "loop": null, "probe": "command", "text": "record for 0.25 seconds"}
+{"action": "generate_layer", "duration": 2.0, "loop": false, "probe": "command", "text": "generate hit of thunder"}
+{"action": "unknown", "duration": null, "loop": null, "probe": "command", "text": "confirm clear layer 1"}
+{"probe": "second_start", "result": "error", "steps_after": 2, "steps_before": 1, "target": 1}
+{"block": 64, "callbacks": 113599, "condition": "25_forks", "errors": 0, "over": 358, "p50_p99_max_ms": [0.0405, 0.2554, 45.8094], "probe": "stress"}
+{"block": 64, "callbacks": 113599, "condition": "no_forks", "errors": 0, "over": 85, "p50_p99_max_ms": [0.0396, 0.1225, 90.2958], "probe": "stress"}
+{"capture": false, "probe": "ptt_after_kill", "toggle": true}
+{"capture": false, "probe": "ptt_next_press", "toggle": false}
+{"empty": true, "probe": "stale_confirmation", "reply": "layer 1 cleared"}

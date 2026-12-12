@@ -240,7 +240,7 @@ def test_generation_threads_are_capped(monkeypatch):
     router = ActionRouter(session, layers, MockAudioEngine(session, layers), generator=object())
     started = []
 
-    def slow_worker(action, epoch):
+    def slow_worker(action, epoch, targets):
         started.append(action.prompt)
         release.wait(5)
 

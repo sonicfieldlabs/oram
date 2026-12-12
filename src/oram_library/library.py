@@ -19,6 +19,8 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from oram.audio.publication import publish_audio, stage_audio
+
 
 def default_library_root() -> Path:
     override = os.environ.get("ORAM_LIBRARY_DIR", "").strip()
@@ -325,12 +327,16 @@ class OramLibrary:
         destination_dir = (destination or self.exports_dir).expanduser()
         destination_dir.mkdir(parents=True, exist_ok=True)
         out = destination_dir / f"{sound_id}.{fmt}"
-        if fmt == "wav":
-            shutil.copyfile(src, out)
-        else:
-            audio, sr = sf.read(src, always_2d=True, dtype="float32")
-            sf.write(out, audio, sr, format="AIFF")
-        return out
+        info = sf.info(src)
+        with stage_audio(out) as stage:
+            if fmt == "wav":
+                shutil.copyfile(src, stage)
+            else:
+                audio, sr = sf.read(src, always_2d=True, dtype="float32")
+                sf.write(stage, audio, sr, format="AIFF", subtype=info.subtype)
+            return publish_audio(
+                stage, out, frames=info.frames, rate=info.samplerate, channels=info.channels, subtype=info.subtype,
+            )
 
     def reveal(self, sound_id: str | None = None, path: str | None = None) -> Path:
         target = Path(path).expanduser() if path else None
