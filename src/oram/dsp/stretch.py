@@ -162,6 +162,22 @@ def _stretch_linked(buffer, ratio, rate, size):
     # Separate isolated attacks so overlap-add cannot repeat or smear
     # them. Both channels use the same detector, masks and insertion points.
     sustain, attacks = _split_attacks(x, rate)
+    # A kick can have a modest crest factor. Preserve the entrance of
+    # any new phrase after silence, tapering into the vocoder sustain.
+    envelope = np.max(np.abs(sustain), axis=1)
+    active = np.flatnonzero(envelope > max(1e-7, envelope.max() * 1e-5))
+    gaps = np.flatnonzero(np.diff(active, prepend=-1) > round(rate * 0.01))
+    entrances = []
+    for i in gaps:
+        p = int(active[i])
+        previous = int(active[i - 1]) + 1 if i else 0
+        entrance = min(length - 1, round(p * ratio))
+        entrances.append((round(previous * ratio), entrance))
+        width = min(len(x) - p, max(4, round(rate * 0.012)))
+        weight = np.hanning(2 * width)[width:].astype(np.float32)
+        attack = sustain[p:p + width] * weight[:, None]
+        sustain[p:p + width] -= attack
+        attacks.append((p, 0, attack))
     padding = 3 * size
     padded = np.pad(sustain, ((padding, padding), (0, 0)), mode="reflect")
     windows = np.lib.stride_tricks.sliding_window_view(padded, size, axis=0)
@@ -197,6 +213,10 @@ def _stretch_linked(buffer, ratio, rate, size):
             weights[start:start + size] += win_sq
     result = out[size:size + length]
     result /= np.maximum(weights[size:size + length, None], 1e-8)
+    for lo, hi in entrances:
+        result[lo:hi] = 0
+        count = min(length - hi, max(2, round(rate * 0.002)))
+        result[hi:hi + count] *= np.linspace(0, 1, count, dtype=np.float32)[:, None]
     for index, offset, attack in attacks:
         start = min(length - 1, round(index * ratio)) - offset
         lo, hi = max(0, start), min(length, start + len(attack))

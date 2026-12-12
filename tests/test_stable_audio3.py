@@ -666,3 +666,29 @@ def test_stability_request_uses_effective_controls_without_local_settings(monkey
         assert fields[key] == value
     assert "chunked_decode" not in fields and "local_provider" not in fields
     assert result.metadata["effective"]["seed"] == 14
+
+
+def test_float_file_edit_keeps_unselected_hot_samples(tmp_path):
+    import soundfile as sf
+
+    from oram.service.stable_audio import StableAudioRenderRequest
+
+    service, _ = _service_with_fake_sa3(tmp_path)
+    try:
+        rate = service.session.sample_rate
+        original = np.full((rate, 2), 0.4, "f")
+        original[:rate // 4] = 1.05
+        path = tmp_path / "hot.wav"
+        sf.write(path, original, rate, subtype="FLOAT")
+        result = service.stable_audio_render(StableAudioRenderRequest(
+            prompt="glass", init_audio_path=str(path), mode="inpaint",
+            model="stable-audio-3-local", inpaint_start=0.25, inpaint_end=0.75, duration=1,
+        ))
+        assert result["status"] == "ok", result
+        samples, _ = sf.read(result["sound"]["path"], dtype="float32")
+        placed = next(layer for layer in service.layers.layers if not layer.is_empty)
+        for audio in [samples, placed.buffer]:
+            np.testing.assert_array_equal(audio[:rate // 4], original[:rate // 4])
+            np.testing.assert_array_equal(audio[-rate // 4:], original[-rate // 4:])
+    finally:
+        service.shutdown()

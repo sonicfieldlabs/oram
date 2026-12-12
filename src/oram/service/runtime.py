@@ -1429,7 +1429,8 @@ class OramRuntime:
                 raise ValueError("audio file not found")
             with path.open("rb") as file:
                 data = file.read(MAX_UPLOAD_BYTES + 1)
-            audio, rate = decode_audio_bytes(data, target_sample_rate=job.rate)
+            audio, rate = decode_audio_bytes(data, target_sample_rate=job.rate,
+                                             normalize_peak=req.mode not in {"continue", "inpaint"})
             audio.flags.writeable = False
             render_source = SimpleNamespace(id=job.id, buffer=audio, sample_rate=rate)
             length = len(audio) / rate

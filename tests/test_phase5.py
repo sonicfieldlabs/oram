@@ -101,7 +101,7 @@ def test_failed_or_superseded_filter_cannot_publish_or_starve_neighbours(monkeyp
         manager.assign_buffer(layer, np.full((100, 2), 0.1, dtype="f"))
         layer.speed = 2 + i
 
-    def build(buf, speed, *, cancelled):
+    def build(buf, speed, *, cancelled, one_shot=False):
         calls.append(speed)
         if speed == 2:
             raise ValueError("failed build")

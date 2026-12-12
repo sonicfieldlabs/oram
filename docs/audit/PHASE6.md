@@ -13,6 +13,10 @@ Run `python -m pytest -q tests/test_phase6.py tests/test_phase5.py tests/test_st
 - **A7.** The library keeps the adapter's original float audio at its source rate alongside the playable file. Gain and estimated fourfold peak are recorded in settings. Only previews trim and fade. Timed loops and hits keep their silence. Weighted normalization reached −14 LUFS within 0.01 LU for the three reference tones. Gain is capped at +20 dB and peak at 0.95. Short or ungated material uses RMS. This peak estimate is for gain staging, without a compliance claim.
 - **A8.** Adjacent edits merge before the 4 ms blend. Edits preserve all samples outside the selection, including hot input. Continue accepts a full timeline or an explicitly labelled extension. It refuses zero new frames. Edited library audio is float to preserve the source.
 
+## Independent review
+
+Sol at High found a 2.33 peak at a continuation join, source scaling on file edits, a circular boundary on sped-up hits, pre-echo on a decaying kick and two loop controls that left a hit ended. The review also identified an octave error with a strong second harmonic and a seam hidden by an isolated transient. Local tests reproduced the failures. The follow-up uses a bounded crossfade, raw file decode for edits, zero extension and clamped interpolation for hits, a shared transition to loop playback, attack preservation after silence, a narrower pitch tie threshold and a robust neighbourhood slope. The tests include reverse playback and compare prepared export with live interpolation at 1.1×.
+
 ## Listening and rollback
 
 Use `python docs/audit/phase6.py /tmp/new-listening-set voice.wav field.wav` with a new output directory and local recordings longer than 0.4 s. Listen at fixed volume, complete ratings.csv for clicks, attack, stereo and preference, then reveal key.csv. An initial local run produced twelve randomized pairs including synthetic percussion, drone, rain, wide ambience, a rough loop and synthesized speech. Every pair matched within 0.001 LU. A real field recording and human scores are outstanding.

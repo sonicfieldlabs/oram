@@ -336,7 +336,7 @@ class Mixer:
             # The same zero-phase low pass runs over a periodic window until
             # the full cache is ready. The source never falls back to raw PCM.
             region = buf[start:end]
-            block = self._cold_block(region[::-1] if reverse else region, playback, block_size, workspace)
+            block = self._cold_block(region[::-1] if reverse else region, playback, block_size, workspace, one_shot)
             if fades:
                 np.multiply(workspace.frame_offsets[:block_size], speed, out=workspace.positions[:block_size])
                 workspace.positions[:block_size] += phase
@@ -364,7 +364,7 @@ class Mixer:
                 dest[done:done + size] = dest[:size]
                 done += size
 
-    def _cold_block(self, region, playback, n, workspace):
+    def _cold_block(self, region, playback, n, workspace, one_shot=False):
         speed = playback.speed
         key = antialias_key(speed)
         pad = max(256, math.ceil(32 * key))
@@ -386,10 +386,16 @@ class Mixer:
             np.multiply(_WARP[::_FFT_MAX // width], scale, out=response)
             response += 1
             np.reciprocal(response, out=response)
-            base = (math.floor(phase) - pad - 1) % len(region)
+            base = math.floor(phase) - pad - 1
             filtered = workspace.cold[:size]
             for channel in range(channels):
-                self._periodic(region[:, channel], base, window)
+                if one_shot:
+                    window.fill(0)
+                    lo, hi = max(0, base), min(len(region), base + width)
+                    if hi > lo:
+                        window[lo - base:hi - base] = region[lo:hi, channel]
+                else:
+                    self._periodic(region[:, channel], base % len(region), window)
                 if _FFT_OUT:
                     rfft(window, out=spectrum)
                     spectrum *= response
@@ -397,6 +403,15 @@ class Mixer:
                 else:  # NumPy 1.x lacks the out argument.
                     window[:] = irfft(rfft(window) * response)
                 filtered[:, channel] = window[pad:pad + size]
+            if one_shot:
+                # The prepared path clamps interpolation neighbours at
+                # the first and last filtered sample of the take.
+                first = math.floor(phase) - 1
+                if first < 0:
+                    filtered[0] = filtered[1]
+                limit = len(region) - first
+                if 0 < limit < size:
+                    filtered[limit:] = filtered[limit - 1]
             self._resample_region_into(
                 filtered, start=0, end=size, phase=1 + (phase - math.floor(phase)), speed=speed,
                 block_size=count, reverse=False, workspace=workspace, out=out[offset:offset + count],

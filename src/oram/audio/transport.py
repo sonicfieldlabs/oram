@@ -128,10 +128,11 @@ class FilteredRegion(NamedTuple):
     start: int
     end: int
     audio: np.ndarray
+    one_shot: bool = False
 
     def matches(self, layer: Layer, playback: Playback) -> bool:
         return (
-            self.source is layer.buffer and self.start == playback.start
+            self.source is layer.buffer and self.one_shot == layer.one_shot and self.start == playback.start
             and self.end == playback.end and self.key == antialias_key(playback.speed)
         )
 

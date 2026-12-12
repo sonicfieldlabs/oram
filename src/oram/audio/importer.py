@@ -14,7 +14,7 @@ from oram.types import Layer, SourceType
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 
-def decode_audio_bytes(data: bytes, *, target_sample_rate: int) -> tuple[np.ndarray, int]:
+def decode_audio_bytes(data: bytes, *, target_sample_rate: int, normalize_peak: bool = True) -> tuple[np.ndarray, int]:
     """Decode user-uploaded audio bytes into stereo float32 at the session rate."""
     if not data:
         raise ValueError("empty upload")
@@ -36,7 +36,7 @@ def decode_audio_bytes(data: bytes, *, target_sample_rate: int) -> tuple[np.ndar
     if audio.size == 0 or audio.shape[0] == 0:
         raise ValueError("audio file has no samples")
 
-    normalized = ensure_stereo_float32(audio, int(source_sr), int(target_sample_rate))
+    normalized = ensure_stereo_float32(audio, int(source_sr), int(target_sample_rate), normalize_peak=normalize_peak)
     if normalized.shape[0] == 0:
         raise ValueError("audio file has no usable samples")
     return normalized, int(target_sample_rate)

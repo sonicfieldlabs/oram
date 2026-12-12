@@ -73,8 +73,8 @@ def join_loop_seam(
     # Adjacent samples of a perfectly periodic bright tone need not
     # agree. Only correct channels with an exceptional boundary slope.
     edge = min(256, length // 2)
-    slopes = np.maximum(np.abs(np.diff(arr[:edge], axis=0)).max(axis=0),
-                        np.abs(np.diff(arr[-edge:], axis=0)).max(axis=0))
+    neighbours = np.vstack((np.diff(arr[:edge], axis=0), np.diff(arr[-edge:], axis=0)))
+    slopes = np.percentile(np.abs(neighbours), 95, axis=0)
     jump = np.where(np.abs(jump) > 1.25 * slopes, jump, 0.0)
     if not np.any(np.abs(jump) > 1e-6):
         return arr

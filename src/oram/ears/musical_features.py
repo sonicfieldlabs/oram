@@ -148,7 +148,7 @@ def detect_pitch(
     best = heights.max()
     if best < 0.48:
         return unknown
-    i = np.flatnonzero(heights >= best * 0.975)[0]
+    i = np.flatnonzero(heights >= best * 0.99)[0]
     hz = float(sample_rate / (peaks[i] + offset[i]))
     if hz < 49.9 or hz > 4005:
         return unknown

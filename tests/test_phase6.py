@@ -151,3 +151,67 @@ def test_hit_command_original_archive_and_retrigger(tmp_path):
         assert runtime.layers.layers[layer.slot].one_shot
     finally:
         runtime.shutdown()
+
+
+def test_continue_blend_stays_between_endpoints():
+    original = np.full((128, 2), 0.8, "f")
+    tail = -0.8 * np.cos(2 * np.pi * 1000 * np.arange(1024) / 48000)
+    for n in (1, 1024):
+        out = splice_render(original, np.column_stack((tail, tail))[:n], 48000, "continue",
+                            continuation_format="extension")
+        assert len(out) == len(original) + n
+        assert abs(out).max() < 0.800001 and abs(out[len(original), 0] - 0.8) < 0.81
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_hit_filter_is_not_circular(tmp_path, reverse):
+    manager = LayerManager()
+    layer = manager.layers[0]
+    audio = np.zeros((2048, 2), "f")
+    audio[0 if reverse else -1] = 0.8
+    manager.assign_generated_buffer(layer, audio, one_shot=True, prompt="hit")
+    layer.reverse, layer.speed = reverse, 2
+    for warm in (False, True):
+        if warm:
+            manager.refresh_antialias_cache(layer)
+        assert np.max(np.abs(Mixer()._pull_block(layer, 64))) < 1e-6
+    out, _ = sf.read(export_mix(manager, tmp_path / "hit.wav"))
+    assert np.max(abs(out[:64])) < 1e-6
+    assert np.max(abs(out[-64:])) > 0.01
+
+
+def test_converting_finished_hit_restarts_loop():
+    from oram.types import LayerMode
+
+    manager = LayerManager()
+    layer = manager.layers[0]
+    for method in ("mode", "fade"):
+        manager.assign_generated_buffer(layer, np.full((77, 2), 0.25, "f"), prompt="hit", one_shot=True)
+        mixer = Mixer()
+        mixer.advance_playhead(layer, 128)
+        if method == "mode":
+            manager.set_layer_mode(layer, LayerMode.LOOPER)
+        else:
+            manager.set_loop_fades(layer, 3, 0)
+        assert not layer.one_shot and not layer._ended and layer.playhead == 0
+        assert mixer.mix_block_and_advance([layer], 100).max() > 0.1
+
+
+def test_decaying_kick_and_strong_second_harmonic(monkeypatch):
+    monkeypatch.setenv("ORAM_DSP_PROFILE", "linked")
+    x = np.zeros(48000, "f")
+    n = np.arange(2400)
+    x[16000:18400] = 0.5 * np.sin(2 * np.pi * 400 * n / 48000) * np.exp(-n / 420)
+    for semitones in (12, -12):
+        y = pitch_shift(x, semitones, 48000)
+        assert abs(np.flatnonzero(abs(y) > 0.02)[0] - 16000) <= 3
+    for rate in (44100, 48000):
+        phase = 2 * np.pi * 220 * np.arange(rate // 4) / rate
+        assert detect_pitch(0.1 * np.sin(phase) + np.sin(2 * phase), rate)[1] == "A3"
+
+
+def test_local_transient_does_not_veto_seam_repair():
+    x = np.repeat([0.22, -0.22], 24000).astype("f")
+    x[80] = -0.18
+    y = join_loop_seam(x)
+    assert np.allclose(y[0], y[-1])

@@ -34,8 +34,8 @@ def splice_render(source, render, rate, mode, ranges=(), continuation_format="fu
         if not len(tail):
             raise ValueError("continuation returned no new audio")
         count = min(len(tail), fade)
-        if count > 1:
-            tail[:count] += (source[-1] - tail[0]) * smoothstep(count)[::-1, None]
+        weight = smoothstep(count)[:, None] if count > 1 else 0.5
+        tail[:count] = (1 - weight) * source[-1] + weight * tail[:count]
         return np.concatenate((source, tail))
 
     if mode != "inpaint" or not ranges:
