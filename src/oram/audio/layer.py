@@ -786,6 +786,8 @@ class LayerManager:
                 target.take_version += 1
                 target.waveform_revision += 1
                 target._clock = target._swap_fade = None
+                target._ended = clone._ended
+                target._gain = None
                 target._phase = clone._phase
                 target._aa_cache = clone._aa_cache
                 target.agent_listening = False

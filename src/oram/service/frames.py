@@ -23,7 +23,7 @@ class FrameBatch:
         # heartbeat. A running device alone must not wake an idle client.
         self.structure.pop("audio_callbacks", None)
         self.structure.pop("audio_callback_max_ns", None)
-        for key in ("input_level", "output_level", "master_recording_seconds"):
+        for key in ("input_level", "output_level", "master_recording_seconds", "recording_seconds"):
             if key in state:
                 self.meters[key] = self.structure.pop(key)
         layers = self.structure["layers"] = [dict(layer) for layer in state.get("layers", ())]

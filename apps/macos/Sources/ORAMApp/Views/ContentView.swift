@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var showAbout = false
     @State private var showCommandPalette = false
     @State private var showFourthLayer = false
+    @State private var waveZoom = 1.0
     @State private var lightTheme = false
     @State private var commandSearch = ""
     @State private var sampleRateDraft = 44100
@@ -67,6 +68,13 @@ struct ContentView: View {
                         fxPalette
                     }
 
+                    let slot = store.state?.selectedLayer ?? 1
+                    if let selected = visibleLayers.first(where: { $0.slot == slot }) {
+                        LayerTransport(store: store, layer: selected, theme: lightTheme,
+                                       provider: runtimeMode == "local" ? stableLocalProvider : selectedModel,
+                                       zoom: $waveZoom)
+                            .id(selected.slot)
+                    }
                     layersPanel
 
                     promptModule
@@ -203,19 +211,6 @@ struct ContentView: View {
 
                 HeaderSeparator()
 
-                HeaderGlyph(store.state?.masterRecording == true ? "■" : "●", active: store.state?.masterRecording == true, role: .record, theme: lightTheme) {
-                    Task { await store.toggleMasterRecording() }
-                }
-                .disabled(store.state?.masterWriter?.finishing == true)
-                .onHoverHint(masterRecordHint, $hint)
-
-                HeaderGlyph("⊕", theme: lightTheme) {
-                    Task { await store.sendCommand("overdub") }
-                }
-                .onHoverHint("overdub: layer new audio over existing (o)", $hint)
-
-                HeaderSeparator()
-
                 HeaderGlyph("fx", active: showFX, role: .fx, theme: lightTheme) {
                     showFX.toggle()
                 }
@@ -325,17 +320,6 @@ struct ContentView: View {
         }
         .frame(height: 18)
         .padding(.horizontal, 2)
-    }
-
-    private var masterRecordHint: String {
-        if store.state?.masterWriter?.finishing == true { return "saving master recording…" }
-        if let path = store.state?.masterWriter?.path, !path.isEmpty {
-            return "master recording exported → " + path
-        }
-        if store.state?.masterRecording == true {
-            return String(format: "stop master recording — %.1fs captured", store.meters.masterRecordingSeconds)
-        }
-        return "record master output — click to start a custom-length capture"
     }
 
     private var settingsPanel: some View {
@@ -539,6 +523,7 @@ struct ContentView: View {
                     meters: store.meters,
                     waveform: store.waveforms[layer.slot],
                     selected: layer.slot == store.state?.selectedLayer,
+                    zoom: layer.slot == store.state?.selectedLayer ? waveZoom : 1,
                     theme: lightTheme,
                     onHint: { hint = $0 },
                     onClearHint: { hint = "hover over a button for details" },
@@ -608,10 +593,17 @@ struct ContentView: View {
     private var visibleLayers: [LayerState] {
         let stateLayers = store.state?.layers ?? []
         let layers = stateLayers.isEmpty ? LayerState.placeholderLayers : stateLayers
-        if showFourthLayer || layers.dropFirst(3).contains(where: { $0.state != "empty" }) {
+        if showFourthLayer || store.state?.selectedLayer == 4 || layers.dropFirst(3).contains(where: { $0.state != "empty" }) {
             return layers
         }
         return Array(layers.prefix(3))
+    }
+
+    private var recentEvents: [LogEvent] {
+        if let events = store.state?.logEvents { return Array(events.suffix(10)) }
+        return (store.state?.log ?? []).enumerated().suffix(10).map {
+            LogEvent(id: String($0.offset), message: $0.element, time: nil)
+        }
     }
 
     private var logPanel: some View {
@@ -646,10 +638,11 @@ struct ContentView: View {
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .tracking(1.2)
                         .foregroundStyle(DashboardTheme.dim(lightTheme))
-                    ForEach((store.state?.log ?? []).suffix(10), id: \.self) { line in
-                        Text(line)
+                    ForEach(recentEvents) { event in
+                        let stamp = event.time.map { Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .standard) } ?? ""
+                        Text("\(stamp)  \(event.message)")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(logColor(line))
+                            .foregroundStyle(logColor(event.message))
                             .lineLimit(2)
                             .textSelection(.enabled)
                     }
@@ -903,11 +896,165 @@ struct ContentView: View {
     }
 }
 
+private struct LayerTransport: View {
+    @ObservedObject var store: AppStore
+    let layer: LayerState
+    let theme: Bool
+    let provider: String
+    @Binding var zoom: Double
+    @State private var editing = false
+    private var recording: Bool { store.state?.recording == true }
+    private var active: Int { store.state?.layers.first { $0.state == "recording" }?.slot ?? layer.slot }
+    private var available: Bool { store.state?.inputAvailable != false && store.state?.audioRunning == true }
+    private var master: Bool { store.state?.masterRecording == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button(recording ? "Stop L\(active)" : "Record L\(layer.slot)") {
+                    let command = recording ? "stop" : "record layer \(layer.slot)"
+                    Task { await store.sendCommand(command) }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(store.state?.recordingFinishing == true || (!recording && !available))
+                .tint(recording ? DashboardTheme.record : DashboardTheme.accent(theme))
+                Button("Overdub L\(layer.slot)") {
+                    Task { await store.sendCommand("overdub layer \(layer.slot)") }
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(recording || !available || layer.state == "empty")
+                TakeTime(meters: store.meters, master: false)
+                if layer.oneShot == true {
+                    Button("Retrigger") { Task { await store.sendCommand("retrigger layer \(layer.slot)") } }
+                        .disabled(layer.state == "recording")
+                }
+                Spacer()
+                Divider().frame(height: 20)
+                Button(master ? "Stop master" : "Record master") {
+                    Task { await store.toggleMasterRecording() }
+                }
+                .disabled(store.state?.masterWriter?.finishing == true || store.state?.audioRunning != true)
+                TakeTime(meters: store.meters, master: true)
+            }
+            HStack {
+                Text("\(store.connectionStatus) · \(available ? "input ready" : "input unavailable") · \(provider)")
+                    .lineLimit(1).truncationMode(.middle)
+                if store.state?.audioRunning != true {
+                    Button("Reconnect") { Task { await store.refreshAll() } }
+                }
+                Spacer()
+                if let fault = store.state?.captureWarning {
+                    Text(fault).foregroundStyle(DashboardTheme.record).help(fault)
+                } else if let path = store.state?.masterWriter?.path, !path.isEmpty {
+                    Text(URL(fileURLWithPath: path).lastPathComponent).help(path)
+                }
+                if layer.duration > 0 {
+                    Button(editing ? "Close edit" : "Edit L\(layer.slot)") { editing.toggle() }
+                }
+            }
+            if editing && layer.duration > 0 {
+                LayerControls(store: store, layer: layer, zoom: $zoom)
+                    .id("\(layer.slot)-\(layer.waveformRevision ?? 0)")
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .controlSize(.regular)
+        .padding(10)
+        .background(DashboardTheme.raised(theme), in: RoundedRectangle(cornerRadius: 5))
+    }
+}
+
+private struct TakeTime: View {
+    @ObservedObject var meters: LiveMeters
+    let master: Bool
+
+    var body: some View {
+        let t = master ? meters.masterRecordingSeconds : meters.recordingSeconds
+        Text(String(format: "%02d:%04.1f", Int(t) / 60, t.truncatingRemainder(dividingBy: 60)))
+            .monospacedDigit()
+            .accessibilityLabel(master ? "Master duration" : "Layer duration")
+            .accessibilityValue(String(format: "%.1f seconds", t))
+    }
+}
+
+private struct LayerControls: View {
+    @ObservedObject var store: AppStore
+    let layer: LayerState
+    @Binding var zoom: Double
+    @State private var start = 0.0
+    @State private var end = 0.0
+    @State private var step = 0.01
+    @State private var pan: Double?
+    private var valid: Bool { start >= 0 && end > start && end <= layer.duration }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                marker("Start", value: $start)
+                marker("End", value: $end)
+                Text(String(format: "%.3f s", end - start))
+                Picker("Step", selection: $step) {
+                    Text("1 ms").tag(0.001)
+                    Text("10 ms").tag(0.01)
+                    Text("100 ms").tag(0.1)
+                }.frame(width: 125)
+                Button("Apply") {
+                    let a = (start / step).rounded() * step
+                    let b = min(layer.duration, (end / step).rounded() * step)
+                    guard b > a else { return }
+                    Task { await store.setLoopRegion(layer: layer.slot, startPct: 100 * a / layer.duration,
+                                                     endPct: 100 * b / layer.duration, enabled: true) }
+                }.disabled(!valid || (start / step).rounded() >= (end / step).rounded())
+                Button("Full") {
+                    Task { await store.setLoopRegion(layer: layer.slot, startPct: 0, endPct: 100, enabled: false) }
+                }
+            }
+            HStack {
+                Picker("Zoom", selection: $zoom) {
+                    ForEach([1.0, 2.0, 4.0, 8.0], id: \.self) { Text("\(Int($0))×").tag($0) }
+                }.frame(width: 125)
+                Button(String(format: "Gain %.2f · Unity", layer.volume)) {
+                    Task { await store.setVolume(layer: layer.slot, volume: 1) }
+                }
+                Text(String(format: "Pan %+.2f", pan ?? layer.pan))
+                Slider(value: Binding(get: { pan ?? layer.pan }, set: { pan = $0 }), in: -1...1, step: 0.01) { active in
+                    if !active, let value = pan {
+                        Task {
+                            await store.setPan(layer: layer.slot, pan: value)
+                            pan = nil
+                        }
+                    }
+                }.accessibilityLabel("Pan layer \(layer.slot)")
+                Button("Center") { Task { await store.setPan(layer: layer.slot, pan: 0) } }
+            }
+        }
+        .onAppear { sync() }
+        .onChange(of: layer.loopStartPct) { _ in sync() }
+        .onChange(of: layer.loopEndPct) { _ in sync() }
+        .onChange(of: layer.loopEnabled) { _ in sync() }
+    }
+
+    private func sync() {
+        start = layer.loopEnabled == true ? (layer.loopStartSeconds ?? 0) : 0
+        end = layer.loopEnabled == true ? (layer.loopEndSeconds ?? layer.duration) : layer.duration
+    }
+
+    private func marker(_ label: String, value: Binding<Double>) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+            TextField(label + " seconds", value: value, format: .number.precision(.fractionLength(3)))
+                .frame(width: 74)
+            Stepper(label, value: value, in: 0...layer.duration, step: step).labelsHidden()
+        }
+    }
+}
+
 private struct DashboardLayerRow: View {
     let layer: LayerState
     let meters: LiveMeters
     let waveform: WaveformPeaks?
     let selected: Bool
+    let zoom: Double
     let theme: Bool
     let onHint: (String) -> Void
     let onClearHint: () -> Void
@@ -928,7 +1075,15 @@ private struct DashboardLayerRow: View {
     var body: some View {
         ZStack {
             HStack(spacing: 12) {
-                waveformPanel
+                if zoom > 1 {
+                    GeometryReader { bounds in
+                        ScrollView(.horizontal) {
+                            waveformPanel.frame(width: bounds.size.width * zoom)
+                        }
+                    }.frame(height: 86)
+                } else {
+                    waveformPanel
+                }
 
                 VStack(alignment: .trailing, spacing: 5) {
                     HStack(spacing: 6) {
@@ -1200,9 +1355,10 @@ private struct DashboardLayerRow: View {
 
     private var stateTag: String {
         if layer.state == "recording" { return "rec" }
-        if layer.isGenerated { return "gen d\(layer.generationDepth ?? 0)" }
         if layer.muted { return "muted" }
         if layer.solo { return "solo" }
+        if layer.oneShot == true { return layer.playbackEnded == true ? "ended" : "hit" }
+        if layer.isGenerated { return "gen d\(layer.generationDepth ?? 0)" }
         return ""
     }
 
@@ -1984,7 +2140,15 @@ private struct HeaderGlyph: View {
                 .frame(width: 30, height: 30)
         }
         .buttonStyle(HeaderButtonStyle(theme: theme, active: active, role: role))
+        .accessibilityLabel(Self.names[title] ?? title)
     }
+
+    private static let names = [
+        "↶": "Undo", "↷": "Redo", "fx": "Effects", "✦": "Generate from selected layer",
+        "⊘": "Silence and keep takes", "+": "Show fourth layer", "⚙": "Audio settings",
+        "☀": "Light theme", "☾": "Dark theme", "▤": "Sound library",
+        "⌘": "Provider setup", "⌕": "Command palette"
+    ]
 }
 
 private struct HeaderButtonStyle: ButtonStyle {

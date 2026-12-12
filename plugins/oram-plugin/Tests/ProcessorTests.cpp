@@ -29,6 +29,36 @@ static double duration (OramAudioProcessor& processor, int layer)
     return processor.audioCore().snapshot()[(size_t) layer - 1].durationSeconds;
 }
 
+static void checkEditor()
+{
+    OramAudioProcessor processor;
+    processor.prepareToPlay (48000, 128);
+    processor.startRecordingSelected (false);
+    runBlocks (processor, 4, 128, 0.125f);
+    processor.stopRecording();
+    require (processor.setLoopRegion (25, 75, true), "set range from editor");
+    processor.undo();
+    require (! processor.audioCore().snapshot()[0].loopEnabled, "editor range undo");
+    processor.redo();
+    require (processor.audioCore().snapshot()[0].loopStartPct == 25, "editor range redo");
+    std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    for (const int width : { 700, 760, 1400 })
+    {
+        editor->setSize (width, width == 700 ? 520 : width == 760 ? 560 : 1040);
+        int controls = 0;
+        for (auto* c : editor->getChildren())
+        {
+            if (! (dynamic_cast<juce::Button*> (c) || dynamic_cast<juce::Slider*> (c)
+                   || dynamic_cast<juce::TextEditor*> (c) || dynamic_cast<juce::ComboBox*> (c)))
+                continue;
+            ++controls;
+            require (editor->getLocalBounds().contains (c->getBounds()) && c->getHeight() >= 22
+                     && c->getWidth() >= 48, "clipped plug-in control");
+        }
+        require (controls >= 20, "missing plug-in controls");
+    }
+}
+
 static void checkUndoRedo()
 {
     const double rate = 48000.0;
@@ -246,6 +276,7 @@ int main (int argc, char** argv)
     const juce::ScopedJuceInitialiser_GUI juce;
     try
     {
+        checkEditor();
         checkUndoRedo();
         checkHostStateRoundTrip();
         checkDaemonJobs();

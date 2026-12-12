@@ -397,7 +397,7 @@ class OramRuntime:
         with self._log_lock:
             self.logs.append(message)
             del self.logs[:-self.LOG_LIMIT]
-            self.log_events.append({"id": uuid.uuid4().hex, "message": message})
+            self.log_events.append({"id": uuid.uuid4().hex, "message": message, "time": datetime.now().timestamp()})
             del self.log_events[:-self.LOG_LIMIT]
         if self.on_status is not None:
             self.on_status(message)
@@ -606,6 +606,9 @@ class OramRuntime:
             "audio_running": bool(engine.is_running()),
             "input_available": bool(getattr(engine, "has_input", lambda: True)()),
             "recording": engine.is_recording,
+            "recording_seconds": round(getattr(getattr(engine, "_record_ring", None), "samples_written",
+                                              getattr(engine, "_record_samples", 0)) / self.session.sample_rate, 3)
+            if engine.is_recording else 0.0,
             "recording_finishing": getattr(engine, "_finishing", False),
             "master_writer": {key: value for key, value in self._master_status().items()
                               if key not in ("samples", "elapsed")},

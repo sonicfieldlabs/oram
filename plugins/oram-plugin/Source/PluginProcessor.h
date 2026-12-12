@@ -52,6 +52,7 @@ public:
     void redo();
     void resetAll();
     void toggleReversePlaybackSelected();
+    bool setLoopRegion (double start, double end, bool enabled);
     void setSelectedLoopFades (float fadeInPct, float fadeOutPct);
     bool generating() const { return backgroundPool.getNumJobs() > 0; }
     void requestGenerate (

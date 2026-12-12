@@ -85,6 +85,8 @@ class OramLibrary:
 
     def __init__(self, root: Path | None = None):
         self.root = (root or default_library_root()).expanduser()
+        self.root = self.root.resolve()
+        self.trash = self.root / "Trash"
         self.sessions_dir = self.root / "Sessions"
         self.sounds_dir = self.root / "Sounds"
         self.database_dir = self.root / "Database"
@@ -119,7 +121,9 @@ class OramLibrary:
             if "settings_json" not in {row[1] for row in conn.execute("PRAGMA table_info(sounds)")}:
                 conn.execute("ALTER TABLE sounds ADD COLUMN settings_json TEXT DEFAULT '{}'")
             conn.execute("CREATE INDEX IF NOT EXISTS sounds_created ON sounds (created_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS sounds_page ON sounds (created_at DESC, id DESC)")
             self._migrate_paths(conn)
+            self._recover_deletes(conn)
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
@@ -184,6 +188,8 @@ class OramLibrary:
 
         created = _utc_now()
         sid = sound_id or _sound_id()
+        if Path(sid).name != sid or sid in {".", ".."}:
+            raise ValueError("invalid sound ID")
         folder = self._folder_for(sid, created)
         folder.parent.mkdir(parents=True, exist_ok=True)
 
@@ -214,43 +220,49 @@ class OramLibrary:
                 sf.write(stage / "original.wav", original[0], original[1], subtype="FLOAT")
             edit = (settings or {}).get("normalization", {}).get("policy") in {"inpaint", "continue"}
             sf.write(stage / "sound.wav", audio, sample_rate, subtype="FLOAT" if edit else "PCM_24")
-            (stage / "metadata.json").write_text(json.dumps(record.as_dict(), indent=2), encoding="utf-8")
+            self._write_metadata(stage, record.as_dict())
             (stage / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
             (stage / "waveform.txt").write_text(_waveform_text(audio) + "\n", encoding="utf-8")
-            stage.rename(folder)
+            moved = False
             try:
-                self._upsert(record)
+                with self._db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if folder.exists():
+                        raise FileExistsError(folder)
+                    self._insert(conn, record)
+                    stage.rename(folder)
+                    moved = True
             except BaseException:
-                folder.rename(stage)
+                if moved:
+                    folder.rename(stage)
                 raise
         return record
 
-    def _upsert(self, record: SoundRecord) -> None:
-        with self._db() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO sounds
-                (id, created_at, provider, model, prompt, duration_seconds, sample_rate,
-                 format, source, tags_json, session_id, favorite, path, settings_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.id,
-                    record.created_at,
-                    record.provider,
-                    record.model,
-                    record.prompt,
-                    record.duration_seconds,
-                    record.sample_rate,
-                    record.format,
-                    record.source,
-                    json.dumps(record.tags),
-                    record.session_id,
-                    1 if record.favorite else 0,
-                    self._relative_path(record.path),
-                    json.dumps(record.settings),
-                ),
-            )
+    def _insert(self, conn, record: SoundRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO sounds
+            (id, created_at, provider, model, prompt, duration_seconds, sample_rate,
+             format, source, tags_json, session_id, favorite, path, settings_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.id,
+                record.created_at,
+                record.provider,
+                record.model,
+                record.prompt,
+                record.duration_seconds,
+                record.sample_rate,
+                record.format,
+                record.source,
+                json.dumps(record.tags),
+                record.session_id,
+                1 if record.favorite else 0,
+                self._relative_path(record.path),
+                json.dumps(record.settings),
+            ),
+        )
 
     @staticmethod
     def _filter(query: str | None, favorites: bool) -> tuple[str, list[Any]]:
@@ -275,14 +287,19 @@ class OramLibrary:
         *,
         query: str | None = None,
         favorites: bool = False,
+        before: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Newest first, one page at a time."""
         limit = max(1, min(MAX_PAGE, int(limit)))
         offset = max(0, int(offset))
         where, params = self._filter(query, favorites)
+        if before is not None:
+            where += (" AND " if where else " WHERE ") + "(created_at, id) < (?, ?)"
+            params.extend(before)
+            offset = 0
         with self._db() as conn:
             rows = conn.execute(
-                f"SELECT {_COLUMNS} FROM sounds{where} ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
+                f"SELECT {_COLUMNS} FROM sounds{where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
         return [self._row_to_record(row).as_dict() for row in rows]
@@ -297,24 +314,109 @@ class OramLibrary:
             row = conn.execute(f"SELECT {_COLUMNS} FROM sounds WHERE id = ?", (sound_id,)).fetchone()
         return self._row_to_record(row).as_dict() if row else None
 
-    def delete_sound(self, sound_id: str) -> bool:
-        """Remove a sound's row and its folder. Returns False if it was not found.
+    def _write_metadata(self, folder, record):
+        content = {**record, "path": self._relative_path(record["path"])}
+        with tempfile.TemporaryDirectory(dir=folder) as temp:
+            path = Path(temp) / "metadata.json"
+            path.write_text(json.dumps(content, indent=2), encoding="utf-8")
+            path.replace(folder / "metadata.json")
 
-        Only a folder inside Sounds/ is ever deleted, whatever the row says.
-        """
-        record = self.get_sound(sound_id)
-        if record is None:
-            return False
-        with self._db() as conn:
-            conn.execute("DELETE FROM sounds WHERE id = ?", (sound_id,))
-        folder = Path(record["path"]).parent
+    def _owned(self, path, sid):
+        folder = path.parent
+        return (path.name == "sound.wav" and folder.name == sid and folder.parent.parent.parent == self.sounds_dir
+                and path.resolve() == path)
+
+    def _recover_deletes(self, conn):
+        # A crash before SQLite commits leaves both a row and a staged
+        # folder. Only recover that exact revision, never a reused ID.
+        for folder in self.trash.glob("*/Sounds/*/*/*"):
+            if folder.resolve() != folder:
+                continue
+            row = conn.execute("SELECT path, created_at FROM sounds WHERE id=?", (folder.name,)).fetchone()
+            if not row:
+                continue
+            dest = self._absolute_path(row[0])
+            if not self._owned(dest, folder.name) or dest.parent.exists():
+                continue
+            if folder.relative_to(self.trash).parts[1:] != dest.parent.relative_to(self.root).parts:
+                continue
+            try:
+                data = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+                if data["created_at"] == row[1] and data["id"] == folder.name:
+                    dest.parent.parent.mkdir(parents=True, exist_ok=True)
+                    folder.rename(dest.parent)
+            except (OSError, ValueError, TypeError, KeyError):
+                # Leave the row and staged folder for explicit reconciliation.
+                continue
+
+    def delete_sound(self, sound_id: str) -> bool:
+        """Move a complete asset to local Trash, rolling back on database failure."""
+        moved = False
         try:
-            folder.resolve().relative_to(self.sounds_dir.resolve())
-        except (OSError, ValueError):
+            with self._db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT path FROM sounds WHERE id=?", (sound_id,)).fetchone()
+                if not row:
+                    return False
+                path = self._absolute_path(row[0])
+                if self._owned(path, sound_id):
+                    if not path.is_file():
+                        raise FileNotFoundError(path)
+                    dest = self.trash / uuid.uuid4().hex / path.parent.relative_to(self.root)
+                    if dest.resolve() != dest:
+                        raise ValueError("library Trash must be inside the library")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    path.parent.rename(dest)
+                    moved = True
+                elif path.resolve().is_relative_to(self.sounds_dir):
+                    raise ValueError("library path does not match sound ID")
+                # Legacy references outside Sounds are index-only.
+                conn.execute("DELETE FROM sounds WHERE id=?", (sound_id,))
             return True
-        if folder.resolve() != self.sounds_dir.resolve() and folder.is_dir():
-            shutil.rmtree(folder, ignore_errors=True)
-        return True
+        except BaseException:
+            if moved:
+                dest.rename(path.parent)
+            raise
+
+    def reconcile(self) -> dict:
+        """Restore unindexed assets. Keep ambiguous records and report them."""
+        issues, restored = [], []
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._recover_deletes(conn)
+            rows = dict(conn.execute("SELECT id, path FROM sounds"))
+            for sid, stored in rows.items():
+                if not self._absolute_path(stored).is_file():
+                    issues.append(f"{sid}: missing audio")
+            for folder in sorted(self.sounds_dir.glob("*/*/*")):
+                path = folder / "sound.wav"
+                if not folder.is_dir() or not self._owned(path, folder.name):
+                    continue
+                try:
+                    data = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+                    record = SoundRecord(**data)
+                    if record.id != folder.name:
+                        raise ValueError("ID mismatch")
+                    if record.id in rows:
+                        if self._absolute_path(rows[record.id]) != path:
+                            raise ValueError("duplicate sound ID")
+                        # SQLite is authoritative for indexed favorites and tags.
+                        row = conn.execute(f"SELECT {_COLUMNS} FROM sounds WHERE id=?", (record.id,)).fetchone()
+                        record = self._row_to_record(row)
+                        expected = {**record.as_dict(), "path": self._relative_path(record.path)}
+                        if data != expected:
+                            self._write_metadata(folder, expected)
+                        continue
+                    info = sf.info(path)
+                    if info.frames <= 0 or info.samplerate != record.sample_rate:
+                        raise ValueError("audio does not match metadata")
+                    record.path = str(path)
+                    self._insert(conn, record)
+                    rows[record.id] = record.path
+                    restored.append(record.id)
+                except (OSError, ValueError, TypeError, RuntimeError, sqlite3.IntegrityError) as error:
+                    issues.append(f"{folder.name}: {error}")
+        return {"restored": restored, "issues": issues, "trash": str(self.trash)}
 
     def set_favorite(self, sound_id: str, favorite: bool) -> dict[str, Any] | None:
         with self._db() as conn:
@@ -359,6 +461,8 @@ class OramLibrary:
             target = Path(record["path"])
         if target is None:
             target = self.root
+        if not target.exists():
+            raise FileNotFoundError(target)
         if os.environ.get("ORAM_REVEAL_IN_FINDER") == "1":
             subprocess.run(["/usr/bin/open", "-R", str(target)], check=False)
         return target
@@ -369,7 +473,7 @@ class OramLibrary:
             return
         metadata_path = Path(record["path"]).parent / "metadata.json"
         if metadata_path.parent.is_dir():
-            metadata_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+            self._write_metadata(metadata_path.parent, record)
 
     def _row_to_record(self, row) -> SoundRecord:
         return SoundRecord(

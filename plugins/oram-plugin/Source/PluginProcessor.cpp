@@ -365,6 +365,19 @@ void OramAudioProcessor::toggleReversePlaybackSelected()
     setStatus (enabled ? "reverse playback on" : "reverse playback off");
 }
 
+bool OramAudioProcessor::setLoopRegion (double start, double end, bool enabled)
+{
+    auto controls = core.captureControls();
+    if (! core.setSelectedLoopRegion (start, end, enabled))
+    {
+        setStatus ("Choose a loop end after the start");
+        return false;
+    }
+    pushUndo (std::move (controls));
+    setStatus (enabled ? "set loop region" : "cleared loop region");
+    return true;
+}
+
 void OramAudioProcessor::setSelectedLoopFades (float fadeInPct, float fadeOutPct)
 {
     pushControlsUndo();
@@ -562,7 +575,6 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "set_loop_region")
     {
-        auto controls = core.captureControls();
         const auto enabled = (bool) action.getProperty ("enabled", juce::var (true));
         const auto duration = core.snapshot()[(size_t) core.selectedLayer() - 1].durationSeconds;
         const auto pct = [&] (const char* secondsKey, const char* percentKey, double fallback)
@@ -573,15 +585,8 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
                 return (double) seconds * 100.0 / duration;
             return percent.isVoid() ? fallback : (double) percent;
         };
-        if (! core.setSelectedLoopRegion (pct ("start_seconds", "start_pct", 0.0),
-                                          pct ("end_seconds", "end_pct", 100.0), enabled))
-        {
-            setStatus ("invalid loop region");
-            return false;
-        }
-        pushUndo (std::move (controls));
-        setStatus (enabled ? "set loop region" : "cleared loop region");
-        return true;
+        return setLoopRegion (pct ("start_seconds", "start_pct", 0.0),
+                              pct ("end_seconds", "end_pct", 100.0), enabled);
     }
 
     if (actionName == "apply_effect")

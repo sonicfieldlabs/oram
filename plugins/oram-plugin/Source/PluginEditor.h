@@ -36,7 +36,9 @@ private:
     juce::TextButton clearButton { "Clear" };
     juce::TextButton resetButton { "Reset" };
     juce::TextButton reversePlaybackButton { "Reverse Play" };
-    juce::Slider fadeInSlider, fadeOutSlider;
+    juce::Slider fadeInSlider, fadeOutSlider, loopStart, loopEnd;
+    juce::Label startLabel, endLabel;
+    juce::TextButton fullLoop { "Full" };
     juce::Label fadeInLabel, fadeOutLabel;
     juce::TextButton cancelPlacement { "Cancel placement" };
     juce::TextButton generateButton { "Generate" };

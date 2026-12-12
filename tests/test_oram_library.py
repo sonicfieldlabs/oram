@@ -117,3 +117,64 @@ def test_absolute_paths_from_older_libraries_are_migrated(tmp_path):
     with reopened._db() as conn:
         stored = conn.execute("SELECT path FROM sounds WHERE id = ?", (record.id,)).fetchone()[0]
     assert stored == relative.as_posix()
+
+
+def test_trash_recovery_and_reconciliation_after_move(tmp_path):
+    import json
+
+    lib = OramLibrary(tmp_path / "lib")
+    item = _store(lib, "restore this")
+    lib.set_favorite(item.id, True)
+    path = Path(item.path)
+    relative = path.relative_to(lib.root)
+    assert json.loads(path.with_name("metadata.json").read_text())["path"] == str(relative)
+    dest = lib.trash / "interrupted" / relative.parent
+    dest.parent.mkdir(parents=True)
+    path.parent.rename(dest)
+    lib.root.rename(tmp_path / "moved")
+    moved = OramLibrary(tmp_path / "moved")
+    path = moved.root / relative
+    assert path.is_file() and moved.get_sound(item.id)["favorite"]
+    assert moved.delete_sound(item.id) and not path.exists()
+    trash = next(moved.trash.glob("*/Sounds/*/*/*/sound.wav"))
+    assert moved.reconcile()["restored"] == [] and trash.is_file()
+    trash.parent.rename(path.parent)
+    assert moved.reconcile()["restored"] == [item.id]
+    assert moved.get_sound(item.id)["favorite"] and moved.reconcile()["issues"] == []
+
+
+def test_delete_move_failure_keeps_index_and_file(tmp_path, monkeypatch):
+    import pytest
+
+    lib = OramLibrary(tmp_path)
+    item = _store(lib, "keep this")
+    def refuse(*args):
+        raise OSError("disk unavailable")
+    monkeypatch.setattr(Path, "rename", refuse)
+    with pytest.raises(OSError, match="disk unavailable"):
+        lib.delete_sound(item.id)
+    assert Path(item.path).is_file() and lib.get_sound(item.id)
+
+
+def test_library_keyset_pagination_and_duplicates(tmp_path):
+    import shutil
+
+    import pytest
+
+    lib = OramLibrary(tmp_path)
+    for sid in ("a", "b", "c", "d"):
+        _store(lib, "wind", sound_id=sid)
+    with lib._db() as conn:
+        conn.execute("UPDATE sounds SET created_at='2025-10-01T00:00:00+00:00'")
+    first = lib.list_sounds(limit=2)
+    assert [row["id"] for row in first] == ["d", "c"]
+    _store(lib, "new wind", sound_id="e")
+    lib.delete_sound("c")
+    second = lib.list_sounds(query="wind", before=(first[-1]["created_at"], first[-1]["id"]))
+    assert [row["id"] for row in second] == ["b", "a"]
+    with pytest.raises(FileExistsError):
+        _store(lib, "duplicate", sound_id="a")
+    original = Path(lib.get_sound("a")["path"])
+    shutil.copytree(original.parent, lib.sounds_dir / "2001/01/a")
+    assert any("duplicate" in issue for issue in lib.reconcile()["issues"])
+    assert lib.get_sound("a")["path"] == str(original)
