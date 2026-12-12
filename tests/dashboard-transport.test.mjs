@@ -217,3 +217,13 @@ test('meter packets leave the controls alone and hidden tabs resume at the newes
   document.emit('visibilitychange', {});
   assert.match(timer.textContent, /42/);
 });
+
+const transportCases = JSON.parse(readFileSync(new URL('fixtures/transport.json', import.meta.url), 'utf8'));
+for (const entry of transportCases) {
+  test('shared transport: ' + entry.text, () => {
+    const { actions, byId } = dashboard('local');
+    byId('cmd-input').value = entry.text;
+    byId('btn-submit-command').emit('click', {});
+    assert.deepEqual(actions, [{url: entry.action === 'kill_audio' ? '/api/silence' : '/api/stop', body: {}}]);
+  });
+}

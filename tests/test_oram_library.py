@@ -197,3 +197,20 @@ def test_reconcile_preserves_conflicts_and_reports_damaged_indexed_files(tmp_pat
     issues = library.reconcile()["issues"]
     assert issues and "conflicting revisions" not in issues[0]
     assert json.loads(metadata.read_text()) == old
+
+
+def test_rollback_index_backup_and_reopen(tmp_path):
+    import sqlite3
+
+    from oram_library.rollback import prepare_legacy_index
+
+    library = OramLibrary(tmp_path)
+    item = _store(library, "portable")
+    backup = prepare_legacy_index(library.root)
+    with sqlite3.connect(backup) as old, library._db() as current:
+        assert old.execute("SELECT path FROM sounds").fetchone()[0].startswith("Sounds/")
+        assert current.execute("SELECT path FROM sounds").fetchone()[0] == item.path
+    reopened = OramLibrary(tmp_path)
+    assert reopened.get_sound(item.id)["path"] == item.path
+    with reopened._db() as conn:
+        assert conn.execute("SELECT path FROM sounds").fetchone()[0].startswith("Sounds/")

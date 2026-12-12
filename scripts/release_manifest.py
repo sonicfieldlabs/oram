@@ -15,11 +15,13 @@ from pathlib import Path
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", required=True, type=Path)
+    parser.add_argument("--staged-app", type=Path, help="override the directory containing ORAM.app and ORAM.dmg")
+    parser.add_argument("--staged-plugins", type=Path, help="override the directory containing the plug-in zips")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
-    staged = root / "apps/macos/dist"
-    native = root / "plugins/oram-plugin/dist/macos"
+    staged = args.staged_app or root / "apps/macos/dist"
+    native = args.staged_plugins or root / "plugins/oram-plugin/dist/macos"
     files = [args.wheel, staged / "ORAM.dmg"]
 
     def check_version(value: str, name: str) -> None:

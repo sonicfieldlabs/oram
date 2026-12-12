@@ -160,9 +160,16 @@ class OramLibrary:
         return path if path.is_absolute() else self.root / path
 
     def _migrate_paths(self, conn: sqlite3.Connection) -> None:
-        rows = conn.execute("SELECT id, path FROM sounds WHERE path LIKE '/%'").fetchall()
+        rows = conn.execute("SELECT id, path FROM sounds WHERE path NOT LIKE 'Sounds/%'").fetchall()
         for sound_id, stored in rows:
             relative = self._relative_path(stored)
+            # v0.4.3 stored the supplied root verbatim, even for relative
+            # library locations. Rebase only a complete managed asset.
+            parts = Path(stored).parts
+            if len(parts) >= 5 and parts[-5] == "Sounds" and parts[-2:] == (sound_id, "sound.wav"):
+                candidate = Path(*parts[-5:])
+                if self._owned(self.root / candidate, sound_id):
+                    relative = candidate.as_posix()
             if relative != stored:
                 conn.execute("UPDATE sounds SET path = ? WHERE id = ?", (relative, sound_id))
 

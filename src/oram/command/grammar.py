@@ -182,10 +182,10 @@ def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | Non
     if re.fullmatch(r"retrigger(?: layer (?:[1-4]|one|two|three|four))?", text):
         return RetriggerAction(target=_target(entities))
 
-    if re.match(r"stop\s+record", text) or re.match(r"stop(\s+(it|that|the\s+take))?$", text):
+    if re.match(r"stop\s+record", text) or re.match(r"stop(\s+(it|that|the\s+take|overdub))?$", text):
         return StopRecordingAction()
 
-    if re.match(r"(kill|silence|stop\s+all)(?:\s+(?:audio|sound|sounds))?$", text):
+    if re.match(r"(kill|silence|stop\s+all)(?:\s+(?:audio|sound|sounds|all))?$", text):
         return KillAudioAction()
 
     if re.match(r"(record|rec|overdub)\b", text) and re.search(r"seconds?\b", text):

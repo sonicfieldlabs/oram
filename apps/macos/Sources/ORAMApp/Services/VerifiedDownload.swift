@@ -23,6 +23,7 @@ enum VerifiedDownload {
 
     static func expectedDigest(for name: String, manifest: Data) throws -> String {
         guard let text = String(data: manifest, encoding: .utf8) else { throw failure("Invalid SHA256SUMS.") }
+        var result: String?
         for line in text.split(whereSeparator: \.isNewline) {
             let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
             guard parts.count == 2 else { continue }
@@ -31,9 +32,11 @@ enum VerifiedDownload {
             guard parts[0].count == 64, parts[0].allSatisfy(\.isHexDigit) else {
                 throw failure("Invalid SHA-256 for \(name).")
             }
-            return parts[0].lowercased()
+            if result != nil { throw failure("Duplicate SHA-256 for \(name).") }
+            result = parts[0].lowercased()
         }
-        throw failure("SHA256SUMS does not list \(name).")
+        guard let result else { throw failure("SHA256SUMS does not list \(name).") }
+        return result
     }
 
     static func publish(_ download: URL, name: String, digest: String, in directory: URL) throws -> URL {
@@ -50,6 +53,8 @@ enum VerifiedDownload {
         try manager.copyItem(at: download, to: staged)
         let handle = try FileHandle(forReadingFrom: staged)
         defer { try? handle.close() }
+        guard try handle.seekToEnd() > 0 else { throw failure("Empty update download.") }
+        try handle.seek(toOffset: 0)
         var hash = SHA256()
         while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
             try Task.checkCancellation()
@@ -58,7 +63,8 @@ enum VerifiedDownload {
         let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
         guard actual == digest else { throw failure("SHA-256 mismatch for \(name).") }
 
-        let suffix = name.hasSuffix(".app.zip") ? ".app.zip" : "." + (name as NSString).pathExtension
+        let ext = (name as NSString).pathExtension
+        let suffix = name.hasSuffix(".app.zip") ? ".app.zip" : ext.isEmpty ? "" : "." + ext
         let stem = name.dropLast(suffix.count)
         var number = 1
         while true {

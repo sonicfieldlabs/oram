@@ -290,6 +290,31 @@ static void checkDaemonJobs()
     p.setPlayHead (nullptr);
 }
 
+static void checkTransport (const juce::File& fixture)
+{
+    const auto cases = juce::JSON::parse (fixture);
+    require (cases.isArray() && cases.size() > 0, "missing transport fixture");
+    OramAudioProcessor processor;
+    processor.prepareToPlay (48000, 128);
+    for (const auto& entry : *cases.getArray())
+    {
+        const auto command = entry.getProperty ("text", {}).toString();
+        const auto stop = entry.getProperty ("action", {}).toString() == "stop_recording";
+        if (stop)
+        {
+            processor.startRecordingSelected (false);
+            runBlocks (processor, 1, 128, 0.125f);
+            require (processor.audioCore().snapshot()[0].recording, "active take");
+        }
+        processor.requestCommand (command);
+        auto state = processor.audioCore().snapshot()[0];
+        require (stop ? ! state.recording && ! state.empty : state.muted,
+                 "plug-in transport: " + command.toStdString());
+        if (! stop)
+            processor.audioCore().toggleMuteSelected();
+    }
+}
+
 int main (int argc, char** argv)
 {
     const juce::ScopedJuceInitialiser_GUI juce;
@@ -299,7 +324,9 @@ int main (int argc, char** argv)
         checkUndoRedo();
         checkHostStateRoundTrip();
         checkDaemonJobs();
-        if (argc == 2)
+        if (argc >= 3)
+            checkTransport (juce::File (argv[2]));
+        if (argc >= 2)
             writeHostTake (juce::File (argv[1]));
     }
     catch (const std::exception& error)

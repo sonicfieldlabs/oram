@@ -78,8 +78,8 @@
 
   function transportEndpoint(text) {
     const command = text.trim().toLowerCase().replace(/[.!?]+$/, '');
-    if (/^stop(?:\s+(?:it|that|the take|recording))?$/.test(command)) return '/api/stop';
-    if (/^(kill|silence|stop all)(?:\s+(?:audio|sounds?))?$/.test(command)) return '/api/silence';
+    if (/^stop(?:\s+(?:it|that|the take|recording|overdub))?$/.test(command)) return '/api/stop';
+    if (/^(kill|silence|stop all)(?:\s+(?:audio|sounds?|all))?$/.test(command)) return '/api/silence';
     return null;
   }
 

@@ -30,12 +30,18 @@ jobs:
           persist-credentials: false
       - name: Stage unsigned app
         run: apps/macos/script/build_and_run.sh --no-open
+      - name: Verify staged application and Swift package
+        run: |
+          codesign --verify --deep --strict apps/macos/dist/ORAM.app
+          plutil -lint apps/macos/dist/ORAM.app/Contents/Info.plist
+          swift test --package-path apps/macos --disable-xctest
       - name: Build and validate native core
-        if: inputs.full
+        if: inputs.full || startsWith(github.ref, 'refs/tags/')
         run: |
           git clone --depth 1 --branch 8.0.17-security https://github.com/juce-framework/JUCE.git plugins/oram-plugin/JUCE
           cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DCMAKE_BUILD_TYPE=Release -DORAM_BUILD_TESTS=ON
           cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTests ORAMAUSmoke ORAMVST3Smoke ORAMPlugin_All --parallel 3
+          ORAM_PLUGIN_BUILD_TYPE=Release plugins/oram-plugin/scripts/validate_macos.sh
           ctest --test-dir plugins/oram-plugin/build --output-on-failure
       - name: Package zip, dmg and SHA256SUMS
         # the app checks GitHub's latest-release API for updates; no appcast feed is needed
@@ -44,6 +50,10 @@ jobs:
           VERSION="$(awk -F'"' '/^version = / {print $2; exit}' pyproject.toml)"
           TAG="${GITHUB_REF_NAME:-v${VERSION}}"
           [[ "$TAG" == v* ]] || TAG="v${VERSION}"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$TAG" != "v$VERSION" ]]; then
+            echo "Release tag must match the package version" >&2
+            exit 1
+          fi
           mkdir -p dist-release
           ZIP="dist-release/ORAM-${VERSION}-macOS-arm64.app.zip"
           DMG="dist-release/ORAM-${VERSION}-macOS-arm64.dmg"
