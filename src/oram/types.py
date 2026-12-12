@@ -158,6 +158,7 @@ class Layer:
     reverse: bool = False
     inpaint_regions: list[tuple[int, int]] = field(default_factory=list)
     speed: float = 1.0
+    one_shot: bool = False
     pitch_semitones: float = 0.0
     filter_type: str | None = None
     filter_cutoff_hz: float | None = None
@@ -191,6 +192,8 @@ class Layer:
         # int(playhead) stays the public integer view; the mixer resyncs
         # _phase whenever control code rewrites playhead directly.
         object.__setattr__(self, "_effect_epoch", 0)
+        object.__setattr__(self, "_ended", False)
+        object.__setattr__(self, "_gain", None)
         object.__setattr__(self, "_phase", 0.0)
         object.__setattr__(self, "_clock", None)  # constant-speed run, mixer-owned
         # FilteredRegion for the current buffer and range, read by the mixer above

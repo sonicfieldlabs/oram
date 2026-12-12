@@ -54,6 +54,9 @@ class Playback(NamedTuple):
     speed: float
     reverse: bool
 
+    def remaining(self) -> int:
+        return max(1, math.ceil(snap_frame((self.end - self.start - self.phase) / self.speed)))
+
     def advance(self, layer: Layer, frames: int) -> None:
         """Advance from the last seek or parameter change without accumulating
         rounding errors from repeatedly adding a large absolute offset.
@@ -63,6 +66,11 @@ class Playback(NamedTuple):
         if not span:
             layer._clock = None
             layer.playhead, layer._phase = 0, 0.0
+            return
+        if layer.one_shot and (layer._ended or frames >= self.remaining()):
+            layer._ended = True
+            layer.playhead, layer._phase = self.end - 1, float(self.end - 1)
+            layer._clock = None
             return
         if (clock is not None and clock.start == self.start and clock.end == self.end
                 and clock.speed == self.speed and clock.position == absolute_position(layer)):

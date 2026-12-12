@@ -98,6 +98,7 @@ def _settings(layer: Layer, meta: dict, rate: int, frames: int) -> None:
             setattr(layer, key, _number(playback[key]))
     if playback.get("filter_type") is not None:
         layer.filter_type = _text(playback["filter_type"])
+    layer.one_shot = _flag(playback.get("one_shot", False))
     layer.solo = _flag(playback.get("solo", False))
     layer.reverse = _flag(playback.get("reverse", False))
     layer.layer_mode = LayerMode(playback.get("layer_mode", layer.layer_mode.value))

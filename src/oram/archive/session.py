@@ -205,7 +205,7 @@ def _save_session(
                     "muted": layer.muted,
                     "playback": {
                         "volume": layer.volume, "pan": layer.pan, "solo": layer.solo,
-                        "speed": layer.speed, "reverse": layer.reverse,
+                        "speed": layer.speed, "reverse": layer.reverse, "one_shot": layer.one_shot,
                         "pitch_semitones": layer.pitch_semitones, "filter_type": layer.filter_type,
                         "filter_cutoff_hz": layer.filter_cutoff_hz, "reverb_amount": layer.reverb_amount,
                         "grain_density": layer.grain_density, "grain_size_ms": layer.grain_size_ms,

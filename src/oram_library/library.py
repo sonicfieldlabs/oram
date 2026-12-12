@@ -178,6 +178,7 @@ class OramLibrary:
         session_id: str | None = None,
         sound_id: str | None = None,
         settings: dict | None = None,
+        original: tuple[np.ndarray, int] | None = None,
     ) -> SoundRecord:
         """Write generated audio and metadata to the library."""
 
@@ -209,7 +210,10 @@ class OramLibrary:
         with tempfile.TemporaryDirectory(dir=folder.parent) as temporary:
             stage = Path(temporary) / "sound"
             stage.mkdir()
-            sf.write(stage / "sound.wav", audio, sample_rate, subtype="PCM_24")
+            if original is not None:
+                sf.write(stage / "original.wav", original[0], original[1], subtype="FLOAT")
+            edit = (settings or {}).get("normalization", {}).get("policy") in {"inpaint", "continue"}
+            sf.write(stage / "sound.wav", audio, sample_rate, subtype="FLOAT" if edit else "PCM_24")
             (stage / "metadata.json").write_text(json.dumps(record.as_dict(), indent=2), encoding="utf-8")
             (stage / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
             (stage / "waveform.txt").write_text(_waveform_text(audio) + "\n", encoding="utf-8")

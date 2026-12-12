@@ -440,6 +440,7 @@ class LayerManager:
         for layer in self.layers:
             with layer._buf_lock:
                 layer.solo = False
+                layer._gain = None
                 layer.playhead = 0
                 layer._phase = 0.0
                 layer._clock = None
@@ -519,9 +520,11 @@ class LayerManager:
         model: str = "",
         volume: float | None = None,
         expected_take: int | None = None,
+        one_shot: bool = False,
+        preserve_source: bool = False,
     ) -> Layer | None:
         """Assign generated audio and metadata in one layer lock."""
-        audio = coerce_audio_buffer(audio)
+        audio = coerce_audio_buffer(audio, peak=0 if preserve_source else 0.98)
         if audio.shape[0] == 0:
             raise ValueError("audio buffer must contain at least one sample")
 
@@ -538,6 +541,7 @@ class LayerManager:
             layer.state = LayerState.ACTIVE
             layer.muted = False
             self._reset_playback_modifiers(layer)
+            layer.one_shot = one_shot
             if volume is not None:
                 layer.volume = float(volume)
             self._reset_loop_region(layer)
@@ -594,6 +598,7 @@ class LayerManager:
                 layer.looper.fade_out_samples = 0
             self._clamp_loop_fades(layer)
             if enabled:
+                layer.one_shot = layer._ended = False
                 layer.layer_mode = LayerMode.LOOPER
                 if not start <= absolute_position(layer) < end:
                     layer.playhead = start
@@ -656,6 +661,8 @@ class LayerManager:
     @staticmethod
     def _reset_playback_modifiers(layer: Layer) -> None:
         """clear per-buffer playback/DSP state when fresh audio is assigned."""
+        layer.one_shot = layer._ended = False
+        layer._gain = None
         layer._clock = None
         layer._aa_cache = None
         layer._swap_fade = None
@@ -819,6 +826,7 @@ def copy_layer(layer: Layer) -> Layer:
             effects_applied=list(layer.effects_applied), waveform_data=list(layer.waveform_data),
             inpaint_regions=list(layer.inpaint_regions),
         )
+        clone._ended = layer._ended
         clone._phase = absolute_position(layer)
         clone._aa_cache = layer._aa_cache
     if clone.buffer.flags.writeable:

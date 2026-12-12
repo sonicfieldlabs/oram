@@ -75,6 +75,7 @@ _NO_HISTORY_ACTIONS = frozenset({
     "name_session",
     "quit",
     "stop_recording",
+    "retrigger",
     "undo",
     "redo",
     "generate_layer",
@@ -187,6 +188,7 @@ def layer_state(layer, layers=None) -> dict[str, Any]:
         "state": layer.state.value,
         "source_type": layer.source_type.value,
         "layer_mode": layer.layer_mode.value,
+        **({"one_shot": True, "playback_ended": layer._ended} if layer.one_shot else {}),
         **({"preparing_playback": True} if not empty and layer.layer_mode == LayerMode.SAMPLER
            and waiting_for_filter(layer, playback_transport(layer)) else {}),
         "duration": round(layer.duration_seconds, 3),
@@ -208,7 +210,7 @@ def layer_state(layer, layers=None) -> dict[str, Any]:
         "generation_engine": layer.generation_engine.value,
         "engine_provider": layer.engine_provider,
         "waveform": waveform,
-        "playhead_pct": 0.0 if empty else round(layer.playhead / length * 100, 1),
+        "playhead_pct": 0.0 if empty else 100.0 if layer._ended else round(layer.playhead / length * 100, 1),
         "waveform_revision": layer.waveform_revision,
         **{key: value for key, value in loop.items() if key != "loop_duration_seconds"},
         **fades,
@@ -567,7 +569,8 @@ class OramRuntime:
             self.append_log(f"recorded layer {layer.slot + 1} ({layer.duration_seconds:.1f}s)")
         self.router.on_record_complete(layer)
 
-    def _store_generated(self, audio, prompt, provider, engine, tags=(), *, sample_rate, session_id, settings):
+    def _store_generated(self, audio, prompt, provider, engine, tags=(), *, sample_rate, session_id, settings,
+                         original=None):
         return self.library.store_sound(
             audio,
             sample_rate,
@@ -576,6 +579,7 @@ class OramRuntime:
             model=engine or "auto",
             session_id=session_id,
             settings=settings,
+            original=original,
             tags=list(tags),
         )
 
@@ -674,7 +678,7 @@ class OramRuntime:
             if reply["status"] == "error":
                 return ActionResult.reject(reply["message"], reply["error"])
             return ActionResult(reply["message"], Outcome(reply["outcome"]), changed=reply["changed"])
-        if name in _NO_HISTORY_ACTIONS and name not in {"select_layer", "kill_audio", "set_mode", "name_session"}:
+        if name in _NO_HISTORY_ACTIONS and name not in {"select_layer", "kill_audio", "set_mode", "name_session", "retrigger"}:
             return self.router.route(action, raw_text=raw_text)
         with self.mutate_lock:
             if name in _NO_HISTORY_ACTIONS:

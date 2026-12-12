@@ -112,6 +112,12 @@ class StopRecordingAction(BaseModel):
     action: Literal["stop_recording"] = "stop_recording"
 
 
+class RetriggerAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["retrigger"] = "retrigger"
+    target: int | Literal["selected"] = "selected"
+
+
 class KillAudioAction(BaseModel):
     """immediately silence all ORAM audio activity."""
 
@@ -562,6 +568,7 @@ class UnknownAction(BaseModel):
 OramAction = Annotated[
     RecordAction
     | StopRecordingAction
+    | RetriggerAction
     | KillAudioAction
     | OverdubAction
     | SelectLayerAction

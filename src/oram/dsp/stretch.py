@@ -7,6 +7,8 @@ locking) so a loop can stretch or transpose without losing its length.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 _EPS = 1e-12
@@ -43,8 +45,12 @@ def time_stretch(
 
     if n_fft is None:
         n_fft = 1 << int(np.ceil(np.log2(max(256, sample_rate * 0.045))))
+    if n_fft < 16 or n_fft % 2:
+        raise ValueError("FFT length must be even and at least 16")
     hop = n_fft // 4
 
+    if os.getenv("ORAM_DSP_PROFILE") != "classic":
+        return _stretch_linked(buffer, ratio, sample_rate, n_fft)
     mono_channels = [buffer] if buffer.ndim == 1 else [
         np.ascontiguousarray(buffer[:, ch]) for ch in range(buffer.shape[1])
     ]
@@ -135,3 +141,86 @@ def _stretch_mono(x: np.ndarray, ratio: float, n_fft: int, hop: int, out_len: in
     if result.shape[0] < out_len:
         result = np.pad(result, (0, out_len - result.shape[0]))
     return result.astype(np.float32)
+
+
+def _stretch_linked(buffer, ratio, rate, size):
+    """Link the spectral rotation across channels and anchor time zero.
+
+    Output window centres are on an integer grid. Derive every input
+    centre from it so rounding never accumulates across long recordings.
+    """
+    x = np.asarray(buffer, np.float32).reshape(len(buffer), -1)
+    length = max(1, round(len(x) * ratio))
+    if len(x) < 4:
+        return x[np.minimum((np.arange(length) / ratio).astype(int), len(x) - 1)].reshape(
+            (length,) + buffer.shape[1:])
+    half = size // 2
+    hop = max(1, int(size * min(ratio, 1) / 4))
+    win = np.hanning(size).astype(np.float32)
+    out = np.zeros((length + 2 * size, x.shape[1]), np.float32)
+    weights = np.zeros(len(out), np.float32)
+    # Separate isolated attacks so overlap-add cannot repeat or smear
+    # them. Both channels use the same detector, masks and insertion points.
+    sustain, attacks = _split_attacks(x, rate)
+    padding = 3 * size
+    padded = np.pad(sustain, ((padding, padding), (0, 0)), mode="reflect")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, size, axis=0)
+    omega = np.arange(half + 1) * (2 * np.pi / size)
+    centres = np.arange(-half, length + half, hop)
+    prev = None
+    rotation = np.zeros(half + 1)
+    prev_centre = 0
+    win_sq = win * win
+    for first in range(0, len(centres), 64):
+        batch = centres[first:first + 64]
+        inputs = np.rint(batch / ratio).astype(int)
+        spectra = np.fft.rfft(windows[inputs + padding - half] * win, axis=-1)
+        for frame, current in zip(spectra, inputs, strict=True):
+            if prev is not None:
+                step = current - prev_centre
+                cross = (frame * prev.conj()).sum(axis=0)
+                error = np.angle(cross * np.exp(-1j * omega * step))
+                rotation += (omega + error / step) * (hop - step)
+                magnitude = np.abs(frame).sum(axis=0)
+                peaks = np.flatnonzero((magnitude[1:-1] > magnitude[:-2]) &
+                                       (magnitude[1:-1] >= magnitude[2:])) + 1
+                if len(peaks):
+                    cuts = (peaks[:-1] + peaks[1:]) // 2 + 1
+                    rotation = np.repeat(rotation[peaks], np.diff(np.r_[0, cuts, len(rotation)]))
+                rotation[0] = rotation[-1] = 0
+            prev, prev_centre = frame.copy(), current
+            frame *= np.exp(1j * rotation)
+        frames = np.fft.irfft(spectra, n=size, axis=-1) * win
+        for frame, centre in zip(frames, batch, strict=True):
+            start = centre + half
+            out[start:start + size] += frame.T
+            weights[start:start + size] += win_sq
+    result = out[size:size + length]
+    result /= np.maximum(weights[size:size + length, None], 1e-8)
+    for index, offset, attack in attacks:
+        start = min(length - 1, round(index * ratio)) - offset
+        lo, hi = max(0, start), min(length, start + len(attack))
+        result[lo:hi] += attack[lo - start:hi - start]
+    return result.reshape((length,) + buffer.shape[1:])
+
+
+def _split_attacks(x, rate):
+    """Preserve short, high-crest events with a tapered residual."""
+    from scipy.signal import find_peaks
+
+    env = np.max(np.abs(x), axis=1)
+    width = max(8, round(rate * 0.004))
+    peaks = find_peaks(np.pad(env, 1), height=max(1e-7, env.max() * 0.03), distance=width * 3)[0] - 1
+    sustain = x.copy()
+    attacks = []
+    for p in peaks:
+        lo, hi = max(0, p - width), min(len(x), p + 2 * width)
+        local = env[lo:hi]
+        if env[p] ** 2 < 9 * np.mean(local * local):
+            continue
+        rel = np.arange(lo - p, hi - p) / width
+        mask = 0.5 + 0.5 * np.cos(np.pi * np.clip(np.abs(rel - 0.5) - 0.5, 0, 1))
+        transient = x[lo:hi] * mask[:, None].astype(np.float32)
+        sustain[lo:hi] -= transient
+        attacks.append((int(p), int(p - lo), transient))
+    return sustain, attacks
