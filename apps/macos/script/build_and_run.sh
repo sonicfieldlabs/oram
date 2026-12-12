@@ -8,8 +8,11 @@ BUNDLE_ID="com.sonicfieldlabs.oram"
 APP_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_ROOT/pyproject.toml")"
 APP_VERSION="${APP_VERSION:-0.0.0}"
 BUILD_CONFIGURATION="${ORAM_BUILD_CONFIGURATION:-release}"
-DIST_DIR="$ROOT_DIR/dist"
+DIST_DIR="${ORAM_APP_DIST_DIR:-$ROOT_DIR/dist}"
 mkdir -p "$DIST_DIR"
+FINAL="$DIST_DIR/$APP_NAME.app"
+PREVIOUS="$DIST_DIR/.$APP_NAME.previous"
+if [[ -e "$PREVIOUS" && ! -e "$FINAL" ]]; then mv "$PREVIOUS" "$FINAL"; fi
 STAGE="$(mktemp -d "$DIST_DIR/.stage.XXXXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 APP_DIR="$STAGE/$APP_NAME.app"
@@ -125,9 +128,6 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 # Keep the previous local build until staging and verification succeed.
-FINAL="$DIST_DIR/$APP_NAME.app"
-PREVIOUS="$DIST_DIR/.$APP_NAME.previous"
-if [[ -e "$PREVIOUS" && ! -e "$FINAL" ]]; then mv "$PREVIOUS" "$FINAL"; fi
 if [[ -e "$FINAL" ]]; then
   rm -rf "$PREVIOUS"
   mv "$FINAL" "$PREVIOUS"

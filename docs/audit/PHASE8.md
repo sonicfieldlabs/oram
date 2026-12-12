@@ -29,6 +29,12 @@ swift test --disable-xctest --build-system native -Xswiftc "-F$F" \
 
 For an actual return to v0.4.3, quit the app and daemon, keep a copy of the library and sessions, then run `python -m oram_library.rollback "/path/to/ORAM Library"` with the **candidate** installed. This saves and verifies a backup of the SQLite index and converts managed paths to absolute paths for the older reader. Keep the library in place for that version. On return to the candidate, launch normally to migrate paths. Open the preserved earlier archive in the older build. Do not overwrite a migrated session with the older writer.
 
+## Package recovery
+
+The local Mac and plug-in scripts assemble complete packages under a temporary directory on the destination volume. They check each image or archive before moving any output, publish checksums last and restore the earlier files if a move fails. A transient disk image verification failure left the previous DMG byte-identical and the app signature valid. Verification retries once in case macOS still holds the newly created image open. The [publication tests](../../tests/test_release_packaging.py) exercise incomplete input, a failed second move, overlapping publication and success.
+
+If a process is killed during publication, let any running builds finish. Inspect the hidden `.oram-publishing` and `.package.*` folders in the output directory. The former holds the previous files already moved aside. Restore those alongside the unchanged files, verify the set against its original checksums and remove the empty `.oram-publishing` directory before retrying.
+
 ## Audio measurements
 
 [Raw runs](phase8.jsonl) use [the Phase 5 harness](phase5.py) with three runs of 4,000 blocks per case. The historical comparison uses matching `base` rows in [phase5.jsonl](phase5.jsonl). Hashes matched across all 21 matched audio workloads. There were zero capture losses, writer drops or callback errors. Every written file matched its rendered samples. These offline timings include scheduler jitter.

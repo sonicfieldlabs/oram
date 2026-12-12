@@ -4,10 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_NAME="ORAM"
-APP_DIR="$DIST_DIR/$APP_NAME.app"
-DMG_PATH="$DIST_DIR/$APP_NAME-signed.dmg"
-CHECKSUMS_PATH="$DIST_DIR/checksums-signed.txt"
-
 if [[ -z "${ORAM_DEVELOPER_ID_APP:-}" ]]; then
   cat >&2 <<'EOF'
 Set ORAM_DEVELOPER_ID_APP to your Developer ID Application identity.
@@ -17,7 +13,10 @@ EOF
   exit 2
 fi
 
-"$ROOT_DIR/script/build_and_run.sh" --no-open >/dev/null
+source "$ROOT_DIR/../../scripts/stage_macos.sh"
+ORAM_APP_DIST_DIR="$STAGE" "$ROOT_DIR/script/build_and_run.sh" --no-open >/dev/null
+APP_DIR="$STAGE/ORAM.app"
+DMG_PATH="$STAGE/ORAM-signed.dmg"
 
 if [[ -x "$APP_DIR/Contents/Resources/bin/uv" ]]; then
   codesign --force --timestamp --options runtime --sign "$ORAM_DEVELOPER_ID_APP" \
@@ -27,7 +26,6 @@ fi
 codesign --force --timestamp --options runtime --sign "$ORAM_DEVELOPER_ID_APP" "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-rm -f "$DMG_PATH"
 hdiutil create -volname "$APP_NAME" -srcfolder "$APP_DIR" -ov -format UDZO "$DMG_PATH"
 codesign --force --timestamp --sign "$ORAM_DEVELOPER_ID_APP" "$DMG_PATH"
 
@@ -37,9 +35,7 @@ if [[ -n "${ORAM_NOTARY_PROFILE:-}" ]]; then
   xcrun stapler validate "$DMG_PATH"
 fi
 
-(
-  cd "$DIST_DIR"
-  shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$CHECKSUMS_PATH")"
-)
-
-echo "$DMG_PATH"
+hdiutil verify "$DMG_PATH" || { sleep 1; hdiutil verify "$DMG_PATH"; }
+(cd "$STAGE" && shasum -a 256 ORAM-signed.dmg > checksums-signed.txt)
+publish_packages ORAM.app ORAM-signed.dmg checksums-signed.txt
+echo "$DIST_DIR/ORAM-signed.dmg"

@@ -10,12 +10,7 @@ SIGN_IDENTITY="${ORAM_PLUGIN_SIGN_IDENTITY:--}"
 
 ORAM_PLUGIN_BUILD_TYPE="$CONFIGURATION" "$ROOT_DIR/scripts/build.sh"
 
-mkdir -p "$DIST_DIR"
-rm -f \
-  "$DIST_DIR/ORAM-AU-$CONFIGURATION.zip" \
-  "$DIST_DIR/ORAM-VST3-$CONFIGURATION.zip" \
-  "$DIST_DIR/ORAM-Standalone-$CONFIGURATION.zip" \
-  "$DIST_DIR/checksums.txt"
+source "$ROOT_DIR/../../scripts/stage_macos.sh"
 
 for bundle in "$ARTEFACT_DIR/AU/ORAM.component" "$ARTEFACT_DIR/VST3/ORAM.vst3" "$ARTEFACT_DIR/Standalone/ORAM.app"; do
   if [[ -d "$bundle" ]]; then
@@ -34,19 +29,22 @@ for bundle in "$ARTEFACT_DIR/AU/ORAM.component" "$ARTEFACT_DIR/VST3/ORAM.vst3" "
   fi
 done
 
-ditto -c -k --keepParent "$ARTEFACT_DIR/AU/ORAM.component" "$DIST_DIR/ORAM-AU-$CONFIGURATION.zip"
-ditto -c -k --keepParent "$ARTEFACT_DIR/VST3/ORAM.vst3" "$DIST_DIR/ORAM-VST3-$CONFIGURATION.zip"
-ditto -c -k --keepParent "$ARTEFACT_DIR/Standalone/ORAM.app" "$DIST_DIR/ORAM-Standalone-$CONFIGURATION.zip"
+ditto -c -k --keepParent "$ARTEFACT_DIR/AU/ORAM.component" "$STAGE/ORAM-AU-$CONFIGURATION.zip"
+ditto -c -k --keepParent "$ARTEFACT_DIR/VST3/ORAM.vst3" "$STAGE/ORAM-VST3-$CONFIGURATION.zip"
+ditto -c -k --keepParent "$ARTEFACT_DIR/Standalone/ORAM.app" "$STAGE/ORAM-Standalone-$CONFIGURATION.zip"
 
 (
-  cd "$DIST_DIR"
+  cd "$STAGE"
+  for package in *.zip; do unzip -tq "$package"; done
   shasum -a 256 ORAM-AU-"$CONFIGURATION".zip ORAM-VST3-"$CONFIGURATION".zip ORAM-Standalone-"$CONFIGURATION".zip > checksums.txt
 )
 
 if [[ -n "${ORAM_PLUGIN_NOTARY_PROFILE:-}" ]]; then
-  xcrun notarytool submit "$DIST_DIR/ORAM-AU-$CONFIGURATION.zip" --keychain-profile "$ORAM_PLUGIN_NOTARY_PROFILE" --wait
-  xcrun notarytool submit "$DIST_DIR/ORAM-VST3-$CONFIGURATION.zip" --keychain-profile "$ORAM_PLUGIN_NOTARY_PROFILE" --wait
-  xcrun notarytool submit "$DIST_DIR/ORAM-Standalone-$CONFIGURATION.zip" --keychain-profile "$ORAM_PLUGIN_NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$STAGE/ORAM-AU-$CONFIGURATION.zip" --keychain-profile "$ORAM_PLUGIN_NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$STAGE/ORAM-VST3-$CONFIGURATION.zip" --keychain-profile "$ORAM_PLUGIN_NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$STAGE/ORAM-Standalone-$CONFIGURATION.zip" --keychain-profile "$ORAM_PLUGIN_NOTARY_PROFILE" --wait
 fi
 
+publish_packages "ORAM-AU-$CONFIGURATION.zip" "ORAM-VST3-$CONFIGURATION.zip" \
+  "ORAM-Standalone-$CONFIGURATION.zip" checksums.txt
 echo "$DIST_DIR"

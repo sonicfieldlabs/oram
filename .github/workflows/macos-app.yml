@@ -59,6 +59,8 @@ jobs:
           DMG="dist-release/ORAM-${VERSION}-macOS-arm64.dmg"
           ditto -c -k --sequesterRsrc --keepParent apps/macos/dist/ORAM.app "$ZIP"
           hdiutil create -volname "ORAM ${VERSION}" -srcfolder apps/macos/dist/ORAM.app -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG" || { sleep 1; hdiutil verify "$DMG"; }
+          unzip -tq "$ZIP"
           (cd dist-release && shasum -a 256 "$(basename "$ZIP")" "$(basename "$DMG")" > SHA256SUMS)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
