@@ -63,6 +63,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         from stable_audio_3 import StableAudioModel
 
         self.model = StableAudioModel.from_pretrained(model_id, device=resolved_device)
+        self.loaded_loras.clear()
         self.loaded_model_id = model_id
         self.current_device = resolved_device
         self.last_error = None
@@ -133,6 +134,9 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         }
 
     def _generate_with_model(self, request, mode: str) -> GenerationResult:
+        # Never inherit an earlier request's checkpoint or strength.
+        if self.loaded_loras:
+            self.model = None
         if self.model is None or self.loaded_model_id != request.model:
             device = self.current_device if self.current_device != "unknown" else "auto"
             self.load_model(request.model, device)
@@ -189,7 +193,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
                 mode=mode,
                 provider=self.provider_id,
                 model=request.model,
-                seed=seed + index if request.seed >= 0 else seed,
+                seed=seed,  # The Python pipeline receives one seed for the whole batch.
                 output_audio_path=audio_path,
                 sample_rate=sample_rate,
                 status="done",

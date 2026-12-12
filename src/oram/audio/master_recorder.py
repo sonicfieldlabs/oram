@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -11,9 +12,13 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from oram.audio.publication import publish_audio
+
 
 class MasterBusRecorder:
     """stream copied master-output blocks to a WAV file on a worker thread."""
+
+    STOP_TIMEOUT = 10.0
 
     def __init__(
         self,
@@ -31,34 +36,59 @@ class MasterBusRecorder:
         self._thread: threading.Thread | None = None
         self._path: Path | None = None
         self._active = False
+        self._stop_pending = False
         self._samples_written = 0
         self._dropped_blocks = 0
+        self._dropped_frames = 0
+        self._partial: Path | None = None
         self._started_at = 0.0
         self._writer_error: Exception | None = None
         self._lock = threading.Lock()
 
     @property
     def active(self) -> bool:
-        return self._active
+        return self._active and self._writer_error is None
+
+    def status(self) -> dict[str, Any]:
+        # Polling must stay responsive while stop() waits for disk IO.
+        pending = self._stop_pending
+        thread = self._thread
+        finishing = pending and thread is not None and thread.is_alive()
+        ready = pending and not finishing and self._writer_error is None
+        return {
+            "active": self.active,
+            "finishing": finishing,
+            "pending": pending,
+            "path": str(self._path) if ready and self._path else "",
+            "elapsed": round(self.elapsed_seconds, 3),
+            "samples": self._samples_written,
+            "dropped_blocks": self._dropped_blocks,
+            "dropped_frames": self._dropped_frames,
+            "error": str(self._writer_error) if self._writer_error else "",
+            "partial_path": str(self._partial) if self._partial else "",
+        }
 
     @property
     def elapsed_seconds(self) -> float:
-        if not self._active or self._started_at <= 0:
-            return 0.0
+        if not self.active or self._started_at <= 0:
+            return self._received / self.sample_rate
         return max(0.0, time.monotonic() - self._started_at)
 
     def start(self, path: Path) -> None:
         with self._lock:
-            if self._active or (self._thread and self._thread.is_alive()):
+            if self.active or (self._thread and self._thread.is_alive()):
                 raise RuntimeError("master recording is already active")
 
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._stop_pending = False
             self._path = path
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             self._queue = queue.Queue(maxsize=self._queue_blocks)
             self._received = 0
             self._finished.clear()
             self._samples_written = 0
             self._dropped_blocks = 0
+            self._dropped_frames = 0
+            self._partial = None
             self._started_at = time.monotonic()
             self._writer_error = None
             self._active = True
@@ -67,7 +97,7 @@ class MasterBusRecorder:
 
     def write(self, block: np.ndarray) -> None:
         with self._write_lock:
-            if not self._active or self._queue is None:
+            if not self.active or self._queue is None:
                 return
             offset = self._received
             self._received += len(block)
@@ -75,18 +105,31 @@ class MasterBusRecorder:
                 self._queue.put_nowait((offset, np.asarray(block, dtype=np.float32).copy()))
             except queue.Full:
                 self._dropped_blocks += 1
+                self._dropped_frames += len(block)
+
+    def request_stop(self) -> bool:
+        """Close the producer immediately. The writer retains the final receipt."""
+        with self._write_lock:
+            if not self._active and not self._stop_pending:
+                return False
+            self._stop_pending = True
+            self._active = False
+            self._finished.set()
+            return True
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
-            with self._write_lock:
-                if not self._active:
-                    raise RuntimeError("master recording is not active")
-                self._active = False
-                self._finished.set()
+            if not self.request_stop():
+                raise RuntimeError("master recording is not active")
             if self._thread is not None:
-                self._thread.join(timeout=10)
+                self._thread.join(timeout=self.STOP_TIMEOUT)
                 if self._thread.is_alive():
-                    raise RuntimeError("master writer has not finished")
+                    # Keep the worker, counters and destination for polling
+                    # or a second Stop after the file has been published.
+                    raise TimeoutError("master recording is still being saved")
+            self._stop_pending = False
+            self._queue = None
+            self._thread = None
             if self._writer_error is not None:
                 raise RuntimeError("master recording could not be saved") from self._writer_error
             result = {
@@ -94,15 +137,14 @@ class MasterBusRecorder:
                 "samples": self._samples_written,
                 "duration": round(self._samples_written / self.sample_rate, 3),
                 "dropped_blocks": self._dropped_blocks,
+                "dropped_frames": self._dropped_frames,
             }
-            self._queue = None
-            self._thread = None
             self._path = None
             self._started_at = 0.0
             return result
 
     def abort(self) -> None:
-        if not self._active:
+        if not self._active and not self._stop_pending:
             return
         try:
             self.stop()
@@ -113,7 +155,9 @@ class MasterBusRecorder:
         try:
             self._write_file()
         except Exception as exc:
-            self._writer_error = exc
+            with self._write_lock:
+                self._writer_error = exc
+                self._queue = None
 
     def _write_file(self) -> None:
         path = self._path
@@ -121,6 +165,28 @@ class MasterBusRecorder:
         if path is None or q is None:
             return
 
+        # Reserve the recovery name before writing. A full disk may prevent
+        # even creating another link when the stream is closed.
+        with tempfile.NamedTemporaryFile(
+            prefix=path.stem + "-", suffix=".partial.wav", dir=path.parent, delete=False,
+        ) as scratch:
+            stage = Path(scratch.name)
+        try:
+            self._stream_blocks(stage, q)
+            self._path = publish_audio(
+                stage, path, frames=self._samples_written, rate=self.sample_rate,
+                channels=self.channels, subtype="FLOAT",
+            )
+        except Exception:
+            if stage.stat().st_size:
+                self._partial = stage
+            else:
+                stage.unlink(missing_ok=True)
+            raise
+        else:
+            stage.unlink(missing_ok=True)
+
+    def _stream_blocks(self, path: Path, q: queue.Queue) -> None:
         with sf.SoundFile(
             str(path),
             mode="w",

@@ -407,34 +407,35 @@ def lineage(
         typer.echo("  no layers in session")
         raise typer.Exit()
 
-    from oram.archive.lineage import format_lineage_text
-    from oram.types import Layer
+    import numpy as np
 
-    # reconstruct Layer objects for format_lineage_text
+    from oram.archive.lineage import format_lineage_text
+    from oram.types import GenerationEngine, Layer, ListeningRoute, SourceType
+
+    # A tree needs only metadata. Avoid decoding every stem just to show it.
     layers = []
-    for ld in layers_data:
-        l = Layer(
-            id=ld.get("id", "?"),
-            name=ld.get("name", ""),
-            slot=ld.get("slot", 0),
+    for entry in layers_data:
+        number = entry.get("id")
+        slot = number - 1 if type(number) is int else entry.get("slot", 0)
+        layer = Layer(
+            id=entry.get("layer_id") or (number if isinstance(number, str) else f"layer-{slot + 1:03d}"),
+            name=entry.get("name", ""),
+            slot=slot,
+            take_id=entry.get("take_id"),
+            parent_layer_id=entry.get("parent_layer_id"),
+            parent_take_id=entry.get("parent_take_id"),
+            unresolved_parent_layer_id=entry.get("unresolved_parent_layer_id"),
+            generation_depth=entry.get("generation_depth", 0),
+            buffer=np.zeros((1, 2), dtype=np.float32),
         )
-        if ld.get("source_type"):
-            from oram.types import SourceType
+        for field, enum in (("source_type", SourceType), ("listening_route", ListeningRoute),
+                            ("generation_engine", GenerationEngine)):
             try:
-                l.source_type = SourceType(ld["source_type"])
+                setattr(layer, field, enum(entry.get(field)))
             except ValueError:
                 pass
-        l.parent_layer_id = ld.get("parent_layer_id")
-        l.generation_depth = ld.get("generation_depth", 0)
-        l.generation_prompt = ld.get("generation_prompt")
-        l.is_generated = ld.get("is_generated", False)
-        l.duration_seconds = ld.get("duration_seconds", 0.0)
-        l.effects_applied = ld.get("effects_applied", [])
-        # mark non-empty if has duration
-        if l.duration_seconds > 0:
-            import numpy as np
-            l.buffer = np.zeros((1, 2), dtype=np.float32)  # sentinel
-        layers.append(l)
+        layer.is_generated = layer.source_type == SourceType.GENERATED
+        layers.append(layer)
 
     tree = format_lineage_text(layers)
     typer.echo(f"\n  oram lineage — {session_dir.name}")

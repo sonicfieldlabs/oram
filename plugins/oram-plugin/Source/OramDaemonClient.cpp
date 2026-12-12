@@ -38,6 +38,7 @@ juce::var objectProperty (const juce::var& object, const juce::Identifier& key)
 
 bool OramDaemonClient::loadMetadata()
 {
+    if (send) return true;
     auto file = metadataFile();
     if (! file.existsAsFile())
         return false;
@@ -65,7 +66,8 @@ OramDaemonClient::GenerateResult OramDaemonClient::pluginGenerate (
     const juce::String& prompt,
     double durationSeconds,
     const juce::String& provider,
-    const juce::String& model)
+    const juce::String& model,
+    const std::function<bool()>& detached)
 {
     if (! loadMetadata())
         return { false, "offline", {}, {}, "ORAM daemon metadata not found" };
@@ -77,7 +79,25 @@ OramDaemonClient::GenerateResult OramDaemonClient::pluginGenerate (
     body->setProperty ("provider", provider.isNotEmpty() ? provider : "auto");
     body->setProperty ("tags", juce::Array<juce::var>());
 
-    auto response = postJson ("/plugin/generate", juce::var (body));
+    juce::var payload (body);
+    if (detached()) return {};
+    auto response = request ("/plugin/generate?wait=false", payload);
+    const auto job = stringFromObject (response, "job_id");
+    if (job.isNotEmpty() && stringFromObject (response, "status") == "ok")
+    {
+        const auto deadline = juce::Time::getMillisecondCounterHiRes() + 1860000.0;
+        while (! (bool) objectProperty (response, "terminal"))
+        {
+            if (detached()) return {}; // Daemon still saves to the library.
+            if (juce::Time::getMillisecondCounterHiRes() > deadline)
+                return { false, "timeout", {}, {}, "Timed out waiting. Check the ORAM library." };
+            response = request ("/jobs/" + job);
+            if (stringFromObject (response, "job_id") != job)
+                return { false, "offline", {}, {}, "Lost job connection. Check the ORAM library." };
+            if (! (bool) objectProperty (response, "terminal"))
+                juce::Thread::sleep (250);
+        }
+    }
     GenerateResult result;
     result.status = stringFromObject (response, "status");
     result.message = stringFromObject (response, "message");
@@ -93,6 +113,12 @@ OramDaemonClient::GenerateResult OramDaemonClient::pluginGenerate (
     if (! result.ok && result.message.isEmpty())
         result.message = stringFromObject (response, "error");
 
+    if (result.path.isEmpty())
+    {
+        result.ok = false;
+        if (result.message.isEmpty())
+            result.message = "Unknown generation result. Check the ORAM library.";
+    }
     return result;
 }
 
@@ -103,7 +129,7 @@ juce::var OramDaemonClient::parseCommand (const juce::String& text)
 
     auto* body = new juce::DynamicObject();
     body->setProperty ("text", text);
-    return postJson ("/actions/parse", juce::var (body), 10000);
+    return request ("/actions/parse", juce::var (body));
 }
 
 juce::URL OramDaemonClient::endpoint (const juce::String& path) const
@@ -111,17 +137,24 @@ juce::URL OramDaemonClient::endpoint (const juce::String& path) const
     return juce::URL ("http://" + host + ":" + juce::String (port) + path);
 }
 
-juce::var OramDaemonClient::postJson (const juce::String& path, const juce::var& body, int timeoutMs) const
+juce::var OramDaemonClient::request (const juce::String& path, const juce::var& body) const
 {
+    if (send) return send (path, body);
     auto statusCode = 0;
-    auto url = endpoint (path).withPOSTData (juce::JSON::toString (body, true));
+    auto url = endpoint (path);
+    auto headers = authHeaders();
+    if (! body.isVoid())
+    {
+        url = url.withPOSTData (juce::JSON::toString (body, true));
+        headers << "Idempotency-Key: " << juce::Uuid().toString() << "\r\n";
+    }
     auto stream = url.createInputStream (
-        juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inPostData)
-            .withConnectionTimeoutMs (timeoutMs)
-            .withExtraHeaders (authHeaders())
+        juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
+            .withConnectionTimeoutMs (4000)
+            .withExtraHeaders (headers)
             .withStatusCode (&statusCode));
 
-    if (stream == nullptr || statusCode < 200 || statusCode >= 300)
+    if (stream == nullptr || statusCode < 200 || statusCode >= 500)
         return {};
 
     return juce::JSON::parse (stream->readEntireStreamAsString());

@@ -16,7 +16,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import tempfile
+import threading
+import time
 from base64 import b64decode, b64encode
 from io import BytesIO
 from pathlib import Path
@@ -70,8 +73,6 @@ def _stable_audio3_capabilities() -> list[AudioCapability]:
         AudioCapability.AUDIO_TO_AUDIO,
         AudioCapability.AUDIO_INPAINTING,
         AudioCapability.AUDIO_CONTINUATION,
-        AudioCapability.LORA_MIXING,
-        AudioCapability.AUDIO_LATENT,
     ]
 
 
@@ -233,9 +234,10 @@ class StabilityStableAudio3Engine:
             request,
             provider_backend="stability_api",
             model=request.model_id or str(request.parameters.get("model", self._model)),
-            decoder=str(request.parameters.get("decoder", "same-l")),
+            decoder="same-l" if request.parameters.get("decoder", "auto") == "auto" else request.parameters["decoder"],
             max_duration=self.spec.max_duration_seconds,
         )
+        payload.pop("chunked_decode", None)
         data = _multipart_data(payload)
         files = _multipart_audio_files(request)
 
@@ -273,7 +275,7 @@ class StabilityStableAudio3Engine:
         )
         result.variations = clips[1:]
         result.provider = str(details.get("provider") or result.provider)
-        result.metadata["model"] = details.get("model") or payload.get("model") or result.engine_id
+        _record_effective_settings(result, payload, details)
         return result
 
 
@@ -291,7 +293,7 @@ class LocalStableAudio3Engine:
         provider=EngineProvider.LOCAL,
         label="Stable Audio 3 Local Service",
         mode=EngineMode.LOCAL,
-        capabilities=_stable_audio3_capabilities(),
+        capabilities=[*_stable_audio3_capabilities(), AudioCapability.LORA_MIXING],
         requires_api_key=False,
         supports_streaming=False,
         supports_seed=True,
@@ -334,7 +336,7 @@ class LocalStableAudio3Engine:
         try:
             import httpx
 
-            if not _local_or_allowlisted_url(self._base_url):
+            if not _loopback_service_url(self._base_url):
                 raise RuntimeError("local Stable Audio service URL is not allowed")
 
             with httpx.Client(timeout=0.75) as client:
@@ -355,12 +357,12 @@ class LocalStableAudio3Engine:
 
             if not embedded_runtime_available():
                 raise RuntimeError(f"local Stable Audio 3 is not installed: {SETUP_HINT}")
-            base_url = start_sa3_server()
+            base_url = start_sa3_server(decoder=self._decoder)
             if not base_url:
                 raise RuntimeError("local Stable Audio 3 server did not start; see the daemon log")
         if not base_url:
             raise RuntimeError("ORAM_STABLE_AUDIO_SERVICE_URL is not configured")
-        if not _local_or_allowlisted_url(base_url):
+        if not _loopback_service_url(base_url):
             host = urlparse(base_url).hostname or "unknown"
             raise RuntimeError(f"Stable Audio local service host is not allowed: {host}")
 
@@ -372,6 +374,8 @@ class LocalStableAudio3Engine:
                 or self._provider_backend
             )
         )
+        if provider_backend not in {"mock", "stable_audio_mlx", "stable_audio_python"}:
+            raise ValueError("unsupported local provider")
         model = _normalize_local_model(
             str(
                 request.parameters.get("local_model")
@@ -386,20 +390,12 @@ class LocalStableAudio3Engine:
             request,
             provider_backend=provider_backend,
             model=model,
-            decoder=str(request.parameters.get("decoder", self._decoder)),
+            decoder="auto",
             max_duration=self.spec.max_duration_seconds,
         )
-        if "chunked_decode" in request.parameters:
-            payload["chunked_decode"] = _coerce_bool(request.parameters.get("chunked_decode"), default=True)
-
-        mode = payload["mode"]
         try:
-            with httpx.Client(timeout=360.0) as client:
-                # the germinator server has no /render endpoint — go straight
-                # to the mode-mapped route instead of paying a 404 probe first
-                response = _post_local_mode_render(client, base_url, payload)
-                if response.status_code == 404:
-                    response = bounded_request(client, "POST", f"{base_url}/{mode}", allow_local=True, json=payload)
+            with httpx.Client(timeout=30.0) as client:
+                response = _post_local_mode_render(client, base_url, payload, request)
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             body = redact_text(exc.response.text[:300])
@@ -421,7 +417,7 @@ class LocalStableAudio3Engine:
         )
         result.variations = clips[1:]
         result.provider = str(details.get("provider") or result.provider)
-        result.metadata["model"] = details.get("model") or payload.get("model") or result.engine_id
+        _record_effective_settings(result, payload, details)
         return result
 
 
@@ -597,6 +593,8 @@ def _normalize_local_provider(value: str) -> str:
 
 def _normalize_local_model(model: str, provider: str) -> str:
     value = str(model or "").strip()
+    if provider == "mock":
+        return "mock-silence" if value == "mock-silence" else "mock-sine"
     if not value:
         return "medium-mlx" if provider == "stable_audio_mlx" else "medium"
     if provider == "stable_audio_mlx":
@@ -814,7 +812,7 @@ def _build_stable_audio3_payload(
         "seconds_total": duration,
         "steps": int(params.get("steps", 8)),
         "cfg_scale": cfg_scale,
-        "seed": seed if seed is not None else -1,
+        "seed": seed if seed is not None and seed >= 0 else secrets.randbelow(2**31 - 16),
         "init_noise_level": init_noise_level if init_noise_level is not None else (0.55 if mode == "morph" else None),
         "inpaint_ranges": inpaint_ranges,
         "lora_stack": lora_stack,
@@ -850,17 +848,84 @@ def _build_stable_audio3_payload(
     return payload
 
 
-def _post_local_mode_render(client, base_url: str, payload: dict[str, Any]):
-    """Call Germinator-compatible mode endpoints for local Stable Audio."""
+_JOB_MODES = {"/generate": "text-to-audio", "/audio-to-audio": "audio-to-audio",
+              "/inpaint": "inpainting", "/continue": "continuation"}
+LOCAL_TIMEOUT = 1860.0
+
+
+def _cleanup_inputs(paths):
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.debug("could not remove temporary file %s", path)
+
+
+def _post_local_mode_render(client, base_url, payload, request):
+    """Submit once, poll by ID and retain local inputs until the provider finishes."""
     endpoint, body, temporary_paths = _germinator_request_from_payload(payload)
+    cancelled = request.cancel_event
+    deadline = time.monotonic() + LOCAL_TIMEOUT
+    uncertain = False
     try:
-        return bounded_request(client, "POST", f"{base_url}{endpoint}", allow_local=True, json=body)
+        if cancelled and cancelled.is_set():
+            raise RuntimeError("cancelled before submission")
+        uncertain = True
+        response = bounded_request(client, "POST", f"{base_url}/jobs/submit", allow_local=True,
+                                   json={"mode": _JOB_MODES[endpoint], "request": body})
+        if response.status_code in (404, 405):
+            # Older installations have only synchronous mode endpoints.
+            if cancelled and cancelled.is_set():
+                uncertain = False
+                raise RuntimeError("cancelled before synchronous dispatch")
+            response = bounded_request(client, "POST", f"{base_url}{endpoint}", allow_local=True,
+                                       json=body, timeout=LOCAL_TIMEOUT)
+            uncertain = False
+            return response
+        if response.status_code in (400, 401, 403, 422, 429):
+            uncertain = False
+        response.raise_for_status()
+        job_id = response.json()["job_id"]
+        if not isinstance(job_id, str) or not job_id or not job_id.replace("-", "").replace("_", "").isalnum():
+            raise ValueError("invalid local job ID")
+        url = f"{base_url}/jobs/{job_id}"
+        cancel_sent = False
+        while time.monotonic() < deadline:
+            if cancelled and cancelled.is_set() and not cancel_sent:
+                cancel_sent = True
+                # The sidecar can cancel a queued future. Running work still
+                # needs its input, even after ORAM discards the result.
+                bounded_request(client, "POST", url + "/cancel", allow_local=True, timeout=5)
+            response = bounded_request(client, "GET", url, allow_local=True)
+            response.raise_for_status()
+            data = response.json()
+            if data.get("job_id") != job_id:
+                raise RuntimeError("local job identity changed")
+            state = data["status"]
+            if request.on_progress:
+                request.on_progress(job_id, state)
+            if state in ("done", "cancelled", "error"):
+                uncertain = False
+                if state != "done":
+                    raise RuntimeError(redact_text(data.get("error") or state))
+                if cancelled and cancelled.is_set():
+                    raise RuntimeError("discarded completed local job")
+                return response
+            if state not in ("queued", "running", "pending", "in_progress"):
+                raise ValueError("unknown local job status")
+            if cancelled and not cancel_sent:
+                cancelled.wait(0.4)
+            else:
+                time.sleep(0.4)
+        raise TimeoutError("local render exceeded its deadline")
     finally:
-        for path in temporary_paths:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                log.debug("could not remove temporary file %s", path)
+        if uncertain and temporary_paths:
+            # A failed connection does not establish that inference stopped.
+            cleanup = threading.Timer(LOCAL_TIMEOUT, _cleanup_inputs, args=(temporary_paths,))
+            cleanup.daemon = True
+            cleanup.start()
+        else:
+            _cleanup_inputs(temporary_paths)
 
 
 def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any], list[Path]]:
@@ -883,8 +948,14 @@ def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict
         "lora": _germinator_lora_stack(payload.get("lora_stack", [])),
     }
 
+    if provider != "stable_audio_python":
+        body.pop("chunked_decode")
+        if body["lora"] or mode == "lora_mixer":
+            raise ValueError("LoRA requires the Python backend")
     if mode in {"generate", "lora_mixer"}:
         return "/generate", body, temporary_paths
+    if body["batch_size"] != 1:
+        raise ValueError("audio edits support one variation")
 
     if mode not in {"morph", "inpaint", "continue"}:
         raise ValueError(f"unsupported local render mode: {mode}")
@@ -926,7 +997,10 @@ def _payload_input_audio_path(payload: dict[str, Any], temporary_paths: list[Pat
             handle.write(b64decode(str(encoded)))
         path = Path(handle.name)
         temporary_paths.append(path)
-    return str(_local_stable_audio_source_path(path, temporary_paths))
+    # macOS spells the temporary root /var/... while the service validates
+    # against /private/var/... . Pass the canonical path for our own files.
+    prepared = _local_stable_audio_source_path(path, temporary_paths)
+    return str(prepared.resolve() if prepared in temporary_paths else prepared)
 
 
 def _local_stable_audio_source_array(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, int]:
@@ -1008,6 +1082,18 @@ def _audio_file_duration(path: str) -> float:
     return float(info.frames) / float(info.samplerate)
 
 
+def _record_effective_settings(result, payload, details):
+    effective = result.metadata["effective"]
+    effective["model"] = result.metadata["model"] = details.get("model") or payload["model"]
+    effective["seed"] = details.get("seed", payload["seed"])
+    if payload["provider"] != "stable_audio_python":
+        effective.pop("chunked_decode", None)
+    if payload["provider"] != "stability_api":
+        effective["decoder"] = (details.get("metrics") or {}).get("decoder", "automatic")
+    if payload["lora_stack"]:
+        effective["lora_stack"] = result.metadata["lora_stack"]
+
+
 def _stable_audio3_result(
     *,
     request: GenerationRequest,
@@ -1036,6 +1122,10 @@ def _stable_audio3_result(
             "variation_count": payload.get("variation_count"),
         },
         metadata={
+            "effective": {k: payload[k] for k in (
+                "provider", "model", "mode", "duration", "steps", "cfg_scale", "seed", "negative_prompt",
+                "init_noise_level", "inpaint_ranges", "variation_count", "decoder", "chunked_decode",
+            ) if k in payload and payload[k] is not None},
             "mode": payload.get("mode"),
             "api": payload.get("provider"),
             "endpoint": endpoint,
@@ -1070,7 +1160,7 @@ def _audio_to_base64_wav(audio: np.ndarray, sample_rate: int) -> str:
 def _multipart_data(payload: dict[str, Any]) -> dict[str, str]:
     data: dict[str, str] = {}
     for key, value in payload.items():
-        if key.endswith("_base64") or value is None:
+        if key.endswith(("_base64", "_path")) or value is None:
             continue
         if isinstance(value, (dict, list)):
             data[key] = json.dumps(value)
@@ -1098,8 +1188,8 @@ def _multipart_audio_files(request: GenerationRequest) -> dict[str, tuple[str, b
     return files
 
 
-def _local_or_allowlisted_url(url: str) -> bool:
-    return is_url_allowed(url, allow_local=True)
+def _loopback_service_url(url: str) -> bool:
+    return is_url_allowed(url, allow_local=True) and urlparse(url).hostname in ("127.0.0.1", "localhost", "::1")
 
 
 def _parse_render_batch(response, *, requested: int, allow_local_paths: bool, base_url: str = ""):
@@ -1202,6 +1292,8 @@ def _decode_audio_file(path: str) -> tuple[np.ndarray, int]:
 def _download_audio_for_response(url: str, *, allow_local: bool) -> tuple[np.ndarray, int]:
     import httpx
 
+    if allow_local and not _loopback_service_url(url):
+        raise ValueError("Local service returned a non-local audio URL")
     with httpx.Client(timeout=60.0) as client:
         response = bounded_request(client, "GET", url, allow_local=allow_local)
         response.raise_for_status()

@@ -41,7 +41,7 @@ class CommandParser:
             return UnknownAction(reason=f"invalid command: {message}", raw_text=text)
 
         # if rules didn't match and LLM fallback is available, try it
-        if isinstance(result, UnknownAction) and self._llm_fallback is not None:
+        if isinstance(result, UnknownAction) and result.reason == "no rule matched" and self._llm_fallback is not None:
             llm_result = self._llm_fallback.parse(text)
             if llm_result is not None and not isinstance(llm_result, UnknownAction):
                 return llm_result

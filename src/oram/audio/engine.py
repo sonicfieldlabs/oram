@@ -10,10 +10,10 @@ from typing import Protocol
 
 import numpy as np
 
-from oram.audio.layer import LayerManager, restore_after_recording
+from oram.audio.layer import LayerManager, copy_layer
 from oram.audio.master_recorder import MasterBusRecorder
 from oram.audio.mixer import Mixer, MixerWorkspace
-from oram.types import LayerState, OramSession
+from oram.types import OramSession
 
 
 class AudioEngine(Protocol):
@@ -25,6 +25,8 @@ class AudioEngine(Protocol):
     def is_running(self) -> bool: ...
     @property
     def is_recording(self) -> bool: ...
+    @property
+    def is_command_capturing(self) -> bool: ...
     def has_input(self) -> bool: ...
     def get_input_level(self) -> float: ...
     def get_output_level(self) -> float: ...
@@ -34,7 +36,7 @@ class AudioEngine(Protocol):
         duration_seconds: float | None = None,
         overdub: bool = False,
     ) -> None: ...
-    def stop_recording(self) -> np.ndarray | None: ...
+    def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None: ...
     def start_command_capture(self, max_duration_seconds: float = 10.0) -> None: ...
     def stop_command_capture(self) -> np.ndarray: ...
     def start_master_recording(self, output_path: Path) -> None: ...
@@ -86,6 +88,10 @@ class UnavailableAudioEngine:
     def is_recording(self) -> bool:
         return self._recording
 
+    @property
+    def is_command_capturing(self) -> bool:
+        return self._command_capture
+
     def has_input(self) -> bool:
         return False
 
@@ -103,7 +109,7 @@ class UnavailableAudioEngine:
     ) -> None:
         raise RuntimeError(f"real audio unavailable: {self.reason}")
 
-    def stop_recording(self) -> np.ndarray | None:
+    def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None:
         self._recording = False
         return None
 
@@ -145,7 +151,8 @@ class MockAudioEngine:
     ):
         self.session = session
         self.layers = layer_manager
-        self.mixer = Mixer(sample_rate=sample_rate, channels=2)
+        self.layers.prepare_fast_playback()
+        self.mixer = Mixer(sample_rate=sample_rate, channels=2, realtime=True)
         self.sample_rate = sample_rate
         self.block_size = block_size
         self.command_queue: queue.Queue = queue.Queue()
@@ -154,12 +161,16 @@ class MockAudioEngine:
 
         self._running = False
         self._thread: threading.Thread | None = None
+        self._filter_stop = threading.Event()
+        self._finish_silently = False
         self._input_level: float = 0.0
         self._output_level: float = 0.0
 
         # recording state
         self._record_lock = threading.Lock()  # guards _recording and _record_buffer
         self._recording = False
+        self._capture_id: str | None = None
+        self._finishing = False
         self._record_target: int | None = None
         self._record_buffer: list[np.ndarray] = []
         self._record_max_samples: int | None = None
@@ -177,6 +188,8 @@ class MockAudioEngine:
         if self._running:
             return
         self._running = True
+        self._filter_stop = threading.Event()
+        self.layers.start_filter_worker(self._filter_stop)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
@@ -184,16 +197,19 @@ class MockAudioEngine:
         """stop the mock audio engine."""
         self.stop_all_audio()
         self._running = False
+        self._filter_stop.set()
+        self._master_recorder.abort()
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
 
     def stop_all_audio(self) -> None:
         """stop recording/capture and force callback-visible levels to silence."""
-        with self._record_lock:
+        with self.layers.edit_lock, self._record_lock:
             self._recording = False
-            if self._record_target is not None:
-                restore_after_recording(self.layers.get_layer(self._record_target))
+            self._finish_silently = True
+            self.layers.release_capture(self._capture_id)
+            self._capture_id = None
             self._record_target = None
             self._record_buffer = []
             self._record_max_samples = None
@@ -204,7 +220,7 @@ class MockAudioEngine:
         self._command_buffer = []
         self._command_max_samples = None
         self._command_samples = 0
-        self._master_recorder.abort()
+        self._master_recorder.request_stop()
         self._input_level = 0.0
         self._output_level = 0.0
 
@@ -213,7 +229,11 @@ class MockAudioEngine:
 
     @property
     def is_recording(self) -> bool:
-        return self._recording
+        return self._recording or self._finishing
+
+    @property
+    def is_command_capturing(self) -> bool:
+        return self._command_capture
 
     def has_input(self) -> bool:
         return True
@@ -232,8 +252,8 @@ class MockAudioEngine:
     ) -> None:
         """begin recording into a layer."""
         layer = self.layers.get_layer(target if target is not None else "selected")
-        with self._record_lock:
-            if self._recording:
+        with self.layers.edit_lock, self._record_lock:
+            if self.is_recording:
                 raise RuntimeError("a take is already recording")
             self._record_buffer = []
             self._record_samples = 0
@@ -242,15 +262,15 @@ class MockAudioEngine:
             seconds = duration_seconds if duration_seconds is not None else 120.0
             self._record_max_samples = max(1, round(seconds * self.sample_rate))
             self._record_target = layer.slot + 1
-            layer.state = LayerState.RECORDING
+            self._capture_id = self.layers.reserve_capture(layer)
             self._recording = True
 
     def start_command_capture(self, max_duration_seconds: float = 10.0) -> None:
         """capture microphone audio for push-to-talk command transcription."""
-        self._command_capture = True
         self._command_buffer = []
         self._command_samples = 0
         self._command_max_samples = int(max_duration_seconds * self.sample_rate)
+        self._command_capture = True
 
     def stop_command_capture(self) -> np.ndarray:
         """stop command capture and return mono command audio."""
@@ -275,43 +295,34 @@ class MockAudioEngine:
     def get_master_recording_seconds(self) -> float:
         return self._master_recorder.elapsed_seconds
 
-    def stop_recording(self) -> np.ndarray | None:
+    def stop_recording(self, *, automatic: bool = False, silent: bool = False) -> np.ndarray | None:
         """stop recording and return the captured buffer."""
-        with self._record_lock:
-            if not self._recording:
-                return None
-            self._recording = False
-            record_buffer = self._record_buffer
-            self._record_buffer = []
-            record_target = self._record_target
-            overdub = self._overdub_mode
-            transport = self._overdub_transport
-
-        layer = self.layers.get_layer(
-            record_target if record_target is not None else "selected"
-        )
-        if not record_buffer:
-            restore_after_recording(layer)
-            return None
-        buffer = np.concatenate(record_buffer, axis=0)
-
-        if overdub:
-            self.layers.overdub(layer, buffer, transport=transport)
-        else:
-            self.layers.assign_recording(layer, buffer)
-
-        # restore layer state (a layer muted during the take stays muted)
-        restore_after_recording(layer)
-
-        # trigger callback for auto-listen/generate
-        if self._on_record_complete and not overdub:
-            threading.Thread(
-                target=self._on_record_complete,
-                args=(layer,),
-                daemon=True,
-            ).start()
-
-        return buffer
+        with self.layers.edit_lock:
+            with self._record_lock:
+                if not self._recording or (automatic and self._record_samples < self._record_max_samples):
+                    return None
+                self._finish_silently = silent
+                self._finishing = True
+                self._recording = False
+                capture_id, self._capture_id = self._capture_id, None
+                layer = self.layers.get_layer(self._record_target)
+                self._record_target = None
+                overdub = self._overdub_mode
+                transport = self._overdub_transport
+                blocks, self._record_buffer = self._record_buffer, []
+        try:
+            buffer = np.concatenate(blocks, axis=0) if blocks else None
+            self.layers.finish_recording(
+                layer, buffer, capture_id=capture_id, overdub=overdub, transport=transport, silent=silent,
+            )
+            with self.layers.edit_lock:
+                if automatic and buffer is not None and self._on_record_complete and not overdub and not self._finish_silently:
+                    self._on_record_complete(copy_layer(layer))
+            return buffer
+        finally:
+            with self.layers.edit_lock:
+                self.layers.release_capture(capture_id)
+                self._finishing = False
 
     def _run_loop(self) -> None:
         """main mock engine loop — simulates audio callback timing."""
@@ -348,26 +359,17 @@ class MockAudioEngine:
                             and self._record_samples >= self._record_max_samples
                         )
                 if should_stop:
-                    self.stop_recording()
+                    self.stop_recording(automatic=True)
 
-            if block is not None and self._command_capture:
+            if block is not None and self._command_capture and self._command_samples < self._command_max_samples:
                 remaining = self._command_max_samples - self._command_samples
                 mono = np.mean(block[:remaining], axis=1, keepdims=True)
                 self._command_buffer.append(mono.copy())
                 self._command_samples += len(mono)
-                if (
-                    self._command_max_samples is not None
-                    and self._command_samples >= self._command_max_samples
-                ):
-                    self._command_capture = False
 
             # decay input level when not recording and not capturing
             if not self._recording and not self._command_capture:
                 self._input_level = max(0.0, self._input_level * 0.95)
-
-            # keep band-limited copies for sped-up layers current (off the
-            # mixing path, as the real engine's maintenance thread does)
-            self.layers.refresh_antialias_caches()
 
             # simulate output mixing
             mixed = self.mixer.mix_block_and_advance(

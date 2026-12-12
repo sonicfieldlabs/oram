@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "OramAudioCore.h"
@@ -14,7 +15,7 @@
 class OramAudioProcessor final : public juce::AudioProcessor
 {
 public:
-    OramAudioProcessor();
+    explicit OramAudioProcessor (OramDaemonClient::Transport transport = {});
     ~OramAudioProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
@@ -51,7 +52,9 @@ public:
     void redo();
     void resetAll();
     void toggleReversePlaybackSelected();
+    bool setLoopRegion (double start, double end, bool enabled);
     void setSelectedLoopFades (float fadeInPct, float fadeOutPct);
+    bool generating() const { return backgroundPool.getNumJobs() > 0; }
     void requestGenerate (
         const juce::String& prompt,
         const juce::String& provider,
@@ -69,8 +72,9 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     static juce::String generationModelForProvider (const juce::String& provider);
     bool applyAction (const juce::var& action);
-    int targetLayerFromAction (const juce::var& action) const;
-    bool importAudioFile (const juce::String& path, int& assignedLayer);
+    void confirmClear (int slot, bool confirm);
+    void invalidateJobs();
+    bool importAudioFile (const juce::String& path, int& assignedLayer, uint64_t epoch);
     void pushUndo (OramAudioCore::HistoryEntry entry);
     void pushControlsUndo();
     template <typename Edit>
@@ -79,7 +83,6 @@ private:
     OramAudioCore core;
     OramDaemonClient daemonClient;
     juce::AudioFormatManager formatManager;
-    juce::ThreadPool backgroundPool { 1 };
 
     juce::AudioProcessorValueTreeState parameterState;
     std::atomic<float>* inputMonitorParam = nullptr;
@@ -91,6 +94,16 @@ private:
     mutable juce::CriticalSection historyLock;
     std::vector<OramAudioCore::HistoryEntry> undoStack;
     std::vector<OramAudioCore::HistoryEntry> redoStack;
+
+    juce::CriticalSection publicationLock;
+    std::mutex transportLock;
+    std::atomic<uint64_t> generationEpoch { 0 }, commandEpoch { 0 };
+    std::atomic<double> barSeconds { 0 };
+    int pendingClear = 0;
+    uint64_t pendingRevision = 0;
+    double clearDeadline = 0;
+    // Destroy pools before any state that a job might still access.
+    juce::ThreadPool backgroundPool { 1 }, commandPool { 1 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OramAudioProcessor)
 };

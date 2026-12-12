@@ -159,8 +159,8 @@ class TestMixerPerformance:
 
         assert block[0, 0] == pytest.approx(0.0)
         assert block[2, 0] == pytest.approx(0.5)
-        assert block[4, 0] == pytest.approx(1.0)
-        assert block[7, 0] == pytest.approx(0.25)
+        assert block[4, 0] == pytest.approx(0.75)
+        assert block[7, 0] == pytest.approx(0.0)
 
     def test_workspace_pull_interpolates_speed_without_allocating_output(self):
         """away from the loop seam, Catmull-Rom reproduces linear material

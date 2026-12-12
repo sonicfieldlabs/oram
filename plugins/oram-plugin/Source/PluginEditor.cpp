@@ -25,7 +25,7 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     titleLabel.setFont (juce::FontOptions (26.0f, juce::Font::bold));
     addAndMakeVisible (titleLabel);
 
-    taglineLabel.setText ("agentic audio looper", juce::dontSendNotification);
+    taglineLabel.setText ("Plug-in layers · ORAM library", juce::dontSendNotification);
     taglineLabel.setJustificationType (juce::Justification::centredLeft);
     taglineLabel.setColour (juce::Label::textColourId, mutedTextColour());
     taglineLabel.setFont (juce::FontOptions (12.0f));
@@ -42,6 +42,7 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     layerSelector.onChange = [this]
     {
         audioProcessor.selectLayer (layerSelector.getSelectedId());
+        refreshLayerLabels();
     };
     addAndMakeVisible (layerSelector);
 
@@ -53,18 +54,63 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     clearButton.onClick = [this] { audioProcessor.clearSelectedLayer(); };
     resetButton.onClick = [this] { audioProcessor.resetAll(); };
     reversePlaybackButton.onClick = [this] { audioProcessor.toggleReversePlaybackSelected(); };
-    fadeInButton.onClick = [this]
+    fadeInLabel.setText ("In", juce::dontSendNotification);
+    fadeOutLabel.setText ("Out", juce::dontSendNotification);
+    addAndMakeVisible (fadeInLabel);
+    addAndMakeVisible (fadeOutLabel);
+    for (auto* slider : { &fadeInSlider, &fadeOutSlider })
     {
-        const auto snapshot = audioProcessor.audioCore().snapshot();
-        const auto index = juce::jlimit (0, OramAudioCore::maxLayers - 1, audioProcessor.audioCore().selectedLayer() - 1);
-        audioProcessor.setSelectedLoopFades (12.0f, (float) snapshot[(size_t) index].loopFadeOutPct);
-    };
-    fadeOutButton.onClick = [this]
+        configureSlider (*slider);
+        slider->setRange (0.0, 100.0, 0.1);
+        slider->setTextValueSuffix ("%");
+        slider->setTitle (slider == &fadeInSlider ? "Loop fade in" : "Loop fade out");
+        const auto commit = [this]
+        {
+            if (layerSelector.getSelectedId() == audioProcessor.audioCore().selectedLayer())
+                audioProcessor.setSelectedLoopFades ((float) fadeInSlider.getValue(), (float) fadeOutSlider.getValue());
+        };
+        slider->onDragEnd = commit;
+        slider->onValueChange = [slider, commit] { if (! slider->isMouseButtonDown()) commit(); };
+        addAndMakeVisible (*slider);
+    }
+    layerSelector.setTitle ("Selected plug-in layer");
+    promptEditor.setTitle ("Local sound prompt");
+    commandEditor.setTitle ("Plug-in command");
+    durationSlider.setTitle ("Generated duration in seconds");
+    inputMonitorSlider.setTitle ("Input monitor");
+    loopLevelSlider.setTitle ("Layer output level");
+    startLabel.setText ("Start", juce::dontSendNotification);
+    endLabel.setText ("End", juce::dontSendNotification);
+    addAndMakeVisible (startLabel);
+    addAndMakeVisible (endLabel);
+    for (auto* slider : { &loopStart, &loopEnd })
     {
-        const auto snapshot = audioProcessor.audioCore().snapshot();
-        const auto index = juce::jlimit (0, OramAudioCore::maxLayers - 1, audioProcessor.audioCore().selectedLayer() - 1);
-        audioProcessor.setSelectedLoopFades ((float) snapshot[(size_t) index].loopFadeInPct, 12.0f);
-    };
+        configureSlider (*slider);
+        slider->setRange (0.0, 100.0, 0.01);
+        slider->setTextValueSuffix ("%");
+        slider->setTitle (slider == &loopStart ? "Loop start" : "Loop end");
+        const auto commit = [this, slider]
+        {
+            const auto slot = layerSelector.getSelectedId();
+            if (slot < 1 || slot != audioProcessor.audioCore().selectedLayer())
+                return;
+            const auto layer = audioProcessor.audioCore().snapshot()[(size_t) slot - 1];
+            if (layer.revision != displayedRevision || layer.empty || layer.recording)
+                return;
+            const auto start = slider == &loopStart ? loopStart.getValue() : layer.loopEnabled ? layer.loopStartPct : 0;
+            const auto end = slider == &loopEnd ? loopEnd.getValue() : layer.loopEnabled ? layer.loopEndPct : 100;
+            audioProcessor.setLoopRegion (start, end, true);
+        };
+        slider->onDragEnd = commit;
+        slider->onValueChange = [slider, commit] { if (! slider->isMouseButtonDown()) commit(); };
+        addAndMakeVisible (*slider);
+    }
+    fullLoop.onClick = [this] { audioProcessor.setLoopRegion (0, 100, false); };
+    fullLoop.setTitle ("Restore full take");
+    addAndMakeVisible (fullLoop);
+    cancelPlacement.onClick = [this] { audioProcessor.requestCommand ("cancel placement"); };
+    cancelPlacement.setTooltip ("The daemon may still finish and save the render to the ORAM library.");
+    generateButton.setTooltip ("Generate locally. Save in ORAM and import to a free plug-in layer.");
     generateButton.onClick = [this]
     {
         audioProcessor.requestGenerate (
@@ -84,8 +130,7 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
              &clearButton,
              &resetButton,
              &reversePlaybackButton,
-             &fadeInButton,
-             &fadeOutButton,
+             &cancelPlacement,
              &generateButton,
              &commandButton })
         addAndMakeVisible (*button);
@@ -96,6 +141,7 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     promptEditor.setColour (juce::TextEditor::backgroundColourId, panelColour());
     promptEditor.setColour (juce::TextEditor::textColourId, textColour());
     promptEditor.setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+    promptEditor.onReturnKey = [this] { generateButton.triggerClick(); };
     addAndMakeVisible (promptEditor);
 
     durationSlider.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -115,6 +161,7 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     commandEditor.setColour (juce::TextEditor::backgroundColourId, panelColour());
     commandEditor.setColour (juce::TextEditor::textColourId, textColour());
     commandEditor.setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+    commandEditor.onReturnKey = [this] { commandButton.triggerClick(); };
     addAndMakeVisible (commandEditor);
 
     configureSlider (inputMonitorSlider);
@@ -186,11 +233,21 @@ void OramAudioProcessorEditor::resized()
     auto playbackControls = bounds.removeFromTop (rowHeight);
     reversePlaybackButton.setBounds (playbackControls.removeFromLeft (132));
     playbackControls.removeFromLeft (6);
-    fadeInButton.setBounds (playbackControls.removeFromLeft (86));
-    playbackControls.removeFromLeft (6);
-    fadeOutButton.setBounds (playbackControls.removeFromLeft (90));
+    auto fadeIn = playbackControls.removeFromLeft (playbackControls.getWidth() / 2);
+    fadeInLabel.setBounds (fadeIn.removeFromLeft (32));
+    fadeInSlider.setBounds (fadeIn.reduced (4, 0));
+    fadeOutLabel.setBounds (playbackControls.removeFromLeft (36));
+    fadeOutSlider.setBounds (playbackControls);
 
-    bounds.removeFromTop (14);
+    bounds.removeFromTop (8);
+    auto markers = bounds.removeFromTop (rowHeight);
+    fullLoop.setBounds (markers.removeFromRight (64));
+    auto start = markers.removeFromLeft (markers.getWidth() / 2);
+    startLabel.setBounds (start.removeFromLeft (48));
+    loopStart.setBounds (start.reduced (4, 0));
+    endLabel.setBounds (markers.removeFromLeft (40));
+    loopEnd.setBounds (markers.reduced (4, 0));
+    bounds.removeFromTop (8);
     auto sliderRow = bounds.removeFromTop (56);
     auto inputArea = sliderRow.removeFromLeft ((sliderRow.getWidth() - 16) / 2);
     sliderRow.removeFromLeft (16);
@@ -199,8 +256,9 @@ void OramAudioProcessorEditor::resized()
     loopLevelLabel.setBounds (sliderRow.removeFromTop (18));
     loopLevelSlider.setBounds (sliderRow);
 
-    bounds.removeFromTop (18);
-    const auto labelHeight = 46;
+    bounds.removeFromTop (8);
+    const auto footerHeight = 3 * rowHeight + 26;
+    const auto labelHeight = (bounds.getHeight() - footerHeight) / OramAudioCore::maxLayers - 8;
     for (auto& label : layerLabels)
     {
         label.setBounds (bounds.removeFromTop (labelHeight));
@@ -216,6 +274,7 @@ void OramAudioProcessorEditor::resized()
     bounds.removeFromTop (10);
     auto generationOptions = bounds.removeFromTop (rowHeight);
     durationLabel.setBounds (generationOptions.removeFromLeft (70));
+    cancelPlacement.setBounds (generationOptions.removeFromRight (148));
     durationSlider.setBounds (generationOptions);
 
     bounds.removeFromTop (10);
@@ -244,10 +303,49 @@ void OramAudioProcessorEditor::configureSlider (juce::Slider& slider)
 void OramAudioProcessorEditor::refreshLayerLabels()
 {
     const auto snapshot = audioProcessor.audioCore().snapshot();
+    const auto selected = audioProcessor.audioCore().selectedLayer();
+    const auto& current = snapshot[(size_t) selected - 1];
+    const auto busy = audioProcessor.generating();
+    generateButton.setEnabled (! busy && promptEditor.getText().trim().isNotEmpty());
+    cancelPlacement.setEnabled (busy);
+    generateButton.setTooltip (busy ? "A render is pending" : "Enter a prompt for local generation into a free plug-in layer");
+    int recording = 0;
+    for (const auto& layer : snapshot)
+        if (layer.recording)
+            recording = layer.slot;
+    recordButton.setEnabled (recording == 0);
+    overdubButton.setEnabled (recording == 0 && ! current.empty);
+    stopButton.setEnabled (recording != 0);
+    clearButton.setEnabled (recording == 0 && ! current.empty);
+    recordButton.setTooltip (recording ? "Stop the current take first" : "Record the selected plug-in layer");
+    overdubButton.setTooltip (recording ? "Stop the current take first" :
+                               current.empty ? "Choose a recorded layer first" : "Overdub the selected plug-in layer");
+    stopButton.setTooltip (recording ? "Finish recording layer " + juce::String (recording) : "No active recording");
+    fullLoop.setEnabled (current.loopEnabled && ! current.recording);
+    if (! fadeInSlider.isMouseButtonDown() && ! fadeOutSlider.isMouseButtonDown()
+        && ! loopStart.isMouseButtonDown() && ! loopEnd.isMouseButtonDown())
+    {
+        displayedRevision = current.revision;
+        layerSelector.setSelectedId (selected, juce::dontSendNotification);
+        loopStart.setValue (current.loopEnabled ? current.loopStartPct : 0, juce::dontSendNotification);
+        loopEnd.setValue (current.loopEnabled ? current.loopEndPct : 100, juce::dontSendNotification);
+        fadeInSlider.setValue (current.loopFadeInPct, juce::dontSendNotification);
+        fadeOutSlider.setValue (current.loopFadeOutPct, juce::dontSendNotification);
+    }
+    for (auto* control : { &fadeInSlider, &fadeOutSlider, &loopStart, &loopEnd })
+    {
+        control->setEnabled (! current.empty && ! current.recording);
+        control->setTooltip (current.empty || current.recording ? "Choose a finished take to edit the loop"
+                                                               : "Percentage of the full take");
+    }
     for (size_t i = 0; i < snapshot.size(); ++i)
     {
         const auto& layer = snapshot[i];
-        auto text = "Layer " + juce::String (layer.slot) + "  ";
+        auto text = (layer.slot == selected ? "Selected L" : "Layer ") + juce::String (layer.slot) + "  ";
+        if (layer.muted)
+            text << "muted  ";
+        if (layer.solo)
+            text << "solo  ";
         if (layer.recording)
             text << "recording";
         else if (layer.empty)
@@ -260,6 +358,11 @@ void OramAudioProcessorEditor::refreshLayerLabels()
             text << "  fade " << juce::String (layer.loopFadeInPct, 0) << "/" << juce::String (layer.loopFadeOutPct, 0) << "%";
         if (layer.playbackReverse)
             text << "  reverse";
+        if (layer.slot == selected && ! layer.empty)
+        {
+            text << "  " << juce::String (layer.playheadPct, 1) << "%  "
+                 << juce::Decibels::toString (juce::Decibels::gainToDecibels (layer.peak), 1);
+        }
         if (layerLabels[i].getText() != text)
             layerLabels[i].setText (text, juce::dontSendNotification);
     }

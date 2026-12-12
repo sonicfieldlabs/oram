@@ -1,5 +1,7 @@
 #include "../Source/OramAudioCore.h"
 
+#include <atomic>
+#include <thread>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -355,9 +357,9 @@ static void checkPrepareStopsTakeOnRateChange()
 }
 
 //==============================================================================
-// The audio thread try-locks stateLock; if another thread holds it for long,
-// process() drops the loops for that block. Every lock section is audited for
-// heap activity and hold time while the heavy operations run.
+#if ORAM_LOCK_AUDIT
+// Keep control publication bounded and allocation-free. The audio thread
+// consumes a descriptor without entering this critical section.
 static void checkAudioLockStaysShort()
 {
     const double rate = 48000.0;
@@ -413,26 +415,549 @@ static void checkAudioLockStaysShort()
 
     const auto allocations = OramAudioCore::lockAuditAllocations();
     const auto held = OramAudioCore::lockAuditMaxHoldMs();
-    std::cout << "audio lock: " << allocations << " heap changes, longest hold " << held << " ms" << std::endl;
-    require (allocations == 0, "heap allocation or free while holding the audio lock");
-    require (held < 5.0, "audio lock held for " + std::to_string (held) + " ms");
+    std::cout << "state lock: " << allocations << " heap changes, longest hold " << held << " ms" << std::endl;
+    require (allocations == 0, "heap allocation or free while holding the state lock");
+    require (held < 5.0, "state lock held for " + std::to_string (held) + " ms");
 }
 
-int main()
+#endif
+
+// A2: a fresh take must play from its first captured frame, independent of
+// how many host blocks were recorded. Keep setup and capture failures fatal.
+static int checkTakeOrigin (bool timed)
+{
+    constexpr int frames = 64;
+    constexpr double rate = 48000.0;
+    for (int blocks : {1, 2, 3, 4})
+    {
+        OramAudioCore core;
+        core.prepare (rate, frames, 2);
+        const int length = blocks * frames;
+        require (core.startRecordingSelected (false, timed ? length / rate : 0.0), "start impulse take");
+        juce::AudioBuffer<float> block (2, frames);
+        for (int b = 0; b < blocks; ++b)
+        {
+            block.clear();
+            if (b == 0)
+                block.setSample (0, 0, 0.5f);
+            core.process (block, 0.0f, 1.0f);
+        }
+        if (! timed)
+            core.stopRecording();
+        require (! core.snapshot()[0].recording, "take did not stop");
+        const auto captured = layerAudio (core, 1);
+        require (captured.getNumSamples() == length && captured.getSample (0, 0) == 0.5f,
+                 "missing impulse at start of recorded buffer");
+
+        int impulse = -1;
+        for (int b = 0; b < blocks; ++b)
+        {
+            block.clear();
+            core.process (block, 0.0f, 1.0f);
+            for (int i = 0; i < frames; ++i)
+            {
+                const auto sample = block.getSample (0, i);
+                require (std::isfinite (sample), "non-finite playback");
+                if (sample != 0.0f)
+                {
+                    require (impulse == -1, "duplicate impulse");
+                    impulse = b * frames + i;
+                }
+            }
+        }
+        std::cout << "recorded=" << length << " first_impulse=" << impulse << " expected=0\n";
+        require (impulse == 0, "missing impulse or unexpected offset");
+    }
+    return 0;
+}
+
+// The source at each output time is known without consulting a playhead.
+// A second, co-prime loop exposes a clock reset at either recording boundary.
+static void checkCaptureTimeline (double rate, int channels, bool timed, bool reverse,
+                                  const std::vector<int>& sizes)
+{
+    OramAudioCore core;
+    core.prepare (rate, 512, channels);
+    const auto value = [] (int ch, int index) { return (ch ? -1.0f : 1.0f) * (float) (index + 1) / 1024.0f; };
+    require (core.startRecordingSelected (false), "backing take");
+    auto backing = makeSignal (17, [&] (int, int i) { return value (0, i); });
+    core.process (backing, 0.0f, 1.0f);
+    core.stopRecording();
+
+    constexpr int length = 197;
+    core.selectLayer (2);
+    require (core.startRecordingSelected (false, timed ? length / rate : 0.0), "second take");
+    int time = 0;
+    size_t block = 0;
+    while (time < 3 * length)
+    {
+        const auto next = sizes[block++ % sizes.size()];
+        const auto frames = ! timed && time < length ? std::min (next, length - time) : next;
+        juce::AudioBuffer<float> audio (channels, frames);
+        for (int ch = 0; ch < channels; ++ch)
+            for (int i = 0; i < frames; ++i)
+                audio.setSample (ch, i, value (ch, time + i));
+        core.process (audio, 0.25f, 1.0f);
+        for (int ch = 0; ch < channels; ++ch)
+            for (int i = 0; i < frames; ++i)
+            {
+                const int t = time + i;
+                const int phase = t % length;
+                const auto take = t < length ? 0.0f : value (ch, reverse ? length - 1 - phase : phase);
+                const auto bed = value (0, t % 17); // in phase, including mono downmix
+                const auto expected = value (ch, t) * 0.25f + (take + bed) / std::sqrt (2.0f);
+                require (std::abs (audio.getSample (ch, i) - expected) < 1.0e-6f, "take timeline mismatch");
+            }
+        time += frames;
+        if (time == length && ! timed)
+            core.stopRecording();
+        if (reverse && block == 1)
+            core.setSelectedPlaybackReverse (true);
+    }
+    const auto captured = layerAudio (core, 2);
+    require (! core.snapshot()[1].recording && captured.getNumSamples() == length, "take length mismatch");
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < length; ++i)
+            require (captured.getSample (ch, i) == value (std::min (ch, channels - 1), i), "take input mismatch");
+}
+
+static void checkShortOverdub (bool reverse, bool timed)
+{
+    OramAudioCore core;
+    core.prepare (48000.0, 128, 2);
+    require (core.startRecordingSelected (false), "start empty bed");
+    runBlocks (core, 1, 10);
+    core.stopRecording();
+    core.setSelectedLoopRegion (20.0f, 50.0f, true); // [2,5), three frames
+    core.setSelectedPlaybackReverse (reverse);
+    runBlocks (core, 1, 1); // enter overdub at phase one
+    require (core.startRecordingSelected (true, timed ? 14.0 / 48000.0 : 0.0), "start three-frame overdub");
+    auto input = makeSignal (32, [] (int channel, int i)
+    {
+        return channel == 0 && (i == 11 || i == 17) ? 0.25f : 0.0f;
+    });
+    core.process (input, 0.0f, 1.0f);
+    if (! timed)
+        core.stopRecording();
+    require (! core.snapshot()[0].recording, "overdub did not finish");
+    for (int i = 0; i < 32; ++i)
+    {
+        const auto visits = i < 11 || i % 3 != 2 ? 0 : (! timed && i >= 17 ? 2 : 1);
+        const auto expected = visits * 0.175f / std::sqrt (2.0f);
+        require (std::abs (input.getSample (0, i) - expected) < 1.0e-6f, "non-causal overdub");
+    }
+    const auto saved = layerAudio (core, 1);
+    for (int i = 0; i < 10; ++i)
+    {
+        const auto expected = i == (reverse ? 4 : 2) ? (timed ? 0.175f : 0.35f) : 0.0f;
+        require (saved.getSample (0, i) == expected, "wrong overdub cell");
+    }
+    juce::AudioBuffer<float> after (2, 1);
+    after.clear();
+    core.process (after, 0.0f, 1.0f);
+    require (after.getSample (0, 0) > 0.1f, "overdub lost its running clock");
+}
+
+static void checkMarkerRoundingAndSilence()
+{
+    OramAudioCore core;
+    core.prepare (48000, 64, 2);
+    require (core.startRecordingSelected (false), "start marker take");
+    runBlocks (core, 1, 10, 0.25f);
+    core.stopRecording();
+    core.setSelectedLoopFades (15, 0);
+    require (core.snapshot()[0].loopFadeInPct == 20.0, "fade half-sample tie");
+    require (core.setSelectedLoopRegion (15, 26, true), "single-frame region");
+    require (! core.setSelectedLoopRegion (20, 21, true), "collapsed region accepted");
+    const auto view = core.snapshot()[0];
+    require (view.loopStartPct == 20.0 && view.loopEndPct == 30.0, "region rounding");
+    juce::AudioBuffer<float> block (2, 64);
+    block.clear();
+    core.process (block, 0.0f, 1.0f);
+    require (block.getSample (0, 0) > 0.1f, "single-frame region muted by fade");
+    core.silenceAll();
+    block.clear();
+    core.process (block, 0.0f, 1.0f);
+    require (block.getMagnitude (0, 64) == 0.0f, "emergency silence leaked loop audio");
+    require (layerAudio (core, 1).getSample (0, 0) == 0.25f, "emergency silence lost audio");
+}
+
+static void checkRegionEdges (bool reverse)
+{
+    OramAudioCore core;
+    core.prepare (48000, 128, 2);
+    require (core.startRecordingSelected (false), "record fade source");
+    auto input = makeSignal (16, [] (int, int i) { return (float) (i + 1) / 64.0f; });
+    core.process (input, 0.0f, 1.0f);
+    core.stopRecording();
+    core.setSelectedLoopRegion (25, 75, true);
+    core.setSelectedPlaybackReverse (reverse);
+    for (int fade : {1, 4, 6})
+    {
+        core.setSelectedLoopFades (fade * 6.25f, fade * 6.25f);
+        juce::AudioBuffer<float> block (2, 16);
+        block.clear();
+        core.process (block, 0.0f, 1.0f);
+        for (int i = 0; i < 16; ++i)
+        {
+            const int phase = i % 8;
+            const int index = reverse ? 11 - phase : 4 + phase;
+            const auto gain = std::min (1.0f, (float) std::min (phase, 7 - phase) / fade);
+            const auto expected = (index + 1) * gain / (64.0f * std::sqrt (2.0f));
+            require (std::abs (block.getSample (0, i) - expected) < 1.0e-6f, "edge gain mismatch");
+        }
+    }
+    core.setSelectedLoopRegion (0, 100, false); // keep cursor 4, remove fades
+    core.toggleMuteSelected();
+    runBlocks (core, 1, 5);
+    core.toggleMuteSelected();
+    core.setSelectedLoopRegion (50, 75, true); // cursor 9 is still inside
+    juce::AudioBuffer<float> resumed (2, 1);
+    resumed.clear();
+    core.process (resumed, 0.0f, 1.0f);
+    const auto smoothed = 1.0 - (1.0 - std::exp (-5.0 / 240.0)) * std::exp (-1.0 / 240.0);
+    const auto expected = (reverse ? 11.0 : 10.0) * smoothed / (64.0 * std::sqrt (2.0));
+    require (std::abs (resumed.getSample (0, 0) - expected) < 1.0e-6, "mute, move and resume phase");
+}
+
+// Exercise the actual callback, not a lock microbenchmark. Every frame is
+// numbered and the backing voice must be present even during concurrent saves.
+static void checkConcurrentCapture (int block, int blocks)
+{
+    constexpr double rate = 48000;
+    OramAudioCore core;
+    core.prepare (rate, block, 2);
+    auto backing = makeSignal (4096, [] (int, int) { return 0.125f; });
+    require (core.loadAudioToFirstEmpty (backing, rate) == 1, "backing");
+    runBlocks (core, 100, block);
+    core.selectLayer (2);
+    require (core.startRecordingSelected (false), "capture under contention");
+    std::atomic<bool> running { true };
+    std::atomic<int> snapshots { 0 };
+    std::thread editor ([&] {
+        while (running.load())
+        {
+            for (int j = 0; j < 64; ++j)
+            {
+                core.setSelectedPan ((j & 1) ? 0.25f : -0.25f);
+                core.snapshot();
+            }
+            juce::MemoryOutputStream state;
+            core.writeStateToStream (state);
+            ++snapshots;
+        }
+    });
+    while (snapshots.load() == 0) std::this_thread::yield();
+    juce::AudioBuffer<float> input (2, block);
+    int misses = 0;
+    std::vector<double> times ((size_t) blocks);
+    const auto cpu = std::clock();
+    const auto start = juce::Time::getHighResolutionTicks();
+    for (int i = 0; i < blocks; ++i)
+    {
+        for (int j = 0; j < block; ++j)
+        {
+            auto v = (float) (1 + i * block + j) / 8388608.f;
+            input.setSample (0, j, v);
+            input.setSample (1, j, -v);
+        }
+        const auto before = juce::Time::getHighResolutionTicks();
+        core.process (input, 0, 1);
+        times[(size_t) i] = 1.0e6 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - before);
+        if (input.getSample (0, 0) < 0.05f) ++misses;
+    }
+    const auto wall = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - start);
+    const auto cpuSeconds = (double) (std::clock() - cpu) / CLOCKS_PER_SEC;
+    running = false;
+    editor.join();
+    core.stopRecording();
+    juce::AudioBuffer<float> take;
+    core.copyLayerAudio (2, take);
+    std::sort (times.begin(), times.end());
+    std::cout << "block=" << block << " calls=" << blocks << " saves=" << snapshots
+              << " misses=" << misses << " missingFrames=" << blocks * block - take.getNumSamples()
+              << " wall=" << wall << " cpu=" << cpuSeconds
+              << " p999us=" << times[(size_t) (blocks * 999 / 1000)] << " maxus=" << times.back()
+              << " over=" << std::count_if (times.begin(), times.end(), [=] (double t) { return t > block * 1e6 / rate; })
+              << std::endl;
+    require (misses == 0 && take.getNumSamples() == blocks * block, "contention skipped native audio");
+    for (int i = 0; i < take.getNumSamples(); ++i)
+    {
+        const auto expected = (float) (1 + i) / 8388608.f;
+        require (take.getSample (0, i) == expected && take.getSample (1, i) == -expected, "misplaced input sample");
+    }
+}
+
+static void checkSaveSize (bool editLoad)
+{
+    OramAudioCore core;
+    core.prepare (48000, 512, 2);
+    auto source = makeSignal (48000 * 30 + 7, [] (int ch, int) { return ch ? -0.125f : 0.125f; });
+    for (int slot = 1; slot <= 4; ++slot)
+        require (core.loadAudioToFirstEmpty (source, 48000) == slot, "four 30 s layers");
+    core.selectLayer (2);
+    require (core.startRecordingSelected (true), "overdub before host snapshot");
+    const int saves = editLoad ? 8 : 1;
+    uint64_t digest = 14695981039346656037ULL;
+    size_t total = 0;
+    double cpu = 0.0;
+    for (int run = 0; run < saves; ++run)
+    {
+        // Fix work and payload on both revisions. This is a cost control,
+        // separate from the unconstrained concurrent editor in --stress.
+        const auto started = std::clock();
+        juce::MemoryOutputStream state;
+        if (editLoad)
+            for (int i = 0; i < 64; ++i)
+            {
+                core.setSelectedPan (i % 2 ? -0.25f : 0.25f);
+                core.snapshot();
+            }
+        runBlocks (core, 64, 512, 0.01f);
+        core.writeStateToStream (state);
+        cpu += (double) (std::clock() - started) / CLOCKS_PER_SEC;
+        total += state.getDataSize();
+        auto* bytes = static_cast<const uint8_t*> (state.getData());
+        for (size_t i = 0; i < state.getDataSize(); ++i)
+            digest = (digest ^ bytes[i]) * 1099511628211ULL;
+    }
+    std::cout << "bytes=" << total << " fnv1a=" << digest << " saves=" << saves << " cpu=" << cpu << std::endl;
+}
+
+static void checkLongPlayback()
+{
+    constexpr int frames = 44100 * 1800;
+    constexpr int block = 512;
+    OramAudioCore core;
+    core.prepare (44100, block, 2);
+    auto source = makeSignal (513, [] (int, int) { return 0.125f; });
+    for (int slot = 1; slot <= 4; ++slot)
+        require (core.loadAudioToFirstEmpty (source, 44100) == slot, "four layers");
+    runBlocks (core, 100, block);
+    std::atomic<bool> running {true};
+    std::thread editor ([&] {
+        while (running.load())
+        {
+            core.setSelectedPan (0);
+            core.snapshot();
+            std::this_thread::yield();
+        }
+    });
+    std::vector<double> times;
+    times.reserve (frames / block + 1);
+    int missing = 0, over = 0;
+    const auto cpu = std::clock();
+    for (int start = 0; start < frames; start += block)
+    {
+        const auto count = std::min (block, frames - start);
+        juce::AudioBuffer<float> audio (2, count);
+        audio.clear();
+        const auto before = juce::Time::getHighResolutionTicks();
+        core.process (audio, 0, 1);
+        const double us = 1e6 * juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - before);
+        times.push_back (us);
+        if (us > count * 1e6 / 44100.0) ++over;
+        for (int i = 0; i < count; ++i)
+            if (std::abs (audio.getSample (0, i) - 0.35355339f) > 1e-5f
+                || audio.getSample (0, i) != audio.getSample (1, i)) ++missing;
+    }
+    running = false;
+    editor.join();
+    std::sort (times.begin(), times.end());
+    std::cout << "block=" << block << " calls=" << times.size() << " missingFrames=" << missing
+              << " cpu=" << (double) (std::clock() - cpu) / CLOCKS_PER_SEC
+              << " p999us=" << times[times.size() * 999 / 1000] << " maxus=" << times.back()
+              << " over=" << over << std::endl;
+    require (missing == 0, "four-layer timeline mismatch");
+}
+
+// No intervening playback callback. Both commands arrive in one mailbox
+// update and the new loop must come in at its first transient's full level.
+static void checkImmediateOverdub()
+{
+    OramAudioCore core;
+    core.prepare (48000, 4, 2);
+    require (core.startRecordingSelected (false), "immediate capture");
+    auto block = makeSignal (4, [] (int, int i) { return (float) (i + 1) * 0.125f; });
+    core.process (block, 0, 1);
+    core.stopRecording();
+    require (core.startRecordingSelected (true), "immediate dub");
+    block.clear();
+    core.process (block, 0, 1);
+    require (std::abs (block.getSample (0, 0) - 0.125f / std::sqrt (2.0f)) < 1e-6f, "first dub transient");
+    core.stopRecording();
+
+    // Also exercise JUCE buffer metadata under ThreadSanitizer.
+    std::thread pan ([&] {
+        for (int i = 0; i < 1000; ++i)
+            core.setSelectedPan ((i % 2) ? -0.1f : 0.1f);
+    });
+    juce::AudioBuffer<float> dest;
+    for (int i = 0; i < 1000; ++i)
+        core.copyLayerAudio (1, dest);
+    pan.join();
+    require (dest.getNumSamples() == 4 && dest.getSample (0, 0) == 0.125f, "copy during pan");
+}
+
+// Run a second callback during the host's first write. The saved PCM
+// must stop exactly at the playhead in the header, even for a later slot.
+static void checkSaveBoundary()
+{
+    OramAudioCore core;
+    core.prepare (48000, 16, 2);
+    auto source = makeSignal (64, [] (int, int) { return 0.125f; });
+    for (int slot = 1; slot <= 2; ++slot)
+        require (core.loadAudioToFirstEmpty (source, 48000) == slot, "save fixture layer");
+    core.selectLayer (2);
+    require (core.startRecordingSelected (true), "save fixture overdub");
+    runBlocks (core, 1, 16, 0.25f);
+    struct DelayedStream final : juce::MemoryOutputStream
+    {
+        explicit DelayedStream (OramAudioCore& engine) : owner (engine) {}
+        bool write (const void* data, size_t bytes) override
+        {
+            if (getPosition() == 0)
+                runBlocks (owner, 1, 16, 0.25f);
+            return MemoryOutputStream::write (data, bytes);
+        }
+        OramAudioCore& owner;
+    } out (core);
+    core.writeStateToStream (out);
+    OramAudioCore copy;
+    juce::MemoryInputStream input (out.getData(), out.getDataSize(), false);
+    require (copy.readStateFromStream (input), "delayed host save");
+    const auto take = layerAudio (copy, 2);
+    require (copy.snapshot()[1].playheadPct == 25.0 && core.snapshot()[1].playheadPct == 50.0,
+             "saved and live cursors");
+    require (take.getSample (0, 15) > 0.29f && take.getSample (0, 16) == 0.125f,
+             "saved overdub crosses the stored cursor");
+}
+
+static void checkConcurrentSaves (int block)
+{
+    OramAudioCore core;
+    core.prepare (48000, block, 2);
+    // A callback writes a complete or partial cycle. Only the frames
+    // before the saved cursor should be one lap ahead of the rest.
+    auto source = makeSignal (64, [] (int ch, int) { return ch ? -0.125f : 0.125f; });
+    require (core.loadAudioToFirstEmpty (source, 48000) == 1, "load stereo");
+    runBlocks (core, 64, 64);
+    require (core.startRecordingSelected (true), "start stereo overdub");
+    std::atomic<bool> running { true };
+    std::atomic<int> blocks { 0 }, gaps { 0 };
+    std::thread audio ([&] {
+        juce::AudioBuffer<float> input (2, block);
+        while (running.load())
+        {
+            for (int i = 0; i < block; ++i)
+            {
+                input.setSample (0, i, 0.00001f);
+                input.setSample (1, i, -0.00001f);
+            }
+            core.process (input, 0, 1);
+            if (input.getSample (0, 0) < 0.01f) ++gaps;
+            ++blocks;
+        }
+    });
+    while (blocks.load() < 5) std::this_thread::yield();
+    bool ok = true;
+    juce::MemoryBlock state;
+    for (int n = 0; n < 32; ++n)
+    {
+        juce::MemoryOutputStream out (state, false);
+        core.writeStateToStream (out);
+        OramAudioCore copy;
+        copy.prepare (48000, 64, 2);
+        juce::MemoryInputStream input (out.getData(), out.getDataSize(), false);
+        ok &= copy.readStateFromStream (input);
+        juce::AudioBuffer<float> data;
+        ok &= copy.copyLayerAudio (1, data);
+        if (data.getNumSamples() != 64)
+        {
+            ok = false;
+            break;
+        }
+        const int cursor = juce::roundToInt (copy.snapshot()[0].playheadPct * 64.0 / 100.0);
+        const float last = data.getSample (0, 63);
+        for (int i = 0; i < data.getNumSamples(); ++i)
+        {
+            const float expected = i < cursor ? last + 0.7f * 0.00001f : last;
+            ok &= data.getSample (0, i) == -data.getSample (1, i)
+               && std::abs (data.getSample (0, i) - expected) < 1e-7f;
+        }
+    }
+    core.stopRecording();
+    for (int i = 0; i < 16; ++i)
+    {
+        History entry;
+        ok &= core.loadAudioToFirstEmpty (source, 48000, &entry) == 2;
+        ok &= core.applyHistory (entry);
+        juce::MemoryInputStream input (state, false);
+        ok &= core.readStateFromStream (input);
+    }
+    running = false;
+    audio.join();
+    require (ok, "torn stereo or failed concurrent edit");
+    require (gaps.load() == 0, "a concurrent edit interrupted playback");
+}
+
+int main (int argc, char** argv)
 {
     try
     {
+        if (argc == 2 && std::string (argv[1]) == "--manual-origin")
+            return checkTakeOrigin (false);
+        if (argc == 2 && std::string (argv[1]) == "--timed-origin")
+            return checkTakeOrigin (true);
+        if (argc == 2 && (std::string (argv[1]) == "--save-size" || std::string (argv[1]) == "--save-edits"))
+        {
+            checkSaveSize (std::string (argv[1]) == "--save-edits");
+            return 0;
+        }
+        if (argc == 2 && std::string (argv[1]) == "--long")
+        {
+            checkLongPlayback();
+            return 0;
+        }
+        if (argc == 3 && std::string (argv[1]) == "--stress")
+        {
+            checkConcurrentCapture (std::stoi (argv[2]), 8000);
+            return 0;
+        }
+        require (argc == 1, "unknown core test option");
         checkLegacyRecall();
         for (double rate : {44100.0, 48000.0, 96000.0})
             for (int channels : {1, 2})
                 for (int frames : {64, 128, 512, 1024})
                     checkCore(rate, channels, frames);
+        for (bool reverse : {false, true})
+        {
+            checkRegionEdges (reverse);
+            for (bool timed : {false, true})
+            {
+                checkShortOverdub (reverse, timed);
+                for (double rate : {44100.0, 48000.0})
+                    for (int channels : {1, 2})
+                    {
+                        checkCaptureTimeline (rate, channels, timed, reverse, {64});
+                        checkCaptureTimeline (rate, channels, timed, reverse, {1, 31, 127, 7, 256, 19});
+                    }
+            }
+        }
+        checkMarkerRoundingAndSilence();
         checkRestoreValidation();
         checkResampler();
         checkFilterCutoff();
         checkHistory();
         checkPrepareStopsTakeOnRateChange();
+       #if ORAM_LOCK_AUDIT
         checkAudioLockStaysShort();
+       #endif
+        checkImmediateOverdub();
+        checkSaveBoundary();
+        checkConcurrentSaves (64);
+        checkConcurrentSaves (16);
+        checkConcurrentCapture (64, 2000);
     }
     catch (const std::exception& error)
     {

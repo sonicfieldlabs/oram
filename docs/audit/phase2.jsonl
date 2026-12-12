@@ -1,0 +1,11 @@
+{"around_512": [633, 634, 635, 636, 637, 638], "frames": 2000, "probe": "loop", "wrong_frames": 0}
+{"cold_dbfs": -18.07, "probe": "varispeed_alias", "warm_dbfs": -108.19}
+{"probe": "tiny_cache", "result": "ok"}
+{"block": 64, "budget_ms": 1.3333, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1208, 0.1237, 0.1287, 0.145], "probe": "callback", "speed": 1.0}
+{"block": 64, "budget_ms": 1.3333, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1222, 0.1259, 0.1318, 0.3024], "probe": "callback", "speed": 1.5}
+{"block": 128, "budget_ms": 2.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1294, 0.1322, 0.137, 0.2027], "probe": "callback", "speed": 1.0}
+{"block": 128, "budget_ms": 2.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1306, 0.1335, 0.139, 0.1659], "probe": "callback", "speed": 1.5}
+{"block": 512, "budget_ms": 10.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1848, 0.1977, 0.2403, 0.4874], "probe": "callback", "speed": 1.0}
+{"block": 512, "budget_ms": 10.6667, "errors": 0, "over": 0, "p50_p95_p99_max_ms": [0.1862, 0.1949, 0.2013, 0.3284], "probe": "callback", "speed": 1.5}
+{"block": 64, "callbacks": 727993, "condition": "25_forks", "errors": 0, "over": 2, "p50_p99_max_ms": [0.0762, 0.0975, 1.8828], "probe": "stress"}
+{"block": 64, "callbacks": 727993, "condition": "no_forks", "errors": 0, "over": 8, "p50_p99_max_ms": [0.0368, 0.0408, 36.9925], "probe": "stress"}

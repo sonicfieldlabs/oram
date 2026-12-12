@@ -63,7 +63,12 @@ def request_model_for_mode(mode: ModeId, payload: dict[str, Any]) -> tuple[BaseM
     model_cls, method_name = MODE_SPECS[mode]
     if mode == "inpainting" and isinstance(payload.get("inpaint_ranges"), str):
         payload = {**payload, "inpaint_ranges": parse_ranges_text(payload["inpaint_ranges"])}
-    return model_cls(**payload), method_name
+    request = model_cls(**payload)
+    if mode != "text-to-audio" and request.batch_size != 1:
+        raise ValueError("audio edits support one variation")
+    if request.lora and request.provider != "stable_audio_python":
+        raise ValueError("LoRA requires the Python backend")
+    return request, method_name
 
 
 def run_provider_method_with_existing_job(

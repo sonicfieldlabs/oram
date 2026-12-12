@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var showAbout = false
     @State private var showCommandPalette = false
     @State private var showFourthLayer = false
+    @State private var waveZoom = 1.0
     @State private var lightTheme = false
     @State private var commandSearch = ""
     @State private var sampleRateDraft = 44100
@@ -22,13 +23,15 @@ struct ContentView: View {
     @State private var inputDeviceDraft = -1
     @State private var outputDeviceDraft = -1
     @State private var selectedModel = "stable-audio-3-local"
+    @State private var soundInput = false
+    @State private var pendingPrompts: Set<String> = []
+    @State private var confirmReset = false
     @State private var runtimeMode = "local"
     @State private var stableMode = "generate"
     @State private var stableDuration = 8.0
     @State private var stableLocalProvider = "stable_audio_mlx"
     @State private var stableLocalModel = "medium-mlx"
     @State private var stableServiceURL = "http://127.0.0.1:8765"
-    @State private var stableDecoder = "same-s"
     @State private var stableChunkedDecode = true
     @State private var stableSeed = ""
     @State private var stableNegativePrompt = "voice, speech, vocals"
@@ -65,6 +68,13 @@ struct ContentView: View {
                         fxPalette
                     }
 
+                    let slot = store.state?.selectedLayer ?? 1
+                    if let selected = visibleLayers.first(where: { $0.slot == slot }) {
+                        LayerTransport(store: store, layer: selected, theme: lightTheme,
+                                       provider: runtimeMode == "local" ? stableLocalProvider : selectedModel,
+                                       zoom: $waveZoom)
+                            .id(selected.slot)
+                    }
                     layersPanel
 
                     promptModule
@@ -91,9 +101,8 @@ struct ContentView: View {
                     search: $commandSearch,
                     close: { showCommandPalette = false },
                     run: { text in
-                        prompt = text
                         showCommandPalette = false
-                        Task { await store.sendCommand(text) }
+                        Task { await sendDashboardCommand(text) }
                     }
                 )
             }
@@ -107,6 +116,13 @@ struct ContentView: View {
         }
         .foregroundStyle(DashboardTheme.text(lightTheme))
         .font(.system(size: 13, design: .monospaced))
+        .alert("Reset the session and clear all layers?", isPresented: $confirmReset) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset session", role: .destructive) { Task { await store.resetSession() } }
+        }
+        .onChange(of: recFormatDraft) { format in
+            if format == "flac" && bitDepthDraft == 32 { bitDepthDraft = 24 }
+        }
         .sheet(isPresented: $showLibrary) {
             LibraryView()
                 .environmentObject(store)
@@ -195,18 +211,6 @@ struct ContentView: View {
 
                 HeaderSeparator()
 
-                HeaderGlyph(store.state?.masterRecording == true ? "■" : "●", active: store.state?.masterRecording == true, role: .record, theme: lightTheme) {
-                    Task { await store.toggleMasterRecording() }
-                }
-                .onHoverHint(masterRecordHint, $hint)
-
-                HeaderGlyph("⊕", theme: lightTheme) {
-                    Task { await store.sendCommand("overdub") }
-                }
-                .onHoverHint("overdub: layer new audio over existing (o)", $hint)
-
-                HeaderSeparator()
-
                 HeaderGlyph("fx", active: showFX, role: .fx, theme: lightTheme) {
                     showFX.toggle()
                 }
@@ -229,9 +233,10 @@ struct ContentView: View {
                 HeaderSeparator()
 
                 HeaderGlyph("⊘", role: .danger, theme: lightTheme) {
-                    Task { await store.killAll() }
+                    Task { await store.sendCommand("kill audio") }
                 }
-                .onHoverHint("nuke reset — stop audio and return to the initial state", $hint)
+                .accessibilityLabel("Silence audio")
+                .onHoverHint("silence playback and keep takes", $hint)
 
                 HeaderSeparator()
 
@@ -259,7 +264,7 @@ struct ContentView: View {
                         .foregroundStyle(store.state?.autoListen == true ? DashboardTheme.accent(lightTheme) : DashboardTheme.ghost(lightTheme))
                 }
                 .buttonStyle(.plain)
-                .onHoverHint("auto mode — when on, recording automatically generates a second layer", $hint)
+                .onHoverHint("auto mode — timed takes generate a second layer locally", $hint)
 
                 HeaderGlyph("⚙", active: showSettings, theme: lightTheme) {
                     showSettings.toggle()
@@ -294,6 +299,18 @@ struct ContentView: View {
 
     private var hintBar: some View {
         HStack {
+            ForEach((store.state?.jobs ?? []).filter { !$0.terminal }) { job in
+                let source = job.source.map { "L\($0) → " } ?? ""
+                let target = job.detached == true ? "library" : job.target.map { "L\($0)" } ?? "library"
+                let phase = job.state == "rendering" && !job.providerState.isEmpty ? job.providerState : job.state
+                Button("\(source)\(target) · \(phase) ×") {
+                    Task { await store.cancelGeneration(job.id) }
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel generation \(source)\(target)")
+                .help("\(job.message) · Cancel placement. The provider may keep running.")
+            }
             Text(hint)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(hint == "hover over a button for details" ? DashboardTheme.dim(lightTheme) : DashboardTheme.accent(lightTheme))
@@ -303,13 +320,6 @@ struct ContentView: View {
         }
         .frame(height: 18)
         .padding(.horizontal, 2)
-    }
-
-    private var masterRecordHint: String {
-        if store.state?.masterRecording == true {
-            return String(format: "stop master recording — %.1fs captured", store.meters.masterRecordingSeconds)
-        }
-        return "record master output — click to start a custom-length capture"
     }
 
     private var settingsPanel: some View {
@@ -371,7 +381,7 @@ struct ContentView: View {
                 SettingMenu(
                     title: "bit depth",
                     selection: $bitDepthDraft,
-                    values: [16, 24, 32],
+                    values: recFormatDraft == "flac" ? [16, 24] : [16, 24, 32],
                     label: { "\($0)-bit" },
                     theme: lightTheme
                 )
@@ -399,6 +409,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(ApplyButtonStyle(theme: lightTheme))
                 Spacer(minLength: 0)
+                Button("Reset session…", role: .destructive) { confirmReset = true }
             }
 
             HStack(alignment: .bottom, spacing: 10) {
@@ -441,15 +452,27 @@ struct ContentView: View {
 
     private var promptModule: some View {
         HStack(spacing: 10) {
-            TextField("describe a sound or type a command...", text: $prompt)
+            Picker("Input type", selection: $soundInput) {
+                Text("Command").tag(false)
+                Text("Sound").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 165)
+            TextField(soundInput ? "describe a sound…" : "type a command…", text: $prompt)
                 .textFieldStyle(.plain)
                 .font(.system(size: 18, design: .monospaced))
                 .foregroundStyle(DashboardTheme.text(lightTheme))
                 .onSubmit { submitPrompt() }
 
-            Button("↵") {
+            Text(runtimeMode == "local" ? "Local" : (selectedProvider == "auto" ? "API / auto" : selectedProvider))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(DashboardTheme.dim(lightTheme))
+            Button(pendingPrompts.contains(submissionKey) ? "…" : "↵") {
                 submitPrompt()
             }
+            .disabled(pendingPrompts.contains(submissionKey))
+            .accessibilityLabel(soundInput ? "Generate sound" : "Send command")
             .buttonStyle(.plain)
             .font(.system(size: 20, weight: .semibold, design: .monospaced))
             .foregroundStyle(DashboardTheme.accent(lightTheme))
@@ -472,7 +495,7 @@ struct ContentView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
                 ForEach(fxCommands, id: \.name) { item in
                     Button {
-                        Task { await store.sendCommand(item.command) }
+                        Task { await sendDashboardCommand(item.command) }
                         showFX = false
                     } label: {
                         VStack(spacing: 4) {
@@ -500,11 +523,12 @@ struct ContentView: View {
                     meters: store.meters,
                     waveform: store.waveforms[layer.slot],
                     selected: layer.slot == store.state?.selectedLayer,
+                    zoom: layer.slot == store.state?.selectedLayer ? waveZoom : 1,
                     theme: lightTheme,
                     onHint: { hint = $0 },
                     onClearHint: { hint = "hover over a button for details" },
                     onCommand: { command in
-                        Task { await store.sendCommand(command) }
+                        Task { await sendDashboardCommand(command) }
                     },
                     onGenerate: {
                         Task {
@@ -569,10 +593,17 @@ struct ContentView: View {
     private var visibleLayers: [LayerState] {
         let stateLayers = store.state?.layers ?? []
         let layers = stateLayers.isEmpty ? LayerState.placeholderLayers : stateLayers
-        if showFourthLayer || layers.dropFirst(3).contains(where: { $0.state != "empty" }) {
+        if showFourthLayer || store.state?.selectedLayer == 4 || layers.dropFirst(3).contains(where: { $0.state != "empty" }) {
             return layers
         }
         return Array(layers.prefix(3))
+    }
+
+    private var recentEvents: [LogEvent] {
+        if let events = store.state?.logEvents { return Array(events.suffix(10)) }
+        return (store.state?.log ?? []).enumerated().suffix(10).map {
+            LogEvent(id: String($0.offset), message: $0.element, time: nil)
+        }
     }
 
     private var logPanel: some View {
@@ -585,7 +616,8 @@ struct ContentView: View {
                         .foregroundStyle(DashboardTheme.logTime(lightTheme))
                     Text("·")
                         .foregroundStyle(DashboardTheme.dim(lightTheme))
-                    Text(store.state?.log.last ?? store.errorMessage ?? "ready")
+                    Text(store.errorMessage ?? store.state?.captureWarning ?? store.state?.log.last ?? "ready")
+                        .help(store.state?.captureWarning ?? "")
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundStyle(DashboardTheme.secondary(lightTheme))
@@ -606,10 +638,11 @@ struct ContentView: View {
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .tracking(1.2)
                         .foregroundStyle(DashboardTheme.dim(lightTheme))
-                    ForEach((store.state?.log ?? []).suffix(10), id: \.self) { line in
-                        Text(line)
+                    ForEach(recentEvents) { event in
+                        let stamp = event.time.map { Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .standard) } ?? ""
+                        Text("\(stamp)  \(event.message)")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(logColor(line))
+                            .foregroundStyle(logColor(event.message))
                             .lineLimit(2)
                             .textSelection(.enabled)
                     }
@@ -625,26 +658,41 @@ struct ContentView: View {
         )
     }
 
+    @discardableResult
+    private func sendDashboardCommand(_ text: String) async -> Bool {
+        await store.sendCommand(text, provider: runtimeMode == "local" ? "local" : selectedProvider,
+                                model: runtimeMode == "local" ? "auto" : selectedModel)
+    }
+
+    private var submissionKey: String {
+        if soundInput { return "sound" }
+        let first = prompt.lowercased().split { !$0.isLetter }.first
+        switch first {
+        case "stop", "kill", "silence": return String(first ?? "")
+        default: return "command"
+        }
+    }
+
     private func submitPrompt() {
-        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        prompt = ""
-        if runtimeMode == "local" {
-            Task {
-                await store.stableAudioRender(stableAudioTextPayload(prompt: text))
+        let draft = prompt
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sound = soundInput
+        let key = submissionKey
+        guard !text.isEmpty, pendingPrompts.insert(key).inserted else { return }
+        let local = runtimeMode == "local"
+        let provider = local ? "local" : selectedProvider
+        let model = local ? "auto" : selectedModel
+        Task {
+            defer { pendingPrompts.remove(key) }
+            let accepted: Bool
+            if !sound {
+                accepted = await store.sendCommand(text, provider: provider, model: model)
+            } else if local {
+                accepted = await store.stableAudioRender(stableAudioTextPayload(prompt: text))
+            } else {
+                accepted = await store.generate(prompt: text, duration: 8, provider: provider, model: model, tags: [])
             }
-        } else if text.lowercased().contains("generate") || text.lowercased().contains("summon") || text.count > 40 {
-            Task {
-                await store.generate(
-                    prompt: text,
-                    duration: 8,
-                    provider: selectedProvider,
-                    model: selectedModel,
-                    tags: []
-                )
-            }
-        } else {
-            Task { await store.sendCommand(text) }
+            if accepted && prompt == draft && soundInput == sound { prompt = "" }
         }
     }
 
@@ -720,8 +768,7 @@ struct ContentView: View {
                         ("generate", "Generate"),
                         ("morph", "Morph"),
                         ("continue", "Continue"),
-                        ("inpaint", "Inpaint"),
-                        ("lora_mixer", "LoRA")
+                        ("inpaint", "Inpaint")
                     ],
                     theme: lightTheme
                 )
@@ -746,29 +793,31 @@ struct ContentView: View {
                     ],
                     theme: lightTheme
                 )
-                StringSettingMenu(
-                    title: "decoder",
-                    selection: $stableDecoder,
-                    values: [
-                        ("same-s", "same-s"),
-                        ("same-l", "same-l")
-                    ],
-                    theme: lightTheme
-                )
-                Toggle("chunked", isOn: $stableChunkedDecode)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(DashboardTheme.secondary(lightTheme))
-                    .frame(height: 30)
+                .disabled(stableLocalProvider == "mock")
+                if stableLocalProvider == "stable_audio_python" {
+                    Toggle("chunked", isOn: $stableChunkedDecode)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(DashboardTheme.secondary(lightTheme))
+                        .frame(height: 30)
+                }
             }
 
             HStack(alignment: .bottom, spacing: 10) {
                 NumericSettingField(title: "duration", value: $stableDuration, suffix: "s", theme: lightTheme)
-                IntSettingField(title: "steps", value: $stableSteps, theme: lightTheme)
-                NumericSettingField(title: "cfg", value: $stableCfgScale, suffix: "", theme: lightTheme)
-                NumericSettingField(title: "noise", value: $stableNoiseDepth, suffix: "", theme: lightTheme)
+                if stableLocalProvider != "mock" {
+                    IntSettingField(title: "steps", value: $stableSteps, theme: lightTheme)
+                    NumericSettingField(title: "cfg", value: $stableCfgScale, suffix: "", theme: lightTheme)
+                }
+                if stableMode == "morph" && stableLocalProvider != "mock" {
+                    NumericSettingField(title: "noise", value: $stableNoiseDepth, suffix: "", theme: lightTheme)
+                }
                 TextSettingField(title: "seed", value: $stableSeed, placeholder: "-1", theme: lightTheme)
-                TextSettingField(title: "negative", value: $stableNegativePrompt, placeholder: "voice, speech", theme: lightTheme)
+                if stableLocalProvider == "mock" {
+                    Text("Mock · test tone").font(.caption)
+                } else {
+                    TextSettingField(title: "negative", value: $stableNegativePrompt, placeholder: "voice, speech", theme: lightTheme)
+                }
             }
 
             HStack(alignment: .bottom, spacing: 10) {
@@ -794,7 +843,7 @@ struct ContentView: View {
     }
 
     private func stableAudioLayerPayload(sourceLayer: Int) -> StableAudioRenderPayload {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = soundInput ? prompt.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let sourcePrompt: String
         if trimmedPrompt.isEmpty {
             sourcePrompt = "transform layer \(sourceLayer) into a complementary texture"
@@ -811,11 +860,11 @@ struct ContentView: View {
             duration: stableDuration,
             provider: "local",
             model: "stable-audio-3-local",
-            decoder: stableDecoder,
+            decoder: "auto",
             localProvider: stableLocalProvider,
             localModel: stableLocalModel,
             serviceURL: stableServiceURL,
-            chunkedDecode: stableChunkedDecode,
+            chunkedDecode: stableLocalProvider == "stable_audio_python" ? stableChunkedDecode : nil,
             sourceLayer: sourceLayer,
             targetLayer: "first_empty",
             assignLayer: true,
@@ -824,7 +873,7 @@ struct ContentView: View {
             seed: Int(stableSeed.trimmingCharacters(in: .whitespacesAndNewlines)),
             steps: stableSteps,
             cfgScale: stableCfgScale,
-            noiseDepth: mode == "generate" ? nil : stableNoiseDepth,
+            noiseDepth: mode == "morph" ? stableNoiseDepth : nil,
             inpaintStart: nil,
             inpaintEnd: nil,
             variationCount: 1,
@@ -847,11 +896,165 @@ struct ContentView: View {
     }
 }
 
+private struct LayerTransport: View {
+    @ObservedObject var store: AppStore
+    let layer: LayerState
+    let theme: Bool
+    let provider: String
+    @Binding var zoom: Double
+    @State private var editing = false
+    private var recording: Bool { store.state?.recording == true }
+    private var active: Int { store.state?.layers.first { $0.state == "recording" }?.slot ?? layer.slot }
+    private var available: Bool { store.state?.inputAvailable != false && store.state?.audioRunning == true }
+    private var master: Bool { store.state?.masterRecording == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button(recording ? "Stop L\(active)" : "Record L\(layer.slot)") {
+                    let command = recording ? "stop" : "record layer \(layer.slot)"
+                    Task { await store.sendCommand(command) }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(store.state?.recordingFinishing == true || (!recording && !available))
+                .tint(recording ? DashboardTheme.record : DashboardTheme.accent(theme))
+                Button("Overdub L\(layer.slot)") {
+                    Task { await store.sendCommand("overdub layer \(layer.slot)") }
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(recording || !available || layer.state == "empty")
+                TakeTime(meters: store.meters, master: false)
+                if layer.oneShot == true {
+                    Button("Retrigger") { Task { await store.sendCommand("retrigger layer \(layer.slot)") } }
+                        .disabled(layer.state == "recording")
+                }
+                Spacer()
+                Divider().frame(height: 20)
+                Button(master ? "Stop master" : "Record master") {
+                    Task { await store.toggleMasterRecording() }
+                }
+                .disabled(store.state?.masterWriter?.finishing == true || store.state?.audioRunning != true)
+                TakeTime(meters: store.meters, master: true)
+            }
+            HStack {
+                Text("\(store.connectionStatus) · \(available ? "input ready" : "input unavailable") · \(provider)")
+                    .lineLimit(1).truncationMode(.middle)
+                if store.state?.audioRunning != true {
+                    Button("Reconnect") { Task { await store.refreshAll() } }
+                }
+                Spacer()
+                if let fault = store.state?.captureWarning {
+                    Text(fault).foregroundStyle(DashboardTheme.record).help(fault)
+                } else if let path = store.state?.masterWriter?.path, !path.isEmpty {
+                    Text(URL(fileURLWithPath: path).lastPathComponent).help(path)
+                }
+                if layer.duration > 0 {
+                    Button(editing ? "Close edit" : "Edit L\(layer.slot)") { editing.toggle() }
+                }
+            }
+            if editing && layer.duration > 0 {
+                LayerControls(store: store, layer: layer, zoom: $zoom)
+                    .id("\(layer.slot)-\(layer.waveformRevision ?? 0)")
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .controlSize(.regular)
+        .padding(10)
+        .background(DashboardTheme.raised(theme), in: RoundedRectangle(cornerRadius: 5))
+    }
+}
+
+private struct TakeTime: View {
+    @ObservedObject var meters: LiveMeters
+    let master: Bool
+
+    var body: some View {
+        let t = master ? meters.masterRecordingSeconds : meters.recordingSeconds
+        Text(String(format: "%02d:%04.1f", Int(t) / 60, t.truncatingRemainder(dividingBy: 60)))
+            .monospacedDigit()
+            .accessibilityLabel(master ? "Master duration" : "Layer duration")
+            .accessibilityValue(String(format: "%.1f seconds", t))
+    }
+}
+
+private struct LayerControls: View {
+    @ObservedObject var store: AppStore
+    let layer: LayerState
+    @Binding var zoom: Double
+    @State private var start = 0.0
+    @State private var end = 0.0
+    @State private var step = 0.01
+    @State private var pan: Double?
+    private var valid: Bool { start >= 0 && end > start && end <= layer.duration }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                marker("Start", value: $start)
+                marker("End", value: $end)
+                Text(String(format: "%.3f s", end - start))
+                Picker("Step", selection: $step) {
+                    Text("1 ms").tag(0.001)
+                    Text("10 ms").tag(0.01)
+                    Text("100 ms").tag(0.1)
+                }.frame(width: 125)
+                Button("Apply") {
+                    let a = (start / step).rounded() * step
+                    let b = min(layer.duration, (end / step).rounded() * step)
+                    guard b > a else { return }
+                    Task { await store.setLoopRegion(layer: layer.slot, startPct: 100 * a / layer.duration,
+                                                     endPct: 100 * b / layer.duration, enabled: true) }
+                }.disabled(!valid || (start / step).rounded() >= (end / step).rounded())
+                Button("Full") {
+                    Task { await store.setLoopRegion(layer: layer.slot, startPct: 0, endPct: 100, enabled: false) }
+                }
+            }
+            HStack {
+                Picker("Zoom", selection: $zoom) {
+                    ForEach([1.0, 2.0, 4.0, 8.0], id: \.self) { Text("\(Int($0))×").tag($0) }
+                }.frame(width: 125)
+                Button(String(format: "Gain %.2f · Unity", layer.volume)) {
+                    Task { await store.setVolume(layer: layer.slot, volume: 1) }
+                }
+                Text(String(format: "Pan %+.2f", pan ?? layer.pan))
+                Slider(value: Binding(get: { pan ?? layer.pan }, set: { pan = $0 }), in: -1...1, step: 0.01) { active in
+                    if !active, let value = pan {
+                        Task {
+                            await store.setPan(layer: layer.slot, pan: value)
+                            pan = nil
+                        }
+                    }
+                }.accessibilityLabel("Pan layer \(layer.slot)")
+                Button("Center") { Task { await store.setPan(layer: layer.slot, pan: 0) } }
+            }
+        }
+        .onAppear { sync() }
+        .onChange(of: layer.loopStartPct) { _ in sync() }
+        .onChange(of: layer.loopEndPct) { _ in sync() }
+        .onChange(of: layer.loopEnabled) { _ in sync() }
+    }
+
+    private func sync() {
+        start = layer.loopEnabled == true ? (layer.loopStartSeconds ?? 0) : 0
+        end = layer.loopEnabled == true ? (layer.loopEndSeconds ?? layer.duration) : layer.duration
+    }
+
+    private func marker(_ label: String, value: Binding<Double>) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+            TextField(label + " seconds", value: value, format: .number.precision(.fractionLength(3)))
+                .frame(width: 74)
+            Stepper(label, value: value, in: 0...layer.duration, step: step).labelsHidden()
+        }
+    }
+}
+
 private struct DashboardLayerRow: View {
     let layer: LayerState
     let meters: LiveMeters
     let waveform: WaveformPeaks?
     let selected: Bool
+    let zoom: Double
     let theme: Bool
     let onHint: (String) -> Void
     let onClearHint: () -> Void
@@ -872,7 +1075,15 @@ private struct DashboardLayerRow: View {
     var body: some View {
         ZStack {
             HStack(spacing: 12) {
-                waveformPanel
+                if zoom > 1 {
+                    GeometryReader { bounds in
+                        ScrollView(.horizontal) {
+                            waveformPanel.frame(width: bounds.size.width * zoom)
+                        }
+                    }.frame(height: 86)
+                } else {
+                    waveformPanel
+                }
 
                 VStack(alignment: .trailing, spacing: 5) {
                     HStack(spacing: 6) {
@@ -939,7 +1150,7 @@ private struct DashboardLayerRow: View {
                 "↓",
                 role: .export,
                 alignment: .topTrailing,
-                hint: "export / bounce layer to WAV",
+                hint: "export full layer stem before playback settings and mixer gain",
                 action: onExport
             )
 
@@ -1144,9 +1355,10 @@ private struct DashboardLayerRow: View {
 
     private var stateTag: String {
         if layer.state == "recording" { return "rec" }
-        if layer.isGenerated { return "gen d\(layer.generationDepth ?? 0)" }
         if layer.muted { return "muted" }
         if layer.solo { return "solo" }
+        if layer.oneShot == true { return layer.playbackEnded == true ? "ended" : "hit" }
+        if layer.isGenerated { return "gen d\(layer.generationDepth ?? 0)" }
         return ""
     }
 
@@ -1928,7 +2140,15 @@ private struct HeaderGlyph: View {
                 .frame(width: 30, height: 30)
         }
         .buttonStyle(HeaderButtonStyle(theme: theme, active: active, role: role))
+        .accessibilityLabel(Self.names[title] ?? title)
     }
+
+    private static let names = [
+        "↶": "Undo", "↷": "Redo", "fx": "Effects", "✦": "Generate from selected layer",
+        "⊘": "Silence and keep takes", "+": "Show fourth layer", "⚙": "Audio settings",
+        "☀": "Light theme", "☾": "Dark theme", "▤": "Sound library",
+        "⌘": "Provider setup", "⌕": "Command palette"
+    ]
 }
 
 private struct HeaderButtonStyle: ButtonStyle {
@@ -2180,7 +2400,7 @@ private struct AboutOverlay: View {
                     .foregroundStyle(DashboardTheme.dim(theme))
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("macOS: quit sends kill-all audio first, then stops any daemon process launched by the app. The kill control stops recording and command capture, mutes every layer, and discards pending generation output.")
+                Text("Silence mutes playback and keeps the current take. Reset session in Settings clears all layers after confirmation. Auto Listen generates locally when a timed take ends.")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(DashboardTheme.dim(theme))
                     .fixedSize(horizontal: false, vertical: true)

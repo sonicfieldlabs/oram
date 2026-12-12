@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import logging
 import os
 import secrets
@@ -23,7 +22,8 @@ from oram import __version__
 from oram.audio.importer import MAX_UPLOAD_BYTES
 from oram.config import OramConfig, load_dotenv
 from oram.service import OramRuntime
-from oram.service.frames import FrameGate
+from oram.service.frames import FrameGate, SharedFrames
+from oram.service.job_api import install_jobs
 from oram.service.stable_audio import StableAudioRenderRequest
 from oram_daemon.metadata import (
     DaemonAlreadyRunningError,
@@ -45,6 +45,8 @@ def package_version() -> str:
 
 
 class CommandRequest(BaseModel):
+    provider: str = ""
+    model: str = "auto"
     text: str = Field(min_length=1)
 
 
@@ -115,6 +117,7 @@ class GenerateFromRequest(BaseModel):
 
 
 class VolumeRequest(BaseModel):
+    gesture: str | None = Field(None, max_length=80)
     target: int | str = "selected"
     volume: float = Field(ge=0.0, le=2.0)
 
@@ -124,6 +127,7 @@ class OpenSessionRequest(BaseModel):
 
 
 class PanRequest(BaseModel):
+    gesture: str | None = Field(None, max_length=80)
     target: int | str = "selected"
     pan: float = Field(ge=-1.0, le=1.0)
 
@@ -262,6 +266,7 @@ class LocalOramService(OramRuntime):
             library_dir=str(self.library.root),
             selected_layer=self.layers.selected + 1,
             log=list(self.logs[-24:]),
+            log_events=self.log_events[-24:],
         )
         return payload
 
@@ -376,7 +381,7 @@ class LocalOramService(OramRuntime):
 
 def _ok_or_400(payload: dict[str, Any]):
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=400)
+        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else 400)
     return payload
 
 
@@ -395,6 +400,7 @@ def create_app(
     app = FastAPI(title="ORAM Local Daemon", lifespan=lifespan)
     app.state.service = service
     app.state.request_shutdown = None
+    install_jobs(app, lambda: service)
     app.add_middleware(BearerAuthMiddleware, token=auth_token)
 
     @app.get("/health")
@@ -419,7 +425,7 @@ def create_app(
 
     @app.get("/state")
     async def state():
-        return service.state()
+        return await asyncio.to_thread(service.state)
 
     @app.get("/providers")
     async def providers():
@@ -444,25 +450,25 @@ def create_app(
     @app.post("/command")
     async def command(req: CommandRequest):
         # a text prompt can resolve to generation/DSP — never on the loop
-        return await asyncio.to_thread(service.command, req.text)
+        return await asyncio.to_thread(service.command, **req.model_dump())
 
     @app.post("/actions/parse")
     async def parse_action(req: ParseActionRequest):
         return service.parse_action(req.text)
 
     @app.post("/generate")
-    async def generate(req: GenerateRequest):
+    async def generate(req: GenerateRequest, wait: bool = True):
         return await asyncio.to_thread(
             service.generate, req.prompt, duration=req.duration, provider=req.provider,
-            model=req.model, target_layer=req.target_layer, tags=req.tags,
+            model=req.model, target_layer=req.target_layer, tags=req.tags, wait=wait,
         )
 
     @app.post("/plugin/generate")
-    async def plugin_generate(req: PluginGenerateRequest):
+    async def plugin_generate(req: PluginGenerateRequest, wait: bool = True):
         # the plug-in owns the audio: store it, never assign a daemon layer
         return await asyncio.to_thread(
             service.generate, req.prompt, duration=req.duration, provider=req.provider,
-            model=req.model, tags=req.tags, assign=False,
+            model=req.model, tags=req.tags, assign=False, wait=wait,
         )
 
     @app.get("/stable-audio/modes")
@@ -470,9 +476,9 @@ def create_app(
         return service.stable_audio_modes()
 
     @app.post("/stable-audio/render")
-    async def stable_audio_render(req: StableAudioRenderRequest):
+    async def stable_audio_render(req: StableAudioRenderRequest, wait: bool = True):
         try:
-            payload = await asyncio.to_thread(service.stable_audio_render, req)
+            payload = await asyncio.to_thread(service.stable_audio_render, req, wait=wait)
         except ValueError:
             logger.warning("invalid Stable Audio daemon request", exc_info=True)
             return JSONResponse(
@@ -483,9 +489,9 @@ def create_app(
         return JSONResponse(payload, status_code=status)
 
     @app.post("/plugin/stable-audio/render")
-    async def plugin_stable_audio_render(req: StableAudioRenderRequest):
+    async def plugin_stable_audio_render(req: StableAudioRenderRequest, wait: bool = True):
         try:
-            payload = await asyncio.to_thread(service.stable_audio_render, req, plugin_owned=True)
+            payload = await asyncio.to_thread(service.stable_audio_render, req, plugin_owned=True, wait=wait)
         except ValueError:
             logger.warning("invalid plug-in Stable Audio request", exc_info=True)
             return JSONResponse(
@@ -513,9 +519,7 @@ def create_app(
                 {"status": "error", "message": "master recording failed"},
                 status_code=400,
             )
-        if payload.get("status") == "error":
-            return JSONResponse(payload, status_code=400)
-        return payload
+        return _ok_or_400(payload)
 
     @app.post("/layer/clear")
     async def clear_layer(req: LayerTargetRequest):
@@ -535,15 +539,17 @@ def create_app(
                 status_code=413,
             )
         try:
+            expected = await asyncio.to_thread(service.upload_target, target)
             data = await request.body()
-            payload = await asyncio.to_thread(service.upload_layer, target=target, filename=filename, data=data)
+            payload = await asyncio.to_thread(service.upload_layer, target=target, filename=filename,
+                                              data=data, expected=expected)
         except ValueError:
             logger.warning("daemon audio upload could not be decoded", exc_info=True)
             return JSONResponse(
                 {"status": "error", "error": "invalid_audio", "message": "uploaded audio could not be decoded"},
                 status_code=400,
             )
-        return payload
+        return _ok_or_400(payload)
 
     @app.post("/layer/export")
     async def export_layer(req: LayerTargetRequest):
@@ -587,11 +593,11 @@ def create_app(
 
     @app.post("/layer/volume")
     async def set_volume(req: VolumeRequest):
-        return _ok_or_400(service.set_volume(req.target, req.volume))
+        return _ok_or_400(service.set_volume(req.target, req.volume, gesture=req.gesture))
 
     @app.post("/layer/pan")
     async def set_pan(req: PanRequest):
-        return _ok_or_400(service.set_pan(req.target, req.pan))
+        return _ok_or_400(service.set_pan(req.target, req.pan, gesture=req.gesture))
 
     @app.get("/sessions")
     async def sessions():
@@ -601,9 +607,14 @@ def create_app(
     async def open_session(req: OpenSessionRequest):
         return _ok_or_400(await asyncio.to_thread(service.open_session, req.name))
 
-    @app.post("/kill")
-    async def kill_all():
-        return await asyncio.to_thread(service.reset)
+    @app.post("/silence")
+    async def silence():
+        return await asyncio.to_thread(service.command, "kill audio")
+
+    @app.post("/kill", deprecated=True)
+    @app.post("/reset")
+    async def reset_session():
+        return _ok_or_400(await asyncio.to_thread(service.reset))
 
     @app.post("/undo")
     async def undo():
@@ -633,9 +644,9 @@ def create_app(
     @app.post("/settings")
     async def settings(req: SettingsRequest):
         # may stop/start the hardware stream — keep it off the loop
-        return await asyncio.to_thread(
+        return _ok_or_400(await asyncio.to_thread(
             service.update_settings, fields_set=req.model_fields_set, **req.model_dump(),
-        )
+        ))
 
     @app.post("/export")
     async def export(req: ExportRequest):
@@ -660,14 +671,24 @@ def create_app(
         }
 
     @app.get("/library/sounds")
-    async def library_sounds(limit: int = 200, offset: int = 0, q: str = "", favorites: bool = False):
+    async def library_sounds(limit: int = 200, offset: int = 0, q: str = "", favorites: bool = False,
+                             before_date: str = "", before_id: str = ""):
+        if bool(before_date) != bool(before_id):
+            return JSONResponse({"message": "incomplete sound cursor"}, status_code=400)
+
         def page():
             lib = service.library
-            sounds = lib.list_sounds(limit=limit, offset=offset, query=q, favorites=favorites)
+            sounds = lib.list_sounds(limit=limit, offset=offset, query=q, favorites=favorites,
+                                     before=(before_date, before_id) if before_id else None)
             total = lib.count_sounds(query=q, favorites=favorites)
-            return {"sounds": sounds, "total": total, "offset": max(0, offset), "limit": len(sounds)}
+            return {"sounds": sounds, "total": total, "offset": max(0, offset), "limit": len(sounds),
+                    "cursor": True}
 
         return await asyncio.to_thread(page)
+
+    @app.post("/library/reconcile")
+    async def library_reconcile():
+        return await asyncio.to_thread(service.library.reconcile)
 
     @app.get("/library/sounds/{sound_id}")
     async def library_sound(sound_id: str):
@@ -692,7 +713,11 @@ def create_app(
 
     @app.post("/library/sounds/{sound_id}/delete")
     async def library_delete(sound_id: str):
-        if not await asyncio.to_thread(service.library.delete_sound, sound_id):
+        try:
+            deleted = await asyncio.to_thread(service.library.delete_sound, sound_id)
+        except (OSError, ValueError) as error:
+            return JSONResponse({"status": "error", "message": str(error)}, status_code=409)
+        if not deleted:
             return JSONResponse({"status": "error", "error": "not_found", "message": "sound not found"}, status_code=404)
         service.append_log(f"deleted {sound_id} from the library")
         return {"status": "ok", "id": sound_id}
@@ -704,6 +729,8 @@ def create_app(
         except FileNotFoundError:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return {"status": "ok", "path": str(path)}
+
+    frames = SharedFrames(service.state)
 
     @app.websocket("/ws")
     async def websocket_state(ws: WebSocket):
@@ -718,18 +745,30 @@ def create_app(
                 return
 
         await ws.accept()
-        gate = FrameGate()
+
+        async def wait_for_disconnect():
+            # A quiet socket can otherwise survive until the next heartbeat,
+            # keeping the old daemon alive during replacement.
+            while True:
+                if (await ws.receive())["type"] == "websocket.disconnect":
+                    return
+
+        disconnected = asyncio.create_task(wait_for_disconnect())
+        gate = FrameGate(meters=ws.query_params.get("meters") == "1")
         try:
             while True:
-                frame = json.dumps(service.state())
-                # unchanged frames are skipped, apart from a periodic heartbeat
-                if gate.should_send(frame):
-                    await ws.send_text(frame)
-                await asyncio.sleep(1 / 12)
-        except WebSocketDisconnect:
+                frame = gate.select(await frames.latest())
+                if frame is not None:
+                    await asyncio.wait_for(ws.send_text(frame), timeout=2)
+                await asyncio.wait((disconnected,), timeout=1 / 12)
+                if disconnected.done():
+                    disconnected.result()
+                    return
+        except (WebSocketDisconnect, RuntimeError, asyncio.TimeoutError):
             return
-        except RuntimeError:
-            return
+        finally:
+            disconnected.cancel()
+            await asyncio.gather(disconnected, return_exceptions=True)
 
     return app
 

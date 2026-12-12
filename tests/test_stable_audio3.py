@@ -101,15 +101,15 @@ def test_stable_audio_morph_uses_source_layer_and_params(tmp_path):
                 "source_layer": 1,
                 "noise_depth": 0.65,
                 "seed": 1234,
-                "variation_count": 3,
+                "variation_count": 1,
             },
         )
 
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "partial"
+    assert data["status"] == "ok"
     assert data["returned"] == len(data["sounds"]) == 1
-    assert data["requested"] == 3
+    assert data["requested"] == 1
     assert data["layer"] == 2
     assert data["sound"]["tags"] == ["mode:morph", "stable-audio"]
     assert len(fake.requests) == 1
@@ -118,7 +118,7 @@ def test_stable_audio_morph_uses_source_layer_and_params(tmp_path):
     assert request.parameters["stable_audio_mode"] == "morph"
     assert request.parameters["init_noise_level"] == 0.65
     assert request.parameters["seed"] == 1234
-    assert request.parameters["variation_count"] == 3
+    assert request.parameters["variation_count"] == 1
 
 
 def test_stable_audio_inpaint_uses_loop_region_when_no_range_given(tmp_path):
@@ -183,6 +183,7 @@ def test_plugin_stable_audio_render_does_not_assign_daemon_layer(tmp_path):
             json={
                 "prompt": "short magnetic click texture",
                 "mode": "lora_mixer",
+                "local_provider": "stable_audio_python",
                 "duration": 0.5,
                 "model": "stable-audio-3-local",
                 "lora_a_path": "/tmp/a.safetensors",
@@ -268,7 +269,7 @@ def test_local_sa3_payload_maps_to_germinator_audio_to_audio():
         parameters={
             "stable_audio_mode": "morph",
             "init_noise_level": 0.42,
-            "variation_count": 2,
+            "variation_count": 1,
         },
     )
     payload = _build_stable_audio3_payload(
@@ -285,7 +286,7 @@ def test_local_sa3_payload_maps_to_germinator_audio_to_audio():
         assert body["provider"] == "stable_audio_mlx"
         assert body["model"] == "sm-music"
         assert body["init_noise_level"] == 0.42
-        assert body["batch_size"] == 2
+        assert body["batch_size"] == 1
         assert body["input_audio_path"]
         assert sf.info(body["input_audio_path"]).samplerate == 44100
     finally:
@@ -398,3 +399,296 @@ def test_inpaint_preserves_all_samples_outside_region(tmp_path):
     np.testing.assert_array_equal(layer.buffer[:start], source[:start])
     np.testing.assert_array_equal(layer.buffer[end:], source[end:])
     assert not np.array_equal(layer.buffer[start:end], source[start:end])
+
+
+def test_unsupported_controls_refused_before_dispatch_and_batches_preserved(tmp_path):
+    from oram.service.stable_audio import StableAudioRenderRequest
+
+    service, fake = _service_with_fake_sa3(tmp_path)
+    profiles = service.stable_audio_modes()["providers"]
+    assert "latent" not in profiles["stable_audio_mlx"]["modes"]
+    assert profiles["stable_audio_python"]["chunked_decode"]
+    for extra in (
+        {"mode": "morph", "variation_count": 2}, {"mode": "latent"}, {"mode": "lora_mixer"},
+        {"decoder": "same-s"}, {"chunked_decode": False}, {"noise_depth": 0.2},
+        {"local_provider": "stability_api"}, {"provider": "stability"},
+        {"mode": "inpaint", "inpaint_ranges": [{"start": 2, "end": 1}]},
+    ):
+        req = StableAudioRenderRequest(prompt="rain", model="stable-audio-3-local", **extra)
+        result = service.stable_audio_render(req)
+        assert result["error"] == "invalid_request" and result["message"]
+    assert not fake.requests
+    result = service.stable_audio_render(StableAudioRenderRequest(
+        prompt="rain", model="stable-audio-3-local", variation_count=3, duration=0.5,
+    ))
+    assert result["status"] == "partial" and result["requested"] == 3 and result["returned"] == 1
+    assert len(fake.requests) == 1 and fake.requests[0].parameters["variation_count"] == 3
+
+
+def test_local_job_maps_controls_to_real_mlx_command_and_saves_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("GERMINATOR_OUTPUT_DIR", str(tmp_path / "outputs"))
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import httpx
+    import soundfile as sf
+
+    from oram.engines.stable_audio import LocalStableAudio3Engine
+    from oram.service.stable_audio import StableAudioRenderRequest
+    from oram_sa3_server.providers.stable_audio_mlx_provider import StableAudioMLXProvider
+    from oram_sa3_server.routes._utils import request_model_for_mode
+
+    service, _ = _service_with_fake_sa3(tmp_path)
+    engine = LocalStableAudio3Engine("http://127.0.0.1:8765")
+    monkeypatch.setattr(engine, "is_available", lambda: True)
+    registry = EngineRegistry()
+    registry.register(engine)
+    service.router.engine_router = EngineRouter(registry)
+    output = tmp_path / "result.wav"
+    sf.write(output, np.ones((512, 2), dtype=np.float32) / 8, 44100)
+    sent = []
+
+    def transport(client, method, url, **kwargs):
+        sent.append((method, url))
+        if method == "POST":
+            submitted = kwargs["json"]
+            assert submitted["mode"] == "text-to-audio"
+            model, _ = request_model_for_mode(submitted["mode"], submitted["request"])
+            settings = SimpleNamespace(mlx_repo_dir=tmp_path, mlx_decoder="same-s")
+            cmd = StableAudioMLXProvider(None, settings)._build_command(model, output, model.seed)
+            for flag, expected in (("--dit", "medium"), ("--decoder", "same-l"), ("--seed", "782"),
+                                   ("--steps", "11"), ("--cfg", "3.5"), ("--negative-prompt", "speech"),
+                                   ("--seconds", "1.5"), ("--prompt", "rain")):
+                assert cmd[cmd.index(flag) + 1] == expected
+            data = {"job_id": "abc"}
+        else:
+            data = {"job_id": "abc", "status": "done", "model": "medium-mlx", "metrics": {"decoder": "same-l"},
+                    "provider": "stable_audio_mlx", "audio_files": [str(output), str(output)]}
+        return httpx.Response(200, json=data, request=httpx.Request(method, url))
+
+    monkeypatch.setattr("oram.engines.stable_audio.bounded_request", transport)
+    reply = service.stable_audio_render(StableAudioRenderRequest(
+        prompt="rain", negative_prompt="speech", duration=1.5, seed=782, steps=11, cfg_scale=3.5,
+        variation_count=2, provider="local", model="stable-audio-3-local",
+    ))
+    assert reply["status"] == "ok", reply
+    assert len(sent) == 2 and sent[0][1].endswith("/jobs/submit") and sent[1][1].endswith("/jobs/abc")
+    for i, sound in enumerate(reply["sounds"]):
+        service.library.set_favorite(sound["id"], True)
+        saved = json.loads(Path(sound["path"]).with_name("metadata.json").read_text())["settings"]
+        assert saved["model"] == "medium-mlx" and saved["decoder"] == "same-l" and saved["seed"] == 782 + i
+
+
+def test_sidecar_cancellation_retains_input_until_terminal_and_never_reposts(tmp_path, monkeypatch):
+    from pathlib import Path
+    from threading import Event
+
+    import httpx
+    import pytest
+
+    from oram.engines.stable_audio import LocalStableAudio3Engine
+
+    cancel = Event()
+    requests = []
+    files = []
+
+    def transport(client, method, url, **kwargs):
+        requests.append((method, url))
+        if url.endswith("submit"):
+            files.append(Path(kwargs["json"]["request"]["input_audio_path"]))
+            cancel.set()
+            data = {"job_id": "123"}
+        elif url.endswith("cancel"):
+            data = {"status": "running", "cancelled": False}
+        else:
+            data = {"job_id": "123", "status": "done"}
+        assert files[0].exists()
+        return httpx.Response(200, json=data, request=httpx.Request(method, url))
+
+    monkeypatch.setattr("oram.engines.stable_audio.bounded_request", transport)
+    with pytest.raises(RuntimeError, match="discarded"):
+        LocalStableAudio3Engine("http://127.0.0.1:8765").generate(GenerationRequest(
+            prompt="test", source_audio=np.ones((64, 2), np.float32), cancel_event=cancel,
+            parameters={"stable_audio_mode": "morph"},
+        ))
+    assert not files[0].exists()
+    assert [url.split("/")[-1] for _, url in requests] == ["submit", "cancel", "123"]
+
+
+def test_local_refuses_even_allowlisted_remote_service(tmp_path, monkeypatch):
+    from oram.service.stable_audio import StableAudioRenderRequest
+
+    service, fake = _service_with_fake_sa3(tmp_path)
+    monkeypatch.setenv("ORAM_NETWORK_ALLOWLIST", "example.org")
+    reply = service.stable_audio_render(StableAudioRenderRequest(
+        prompt="wind", provider="local", service_url="https://example.org",
+    ))
+    assert reply["error"] == "invalid_request" and "loopback" in reply["message"]
+    assert not fake.requests
+
+
+def test_sidecar_round_trip_and_caller_owned_input(tmp_path, monkeypatch):
+    import tempfile
+    from threading import Event
+    from urllib.parse import urlparse
+
+    import soundfile as sf
+    from fastapi import FastAPI
+
+    monkeypatch.setenv("GERMINATOR_OUTPUT_DIR", str(tmp_path / "outputs"))
+    monkeypatch.setenv("GERMINATOR_ALLOWED_INPUT_ROOTS", tempfile.gettempdir())
+    from oram.engines.stable_audio import LocalStableAudio3Engine
+    from oram.service.stable_audio import StableAudioRenderRequest
+    from oram_sa3_server.config import Settings
+    from oram_sa3_server.job_runner import JobRunner
+    from oram_sa3_server.registry import ProviderRegistry
+    from oram_sa3_server.routes import _utils, files, jobs
+    from oram_sa3_server.storage import StorageManager
+
+    settings = Settings()
+    storage = StorageManager(settings)
+    storage.ensure_dirs()
+    runner = JobRunner(settings, storage)
+    for module in (files, jobs, _utils):
+        monkeypatch.setattr(module, "storage", storage)
+    monkeypatch.setattr(_utils, "registry", ProviderRegistry(settings, storage))
+    monkeypatch.setattr(jobs, "job_runner", runner)
+    app = FastAPI()
+    app.include_router(jobs.router)
+    app.include_router(files.router)
+    service, _ = _service_with_fake_sa3(tmp_path)
+    engine = LocalStableAudio3Engine("http://127.0.0.1:8765")
+    monkeypatch.setattr(engine, "is_available", lambda: True)
+    registry = EngineRegistry()
+    registry.register(engine)
+    service.router.engine_router = EngineRouter(registry)
+    path = tmp_path / "source.wav"
+    sf.write(path, np.full((24000, 2), 0.1, dtype=np.float32), 48000)
+    submitted = []
+    gate = Event()
+
+    def transport(client, method, url, **kwargs):
+        assert gate.wait(3)
+        if method == "POST":
+            submitted.append(url)
+        return local.request(method, urlparse(url).path, json=kwargs.get("json"))
+
+    monkeypatch.setattr("oram.engines.stable_audio.bounded_request", transport)
+    request = StableAudioRenderRequest(prompt="rain", duration=1, provider="local", local_provider="mock",
+                                       model=engine.spec.id, mode="morph", init_audio_path=str(path))
+    try:
+        with TestClient(app) as local:
+            reply = service.stable_audio_render(request, wait=False)
+            path.unlink()
+            gate.set()
+            job = service.router.jobs.jobs[reply["job_id"]]
+            assert job.done.wait(5)
+            result = service.router.jobs.lookup(job.id)
+            assert result["state"] == "placed" and result["saved"] == 1, result
+            assert "mock" in result["message"] and result["provider_state"] == "done"
+            assert result["sound"]["model"] == "mock-sine"
+            assert len(submitted) == 1
+            failed = service.stable_audio_render(request, wait=False)
+            assert failed["error"] == "invalid_request" and not service.router.jobs.owners
+    finally:
+        runner.executor.shutdown()
+        service.shutdown()
+
+
+def test_python_model_receives_batch_controls_and_single_lora(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("GERMINATOR_OUTPUT_DIR", str(tmp_path / "outputs"))
+    from oram.service.stable_audio import StableAudioRenderRequest, engine_params, validate_controls
+    from oram_sa3_server.providers.stable_audio_python_provider import StableAudioPythonProvider
+    from oram_sa3_server.routes._utils import request_model_for_mode
+
+    checkpoint = tmp_path / "style.safetensors"
+    req = StableAudioRenderRequest(
+        prompt="brass", mode="lora_mixer", local_provider="stable_audio_python", local_model="sm-music",
+        negative_prompt="voices", steps=17, duration=2.5, cfg_scale=3, seed=47,
+        chunked_decode=False, variation_count=2, lora_a_path=str(checkpoint), lora_a_strength=0.6,
+    )
+    validate_controls(req, "stable-audio-3-local", 120)
+    payload = _build_stable_audio3_payload(
+        GenerationRequest(req.prompt, duration_seconds=req.duration, parameters=engine_params(req, duration=req.duration)),
+        provider_backend=req.local_provider, model=req.local_model, decoder="auto", max_duration=120,
+    )
+    _, body, _ = _germinator_request_from_payload(payload)
+    model, _ = request_model_for_mode("text-to-audio", body)
+    storage = Mock()
+    storage.resolve_existing_model_file_path.return_value = checkpoint
+    storage.new_job.return_value = "fixture"
+    storage.reserve_paths.return_value = []
+    runtime = StableAudioPythonProvider(storage)
+    runtime.loaded_model_id = model.model
+    runtime.model = Mock(model=SimpleNamespace(sample_rate=44100))
+    monkeypatch.setitem(sys.modules, "torchaudio", SimpleNamespace())
+    runtime.generate(model)
+    assert model.model == "small-music"
+    runtime.model.load_lora.assert_called_once_with([str(checkpoint)])
+    runtime.model.set_lora_strength.assert_called_once_with(0.6, lora_index=None)
+    runtime.model.generate.assert_called_once_with(
+        prompt="brass", negative_prompt="voices", steps=17, duration=2.5, cfg_scale=3,
+        seed=47, chunked_decode=False, batch_size=2,
+    )
+
+
+def test_stability_request_uses_effective_controls_without_local_settings(monkeypatch):
+    import io
+
+    import httpx
+    import soundfile as sf
+
+    from oram.engines.stable_audio import StabilityStableAudio3Engine
+
+    output = io.BytesIO()
+    sf.write(output, np.full(256, 0.125, dtype=np.float32), 44100, format="WAV")
+    calls = []
+
+    def transport(client, method, url, **kwargs):
+        calls.append(kwargs["data"])
+        return httpx.Response(200, content=output.getvalue(), request=httpx.Request(method, url))
+
+    monkeypatch.setattr("oram.engines.stable_audio.bounded_request", transport)
+    result = StabilityStableAudio3Engine(api_key="offline").generate(GenerationRequest(
+        prompt="wind", duration_seconds=3.5, parameters={
+            "steps": 19, "cfg_scale": 3, "negative_prompt": "noise", "seed": 14, "variation_count": 2,
+        },
+    ))
+    assert len(calls) == 1
+    fields = calls[0]
+    for key, value in {"seed": "14", "prompt": "wind", "duration": "3.5", "steps": "19", "cfg_scale": "3.0",
+                       "negative_prompt": "noise", "model": "large", "variation_count": "2"}.items():
+        assert fields[key] == value
+    assert "chunked_decode" not in fields and "local_provider" not in fields
+    assert result.metadata["effective"]["seed"] == 14
+
+
+def test_float_file_edit_keeps_unselected_hot_samples(tmp_path):
+    import soundfile as sf
+
+    from oram.service.stable_audio import StableAudioRenderRequest
+
+    service, _ = _service_with_fake_sa3(tmp_path)
+    try:
+        rate = service.session.sample_rate
+        original = np.full((rate, 2), 0.4, "f")
+        original[:rate // 4] = 1.05
+        path = tmp_path / "hot.wav"
+        sf.write(path, original, rate, subtype="FLOAT")
+        result = service.stable_audio_render(StableAudioRenderRequest(
+            prompt="glass", init_audio_path=str(path), mode="inpaint",
+            model="stable-audio-3-local", inpaint_start=0.25, inpaint_end=0.75, duration=1,
+        ))
+        assert result["status"] == "ok", result
+        samples, _ = sf.read(result["sound"]["path"], dtype="float32")
+        placed = next(layer for layer in service.layers.layers if not layer.is_empty)
+        for audio in [samples, placed.buffer]:
+            np.testing.assert_array_equal(audio[:rate // 4], original[:rate // 4])
+            np.testing.assert_array_equal(audio[-rate // 4:], original[-rate // 4:])
+    finally:
+        service.shutdown()

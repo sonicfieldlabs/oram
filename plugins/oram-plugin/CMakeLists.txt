@@ -66,11 +66,16 @@ if (ORAM_BUILD_TESTS)
     enable_testing()
     add_executable(ORAMCoreTests Tests/CoreTests.cpp Source/OramAudioCore.cpp)
     target_compile_features(ORAMCoreTests PRIVATE cxx_std_17)
-    # ORAM_LOCK_AUDIT instruments every audio-lock critical section (hold time and
-    # heap activity) so the tests can prove nothing allocates under that lock.
-    target_compile_definitions(ORAMCoreTests PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 ORAM_LOCK_AUDIT=1)
+    # The allocator hooks perturb timing. Leave them enabled for regression
+    # tests and disable them only for the separate release stress run.
+    option(ORAM_LOCK_AUDIT "Audit control publication for heap activity and hold times" ON)
+    target_compile_definitions(ORAMCoreTests PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0
+        ORAM_LOCK_AUDIT=$<BOOL:${ORAM_LOCK_AUDIT}>)
     target_link_libraries(ORAMCoreTests PRIVATE juce::juce_audio_basics)
     add_test(NAME native_audio_core COMMAND ORAMCoreTests)
+    foreach(stop IN ITEMS manual timed)
+        add_test(NAME native_audio_core_${stop}_origin COMMAND ORAMCoreTests --${stop}-origin)
+    endforeach()
 
     # Drives the real OramAudioProcessor (undo/redo, host state) from the
     # plugin's shared-code library, without loading a plugin format.
@@ -79,12 +84,23 @@ if (ORAM_BUILD_TESTS)
     target_include_directories(ORAMProcessorTests PRIVATE $<TARGET_PROPERTY:ORAMPlugin,INCLUDE_DIRECTORIES>)
     target_compile_definitions(ORAMProcessorTests PRIVATE $<TARGET_PROPERTY:ORAMPlugin,COMPILE_DEFINITIONS>)
     target_link_libraries(ORAMProcessorTests PRIVATE ORAMPlugin)
-    add_test(NAME plugin_processor COMMAND ORAMProcessorTests)
+    set(host_take "${CMAKE_CURRENT_BINARY_DIR}/host-take.bin")
+    add_test(NAME plugin_processor COMMAND ORAMProcessorTests "${host_take}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/fixtures/transport.json")
+    set_tests_properties(plugin_processor PROPERTIES FIXTURES_SETUP host_take)
     if (APPLE)
         add_executable(ORAMAUSmoke Tests/AudioUnitSmoke.cpp)
         target_compile_features(ORAMAUSmoke PRIVATE cxx_std_17)
         target_link_libraries(ORAMAUSmoke PRIVATE "-framework AudioToolbox" "-framework CoreFoundation")
         add_dependencies(ORAMAUSmoke ORAMPlugin_AU)
-        add_test(NAME staged_audio_unit COMMAND ORAMAUSmoke "$<TARGET_BUNDLE_DIR:ORAMPlugin_AU>")
+        add_test(NAME staged_audio_unit COMMAND ORAMAUSmoke "$<TARGET_BUNDLE_DIR:ORAMPlugin_AU>" "${host_take}")
+
+        add_executable(ORAMVST3Smoke Tests/VST3Smoke.cpp)
+        target_compile_features(ORAMVST3Smoke PRIVATE cxx_std_17)
+        target_compile_definitions(ORAMVST3Smoke PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 JUCE_PLUGINHOST_VST3=1)
+        target_link_libraries(ORAMVST3Smoke PRIVATE juce::juce_audio_processors_headless)
+        add_dependencies(ORAMVST3Smoke ORAMPlugin_VST3)
+        add_test(NAME staged_vst3 COMMAND ORAMVST3Smoke "$<TARGET_BUNDLE_DIR:ORAMPlugin_VST3>" "${host_take}")
+        set_tests_properties(staged_audio_unit staged_vst3 PROPERTIES FIXTURES_REQUIRED host_take)
     endif()
 endif()

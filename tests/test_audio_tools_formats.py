@@ -62,8 +62,10 @@ def test_master_recorder_keeps_duration_when_writer_falls_behind(tmp_path, monke
     block = np.full((32, 2), 0.25, dtype=np.float32)
     for _ in range(3):
         recorder.write(block)
+    assert recorder.status()["dropped_frames"] == 64
     release.set()
     receipt = recorder.stop()
+    assert receipt["dropped_frames"] == 64
     assert receipt["samples"] == 96 and receipt["dropped_blocks"] == 2
     output, _ = sf.read(path)
     np.testing.assert_array_equal(output[:32], block)

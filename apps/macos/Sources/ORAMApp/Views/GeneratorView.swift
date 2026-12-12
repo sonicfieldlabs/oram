@@ -13,7 +13,6 @@ struct GeneratorView: View {
     @State private var chunkedDecode = true
     @State private var tags = "texture, metallic"
     @State private var stableMode = "generate"
-    @State private var decoder = "same-s"
     @State private var sourceLayer = 1
     @State private var seedText = ""
     @State private var negativePrompt = "voice, speech, vocals"
@@ -25,10 +24,7 @@ struct GeneratorView: View {
     @State private var variationCount = 1
     @State private var loraAPath = ""
     @State private var loraAStrength = 0.0
-    @State private var loraBPath = ""
-    @State private var loraBStrength = 0.0
-    @State private var loraIntervalMin = 0.0
-    @State private var loraIntervalMax = 1.0
+
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -87,9 +83,11 @@ struct GeneratorView: View {
                             .textFieldStyle(.roundedBorder)
                             .frame(minWidth: 220)
 
-                        Toggle("chunked", isOn: $chunkedDecode)
-                            .toggleStyle(.checkbox)
-                            .frame(width: 92)
+                        if pythonBackend {
+                            Toggle("chunked", isOn: $chunkedDecode)
+                                .toggleStyle(.checkbox)
+                                .frame(width: 92)
+                        }
                     }
                 }
             }
@@ -159,6 +157,10 @@ struct GeneratorView: View {
         runtimeMode == "local" ? "stable-audio-3-local" : model
     }
 
+    private var pythonBackend: Bool {
+        runtimeMode == "local" && localProvider == "stable_audio_python"
+    }
+
     private var modeRequiresSource: Bool {
         stableMode == "morph" || stableMode == "continue" || stableMode == "inpaint" || stableMode == "latent"
     }
@@ -174,11 +176,11 @@ struct GeneratorView: View {
             duration: duration,
             provider: effectiveProvider,
             model: effectiveModel,
-            decoder: decoder,
+            decoder: "auto",
             localProvider: localProvider,
             localModel: localModel,
             serviceURL: runtimeMode == "local" ? serviceURL : "",
-            chunkedDecode: chunkedDecode,
+            chunkedDecode: pythonBackend ? chunkedDecode : nil,
             sourceLayer: modeRequiresSource ? sourceLayer : nil,
             targetLayer: "first_empty",
             assignLayer: true,
@@ -187,17 +189,17 @@ struct GeneratorView: View {
             seed: Int(seedText.trimmingCharacters(in: .whitespacesAndNewlines)),
             steps: steps,
             cfgScale: cfgScale,
-            noiseDepth: stableMode == "generate" ? nil : noiseDepth,
-            inpaintStart: Double(inpaintStart.trimmingCharacters(in: .whitespacesAndNewlines)),
-            inpaintEnd: Double(inpaintEnd.trimmingCharacters(in: .whitespacesAndNewlines)),
-            variationCount: variationCount,
+            noiseDepth: stableMode == "morph" ? noiseDepth : nil,
+            inpaintStart: stableMode == "inpaint" ? Double(inpaintStart.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+            inpaintEnd: stableMode == "inpaint" ? Double(inpaintEnd.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+            variationCount: modeRequiresSource ? 1 : variationCount,
             loraStack: [],
-            loraAPath: loraAPath,
+            loraAPath: stableMode == "lora_mixer" ? loraAPath : "",
             loraAStrength: loraAStrength,
-            loraBPath: loraBPath,
-            loraBStrength: loraBStrength,
-            loraIntervalMin: loraIntervalMin,
-            loraIntervalMax: loraIntervalMax
+            loraBPath: "",
+            loraBStrength: 0,
+            loraIntervalMin: 0,
+            loraIntervalMax: 1
         )
     }
 
@@ -209,7 +211,10 @@ struct GeneratorView: View {
                     Text("Morph").tag("morph")
                     Text("Continue").tag("continue")
                     Text("Inpaint").tag("inpaint")
-                    Text("LoRA").tag("lora_mixer")
+                    if pythonBackend { Text("LoRA").tag("lora_mixer") }
+                }
+                .onChange(of: pythonBackend) { enabled in
+                    if !enabled && stableMode == "lora_mixer" { stableMode = "generate" }
                 }
                 .pickerStyle(.segmented)
 
@@ -221,11 +226,6 @@ struct GeneratorView: View {
                 .frame(width: 96)
                 .disabled(!modeRequiresSource)
 
-                Picker("Decoder", selection: $decoder) {
-                    Text("same-s").tag("same-s")
-                    Text("same-l").tag("same-l")
-                }
-                .frame(width: 112)
             }
 
             HStack(spacing: 14) {
@@ -233,6 +233,7 @@ struct GeneratorView: View {
                     .frame(width: 130)
                 Stepper("Var \(variationCount)", value: $variationCount, in: 1...8)
                     .frame(width: 116)
+                    .disabled(modeRequiresSource)
                 TextField("seed", text: $seedText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 88)
@@ -245,12 +246,12 @@ struct GeneratorView: View {
                 Text(String(format: "cfg %.1f", cfgScale))
                     .frame(width: 64, alignment: .trailing)
                 Slider(value: $noiseDepth, in: 0.0...1.0, step: 0.01)
-                    .disabled(stableMode == "generate")
+                    .disabled(stableMode != "morph")
                 Text(String(format: "noise %.2f", noiseDepth))
                     .frame(width: 82, alignment: .trailing)
             }
 
-            if stableMode == "inpaint" || stableMode == "continue" {
+            if stableMode == "inpaint" {
                 HStack {
                     TextField("start", text: $inpaintStart)
                         .textFieldStyle(.roundedBorder)
@@ -269,19 +270,6 @@ struct GeneratorView: View {
                         Slider(value: $loraAStrength, in: 0.0...2.0, step: 0.05)
                         Text(String(format: "%.2f", loraAStrength))
                             .frame(width: 44, alignment: .trailing)
-                    }
-                    HStack {
-                        TextField("LoRA B path", text: $loraBPath)
-                            .textFieldStyle(.roundedBorder)
-                        Slider(value: $loraBStrength, in: 0.0...2.0, step: 0.05)
-                        Text(String(format: "%.2f", loraBStrength))
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                    HStack {
-                        Slider(value: $loraIntervalMin, in: 0.0...1.0, step: 0.01)
-                        Slider(value: $loraIntervalMax, in: 0.0...1.0, step: 0.01)
-                        Text(String(format: "%.2f-%.2f", loraIntervalMin, loraIntervalMax))
-                            .frame(width: 92, alignment: .trailing)
                     }
                 }
             }

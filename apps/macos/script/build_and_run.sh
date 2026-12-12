@@ -8,8 +8,14 @@ BUNDLE_ID="com.sonicfieldlabs.oram"
 APP_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_ROOT/pyproject.toml")"
 APP_VERSION="${APP_VERSION:-0.0.0}"
 BUILD_CONFIGURATION="${ORAM_BUILD_CONFIGURATION:-release}"
-DIST_DIR="$ROOT_DIR/dist"
-APP_DIR="$DIST_DIR/$APP_NAME.app"
+DIST_DIR="${ORAM_APP_DIST_DIR:-$ROOT_DIR/dist}"
+mkdir -p "$DIST_DIR"
+FINAL="$DIST_DIR/$APP_NAME.app"
+PREVIOUS="$DIST_DIR/.$APP_NAME.previous"
+if [[ -e "$PREVIOUS" && ! -e "$FINAL" ]]; then mv "$PREVIOUS" "$FINAL"; fi
+STAGE="$(mktemp -d "$DIST_DIR/.stage.XXXXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+APP_DIR="$STAGE/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -30,10 +36,19 @@ if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == */CommandLineTools &&
     export SDKROOT="$compatible_sdk"
   fi
 fi
-swift build -c "$BUILD_CONFIGURATION"
-BIN_PATH="$(swift build -c "$BUILD_CONFIGURATION" --show-bin-path)/$APP_NAME"
+build_args=(-c "$BUILD_CONFIGURATION")
+if ! swift build "${build_args[@]}" 2>&1 | tee "$STAGE/swift.log"; then
+  # Some standalone CLT installs cannot initialize Swift Build. Never
+  # retry a compiler, linker or signing failure as a different build.
+  if [[ "$(xcode-select -p)" != */CommandLineTools ]] ||
+     ! grep -q 'Unknown error parsing property list' "$STAGE/swift.log"; then
+    exit 1
+  fi
+  build_args+=(--build-system native)
+  swift build "${build_args[@]}"
+fi
+BIN_PATH="$(swift build "${build_args[@]}" --show-bin-path)/$APP_NAME"
 
-rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$PYTHON_RESOURCE_DIR" "$BIN_RESOURCE_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 strip -x "$MACOS_DIR/$APP_NAME" 2>/dev/null || true
@@ -109,7 +124,20 @@ PLIST
 
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP_DIR" >/dev/null
+  codesign --verify --deep --strict "$APP_DIR"
 fi
+
+# Keep the previous local build until staging and verification succeed.
+if [[ -e "$FINAL" ]]; then
+  rm -rf "$PREVIOUS"
+  mv "$FINAL" "$PREVIOUS"
+fi
+if ! mv "$APP_DIR" "$FINAL"; then
+  if [[ -e "$PREVIOUS" ]]; then mv "$PREVIOUS" "$FINAL"; fi
+  exit 1
+fi
+APP_DIR="$FINAL"
+rm -rf "$PREVIOUS"
 
 if [[ "${1:-}" == "--verify" ]]; then
   /usr/bin/open -n "$APP_DIR"
