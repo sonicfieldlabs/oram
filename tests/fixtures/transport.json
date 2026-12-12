@@ -2,9 +2,14 @@
   {"text":"Stop!", "action":"stop_recording"},
   {"text":"stop recording", "action":"stop_recording"},
   {"text":"stop overdub", "action":"stop_recording"},
+  {"text":"stop  overdub", "action":"stop_recording"},
+  {"text":"  STOP\tthe   take! ", "action":"stop_recording"},
   {"text":"stop the take", "action":"stop_recording"},
   {"text":"silence", "action":"kill_audio"},
   {"text":"silence all", "action":"kill_audio"},
   {"text":"kill audio", "action":"kill_audio"},
+  {"text":"silence sounds", "action":"kill_audio"},
+  {"text":"kill  all", "action":"kill_audio"},
+  {"text":"stop   all audio", "action":"kill_audio"},
   {"text":"stop all", "action":"kill_audio"}
 ]

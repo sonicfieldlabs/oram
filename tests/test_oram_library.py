@@ -214,3 +214,34 @@ def test_rollback_index_backup_and_reopen(tmp_path):
     assert reopened.get_sound(item.id)["path"] == item.path
     with reopened._db() as conn:
         assert conn.execute("SELECT path FROM sounds").fetchone()[0].startswith("Sounds/")
+
+
+def test_migrate_legacy_relative_root_beginning_with_sounds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for root in (Path("Sounds"), Path("Sounds/Library")):
+        library = OramLibrary(root)
+        item = _store(library, "keep")
+        legacy = str(Path(item.path).relative_to(tmp_path))
+        with library._db() as conn:
+            conn.execute("UPDATE sounds SET path=? WHERE id=?", (legacy, item.id))
+        migrated = OramLibrary(root)
+        assert migrated.get_sound(item.id)["path"] == item.path
+        assert migrated.reconcile()["issues"] == []
+
+
+def test_missing_sound_does_not_block_rollback(tmp_path, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    from oram_library.rollback import prepare_legacy_index
+
+    library = OramLibrary(tmp_path)
+    missing, kept = _store(library, "missing"), _store(library, "available")
+    Path(missing.path).unlink()
+    backup = prepare_legacy_index(tmp_path)
+    assert missing.id in capsys.readouterr().err
+    with closing(sqlite3.connect(backup)) as before, library._db() as after:
+        assert all(row[0].startswith("Sounds/") for row in before.execute("SELECT path FROM sounds"))
+        paths = dict(after.execute("SELECT id, path FROM sounds"))
+    assert paths == {missing.id: missing.path, kept.id: kept.path}
+    assert Path(paths[kept.id]).is_file()

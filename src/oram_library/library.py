@@ -160,7 +160,11 @@ class OramLibrary:
         return path if path.is_absolute() else self.root / path
 
     def _migrate_paths(self, conn: sqlite3.Connection) -> None:
-        rows = conn.execute("SELECT id, path FROM sounds WHERE path NOT LIKE 'Sounds/%'").fetchall()
+        # A v0.4.3 relative root can itself start with "Sounds/", e.g.
+        # Sounds/Library/Sounds/2026/12/<id>/sound.wav. Skip only simple paths.
+        rows = conn.execute(
+            "SELECT id, path FROM sounds WHERE path NOT LIKE 'Sounds/%' OR instr(path, '/Sounds/') > 0"
+        ).fetchall()
         for sound_id, stored in rows:
             relative = self._relative_path(stored)
             # v0.4.3 stored the supplied root verbatim, even for relative

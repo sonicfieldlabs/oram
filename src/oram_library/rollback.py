@@ -2,6 +2,7 @@
 
 import argparse
 import sqlite3
+import sys
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -16,9 +17,14 @@ def prepare_legacy_index(root: Path) -> Path:
         rows = conn.execute("SELECT id, path FROM sounds").fetchall()
         paths = []
         for sid, stored in rows:
-            file = (root / stored).resolve(strict=True)
-            if not file.is_relative_to(root / "Sounds") or file.parts[-2:] != (sid, "sound.wav"):
+            # Missing audio should remain addressable if later restored.
+            # Validate the managed location even if the leaf is absent.
+            file = (root / stored).resolve()
+            relative = file.relative_to(root / "Sounds")
+            if len(relative.parts) != 4 or relative.parts[-2:] != (sid, "sound.wav"):
                 raise ValueError(f"unrecognized sound location for {sid}")
+            if not file.is_file():
+                print(f"Missing library audio for {sid} at {file}", file=sys.stderr)
             paths.append((str(file), sid))
         # A second connection reads the committed snapshot while the
         # first prevents intervening writes. Include any WAL contents.

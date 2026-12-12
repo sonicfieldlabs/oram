@@ -415,7 +415,10 @@ void OramAudioProcessor::requestCommand (const juce::String& text)
     if (trimmed.isEmpty())
         return;
 
-    const auto local = trimmed.toLowerCase().trimCharactersAtEnd (".!?").trim();
+    auto words = juce::StringArray::fromTokens (trimmed.toLowerCase().trimCharactersAtEnd (".!?"), " \t\n\r", "");
+    words.removeEmptyStrings();
+    if (words.isEmpty()) return;
+    const auto local = words.joinIntoString (" ");
     if (local == "stop" || local == "stop recording" || local == "stop overdub"
         || local == "stop it" || local == "stop that" || local == "stop the take")
     {
@@ -426,7 +429,10 @@ void OramAudioProcessor::requestCommand (const juce::String& text)
     if (local == "undo") return undo();
     if (local == "redo") return redo();
     if (local == "reset") return resetAll();
-    if (local == "kill" || local == "silence" || local == "kill audio" || local == "silence all" || local == "stop all")
+    const auto silence = (local == "stop all" || local.startsWith ("stop all ")) ? juce::String ("stop all") : words[0];
+    const auto suffix = local.substring (silence.length()).trim();
+    if ((silence == "kill" || silence == "silence" || silence == "stop all")
+        && (suffix.isEmpty() || suffix == "audio" || suffix == "sound" || suffix == "sounds" || suffix == "all"))
     {
         invalidateJobs();
         core.silenceAll();

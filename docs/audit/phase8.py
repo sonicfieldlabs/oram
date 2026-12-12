@@ -60,6 +60,17 @@ session = OramSession(id="test", scene="upgrade", layers=manager.layers)
 audio = np.full((4410, 2), 0.25, "f")
 library = OramLibrary(Path("library"))
 stage = sys.argv[1]
+for base in ("Sounds", "Sounds/Library"):
+    nested = OramLibrary(Path(base))
+    if stage == "previous":
+        nested.store_sound(audio, 44100, prompt="ok", provider="mock", model="test", sound_id="intact")
+        nested.store_sound(audio, 44100, prompt="missing", provider="mock", model="test", sound_id="lost")
+    elif stage == "upgrade":
+        from oram_library.rollback import prepare_legacy_index
+        assert not nested.reconcile()["issues"]
+        Path(nested.get_sound("lost")["path"]).unlink()
+        assert prepare_legacy_index(Path(base)).is_file()
+    assert Path(nested.get_sound("intact")["path"]).is_file()
 if stage == "previous":
     manager.assign_buffer(manager.layers[0], audio)
     create_session_folder(session, manager, Path("sessions"))
