@@ -452,6 +452,7 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
 
     const float smoothing = (float) std::exp (-1.0 / (0.005 * juce::jmax (1.0, sampleRate)));
 
+    peaks.fill (0.0f);
     // At most two ranges per callback. A timed take can end between host
     // samples. The rest of that buffer is already playback, from frame zero.
     auto mixRange = [&] (int offset, int frames, Layer* capturing)
@@ -467,6 +468,7 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
             Layer* layer;
             int start, length, phase;
             float targetLeft, targetRight;
+            float peak = 0;
         };
         std::array<Voice, maxLayers> voices;
         size_t count = 0;
@@ -510,8 +512,11 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
                     continue;
 
                 const auto gain = loopFadeGain (layer, phase, voice.length);
-                loopLeft += layer.audio.getSample (0, position) * layer.smoothedLeftGain * gain;
-                loopRight += layer.audio.getSample (1, position) * layer.smoothedRightGain * gain;
+                const auto l = layer.audio.getSample (0, position) * layer.smoothedLeftGain * gain;
+                const auto r = layer.audio.getSample (1, position) * layer.smoothedRightGain * gain;
+                loopLeft += l;
+                loopRight += r;
+                voice.peak = juce::jmax (voice.peak, std::abs (l), std::abs (r));
             }
 
             if (numChannels == 1)
@@ -524,7 +529,11 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
         }
 
         for (size_t i = 0; i < count; ++i)
+        {
             voices[i].layer->playhead = voices[i].start + voices[i].phase;
+            auto& peak = peaks[(size_t) (voices[i].layer - layers.data())];
+            peak = juce::jmax (peak, voices[i].peak);
+        }
     };
 
     int captured = 0;
@@ -533,6 +542,7 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
         captured = juce::jmin (numSamples, recordFramesRemaining);
         if (! overdub)
         {
+            peaks[(size_t) recordingLayerIndex] = buffer.getMagnitude (0, captured);
             // Record capacity was reserved before publishing the take.
             jassert (recordWritePosition + captured <= layer->audio.getNumSamples());
             layer->audio.copyFrom (0, recordWritePosition, left, captured);
@@ -1246,6 +1256,14 @@ std::array<OramAudioCore::LayerView, OramAudioCore::maxLayers> OramAudioCore::sn
         const auto& layer = layers[(size_t) i];
         auto& view = result[(size_t) i];
         view.slot = i + 1;
+        view.revision = revisions[(size_t) i];
+        view.peak = layer.lengthSamples > 0 ? peaks[(size_t) i] : 0;
+        if (layer.lengthSamples > 0)
+        {
+            const auto frame = layer.playbackReverse ? regionEnd (layer) - 1 - (layer.playhead - regionStart (layer))
+                                                    : layer.playhead;
+            view.playheadPct = 100.0 * frame / layer.lengthSamples;
+        }
         view.empty = layer.lengthSamples <= 0;
         view.muted = layer.muted;
         view.solo = layer.solo;

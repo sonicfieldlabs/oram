@@ -4,7 +4,7 @@
 
 **Start with Astra at `high` to turn the reproductions into tests. Use `max` for the recording, undo and provider boundaries. Bring Sol in at `high` for an independent review of those fixes before release.** Keep one implementation owner for each subsystem. Ask the reviewer to work from the failing fixture and proposed behavior first, then inspect the changes for missed cases.
 
-Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. The original audit used Astra. Sol later reviewed the implementations of phases 1, 2 and 3 at High effort.
+Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. The original audit used Astra. Sol later reviewed the implementations of phases 1, 2 and 3 at High effort. Phase 4 used local Astra verification only, per the project owner’s choice. The table preserves the original recommendations.
 
 | Phase | Deliverable | Astra effort | Use Sol? | Days |
 |---|---|---|---|---:|
@@ -54,7 +54,9 @@ Scope covers R2–R6 and S1–S4. Establish one typed action result and a single
 
 **Exit when** a rejected operation preserves redo, each successful operation undoes exactly once, stale effects cannot resurrect audio and two sample-rate conversions preserve marker time within one destination sample per conversion. Verify fork equivalence, save during an edit, open → undo → save, corrupt archives and low disk space. Exercise redo and both history limits.
 
-**Phase 4 — give generation a lifecycle.** Finish G1–G4, U5–U7. Reuse the existing job endpoint where supported. Adopt bounded dispatch, reservations, progress, deduplication, definitive completion events and honest cancellation semantics. Check every supported control against the actual outgoing payload. Keep generated assets recoverable when placement loses a race unless the user explicitly discards them.
+**Phase 4 — implemented and verified locally with Astra.** [Generation jobs, client recovery and remaining checks](PHASE4.md)
+
+Scope covers G1–G4 and U5–U7. Reuse the existing job endpoint where supported. Adopt bounded dispatch, reservations, progress, deduplication, definitive completion events and honest cancellation semantics. Check every supported control against the actual outgoing payload. Keep generated assets recoverable when placement loses a race unless the user explicitly discards them.
 
 **Exit when** two simultaneous jobs get distinct free targets or an explicit busy result, outstanding work cannot repopulate reset/recall, command and API paths share limits, provider timeout cannot trigger an unintended retry and clients recover after a daemon restart. Compare cold and warm local jobs separately when weights are available.
 

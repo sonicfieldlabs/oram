@@ -8,11 +8,12 @@ import argparse
 import json
 import os
 import time
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -214,15 +215,58 @@ def generation(root):
         rt.router._call_engine("sfx", "test", 1.0, provider="local")
         emit("local_fallback", legacy_calls=gateway.generate.call_count)
     with runtime(root) as rt:
-        gate = Barrier(5, timeout=5)
+        gate = Event()
 
         def stub(*args, **kwargs):
-            gate.wait()
+            if not gate.wait(5):
+                raise TimeoutError("test gate")
             return tone()
 
-        with patch.object(rt.router, "_call_engine", side_effect=stub) as fake, ThreadPoolExecutor(5) as pool:
-            futures = [pool.submit(rt.generate, f"job-{i}", assign=False) for i in range(5)]
-            emit("direct_jobs", successes=sum(f.result()["status"] == "ok" for f in futures), calls=fake.call_count)
+        with patch.object(rt.router, "_call_engine", side_effect=stub) as fake:
+            tracemalloc.start()
+            try:
+                receipts = [rt.generate(f"job-{i}", assign=False, wait=False) for i in range(5)]
+                gate.set()
+                jobs = [rt.router.jobs.jobs[r["job_id"]] for r in receipts if r.get("job_id")]
+                for job in jobs:
+                    if not job.done.wait(5):
+                        raise TimeoutError("job completion")
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                gate.set()
+                tracemalloc.stop()
+            snapshots = [rt.router.jobs.lookup(job.id) for job in jobs]
+            emit("direct_jobs", successes=sum(r["status"] == "ok" for r in snapshots),
+                 busy=sum(r.get("error") == "busy" for r in receipts), calls=fake.call_count,
+                 queue_ms=[r["queue_ms"] for r in snapshots], execution_ms=[r["execution_ms"] for r in snapshots],
+                 peak_traced_bytes=peak)
+
+    with runtime(root) as rt:
+        entered = Event()
+        gate = Event()
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            gate.wait(5)
+            return tone()
+
+        with patch.object(rt.router, "_call_engine", side_effect=delayed):
+            receipt = rt.generate("cancel", wait=False)
+            job_id = receipt["job_id"]
+            if not entered.wait(5):
+                raise TimeoutError("render not started")
+            start = time.perf_counter()
+            result = rt.router.jobs.cancel(job_id)
+            elapsed = time.perf_counter() - start
+            time.sleep(0.05)
+            gate.set()
+            deadline = time.monotonic() + 5
+            while result["worker_active"] and time.monotonic() < deadline:
+                time.sleep(0.001)
+                result = rt.router.jobs.lookup(job_id)
+            emit("cancel_running", state=result["state"], response_ms=round(elapsed * 1000, 2),
+                 release_ms=result["cancel_ms"], simulated_hold_ms=50, worker_active=result["worker_active"],
+                 saved=result["saved"])
     with runtime(root) as rt:
         barrier = Barrier(2, timeout=10)
         audio = tone()

@@ -41,29 +41,28 @@ public:
           prompt (std::move (promptText)),
           provider (std::move (providerName)),
           model (std::move (modelName)),
-          durationSeconds (duration)
+          durationSeconds (duration), epoch (owner.generationEpoch.load())
     {
     }
 
     JobStatus runJob() override
     {
-        processor.setStatus ("generating...");
-        auto result = processor.daemonClient.pluginGenerate (prompt, durationSeconds, provider, model);
-        if (shouldExit())
-            return jobHasFinished;
-
-        if (! result.ok)
+        const auto detached = [this] { return shouldExit() || processor.generationEpoch.load() != epoch; };
+        auto client = processor.daemonClient;
+        const auto result = client.pluginGenerate (prompt, durationSeconds, provider, model, detached);
+        if (detached()) return jobHasFinished;
+        int assignedLayer = 0;
+        const auto placed = result.ok && processor.importAudioFile (result.path, assignedLayer, epoch);
+        const juce::ScopedLock lock (processor.publicationLock);
+        if (! detached())
         {
-            processor.setStatus (result.message.isNotEmpty() ? result.message : "generation failed");
-            return jobHasFinished;
+            if (! result.ok)
+                processor.setStatus (result.message.isNotEmpty() ? result.message : "generation failed");
+            else if (placed)
+                processor.setStatus ("generated " + result.soundId + " -> plug-in L" + juce::String (assignedLayer));
+            else
+                processor.setStatus ("saved in ORAM library, no plug-in placement");
         }
-
-        auto assignedLayer = 0;
-        if (processor.importAudioFile (result.path, assignedLayer))
-            processor.setStatus ("generated " + result.soundId + " -> layer " + juce::String (assignedLayer));
-        else
-            processor.setStatus ("generated but import failed: " + result.path);
-
         return jobHasFinished;
     }
 
@@ -73,21 +72,28 @@ private:
     juce::String provider;
     juce::String model;
     double durationSeconds = 8.0;
+    const uint64_t epoch;
 };
 
 class OramAudioProcessor::CommandJob final : public juce::ThreadPoolJob
 {
 public:
     CommandJob (OramAudioProcessor& owner, juce::String commandText)
-        : juce::ThreadPoolJob ("ORAM command"), processor (owner), command (std::move (commandText))
+        : juce::ThreadPoolJob ("ORAM command"), processor (owner), command (std::move (commandText)), epoch (owner.commandEpoch.load())
     {
     }
 
     JobStatus runJob() override
     {
-        processor.setStatus ("parsing command...");
-        auto response = processor.daemonClient.parseCommand (command);
-        if (shouldExit())
+        auto client = processor.daemonClient;
+        auto response = client.parseCommand (command);
+        const juce::ScopedLock lock (processor.publicationLock);
+        const auto name = response["action"].getProperty ("action", {}).toString();
+        // Only starting a take competes with Stop. Parsing, resampling and
+        // DSP edits must never hold the transport lock.
+        std::unique_lock<std::mutex> transport (processor.transportLock, std::defer_lock);
+        if (name == "record" || name == "overdub") transport.lock();
+        if (shouldExit() || processor.commandEpoch.load() != epoch)
             return jobHasFinished;
 
         auto action = response.getProperty ("action", juce::var());
@@ -97,8 +103,7 @@ public:
             return jobHasFinished;
         }
 
-        if (! processor.applyAction (action))
-            processor.setStatus ("unsupported command for plugin");
+        processor.applyAction (action);
 
         return jobHasFinished;
     }
@@ -106,12 +111,14 @@ public:
 private:
     OramAudioProcessor& processor;
     juce::String command;
+    const uint64_t epoch;
 };
 
-OramAudioProcessor::OramAudioProcessor()
+OramAudioProcessor::OramAudioProcessor (OramDaemonClient::Transport transport)
     : AudioProcessor (BusesProperties()
         .withInput ("Input", juce::AudioChannelSet::stereo(), true)
         .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      daemonClient (std::move (transport)),
       parameterState (*this, nullptr, "ORAM", createParameterLayout())
 {
     formatManager.registerBasicFormats();
@@ -121,7 +128,9 @@ OramAudioProcessor::OramAudioProcessor()
 
 OramAudioProcessor::~OramAudioProcessor()
 {
-    backgroundPool.removeAllJobs (true, 5000);
+    invalidateJobs();
+    commandPool.removeAllJobs (true, -1);
+    backgroundPool.removeAllJobs (true, -1);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout OramAudioProcessor::createParameterLayout()
@@ -153,6 +162,7 @@ juce::String OramAudioProcessor::generationModelForProvider (const juce::String&
 
 void OramAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    barSeconds.store (0);
     core.prepare (sampleRate, samplesPerBlock, getTotalNumOutputChannels());
     // cache the atomic pointers so processBlock avoids a String-keyed APVTS
     // lookup on every block
@@ -160,7 +170,7 @@ void OramAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     loopLevelParam = parameterState.getRawParameterValue ("loop_level");
 }
 
-void OramAudioProcessor::releaseResources() {}
+void OramAudioProcessor::releaseResources() { barSeconds.store (0); }
 
 bool OramAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
@@ -177,6 +187,16 @@ void OramAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
 {
     juce::ScopedNoDenormals noDenormals;
 
+    double bar = 0;
+    if (auto* host = getPlayHead())
+        if (auto position = host->getPosition())
+            if (auto bpm = position->getBpm(); bpm && *bpm > 0)
+            {
+                const auto signature = position->getTimeSignature().orFallback (juce::AudioPlayHead::TimeSignature { 4, 4 });
+                if (signature.denominator > 0)
+                    bar = 240.0 * signature.numerator / (signature.denominator * *bpm);
+            }
+    barSeconds.store (bar, std::memory_order_relaxed);
     const auto totalInputChannels = getTotalNumInputChannels();
     const auto totalOutputChannels = getTotalNumOutputChannels();
     for (auto channel = totalInputChannels; channel < totalOutputChannels; ++channel)
@@ -206,12 +226,16 @@ void OramAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 
 void OramAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
+    const juce::ScopedLock publish (publicationLock);
     juce::MemoryInputStream stream (data, (size_t) sizeInBytes, false);
     if ((uint32_t) stream.readInt() != processorStateMagic)
     {
         if (auto xml = getXmlFromBinary (data, sizeInBytes))
             if (xml->hasTagName (parameterState.state.getType()))
+            {
+                invalidateJobs();
                 parameterState.replaceState (juce::ValueTree::fromXml (*xml));
+            }
         return;
     }
 
@@ -226,6 +250,7 @@ void OramAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
     const auto parameters = juce::ValueTree::fromXml (*xml);
     if (!parameters.isValid() || !core.readStateFromStream(stream))
         return;
+    invalidateJobs();
     parameterState.replaceState (parameters);
 
     {
@@ -255,6 +280,8 @@ void OramAudioProcessor::startRecordingSelected (bool shouldOverdub, double dura
 
 void OramAudioProcessor::stopRecording()
 {
+    const std::lock_guard<std::mutex> transport (transportLock);
+    ++commandEpoch;
     core.stopRecording();
     setStatus ("recording stopped");
 }
@@ -312,8 +339,18 @@ void OramAudioProcessor::redo()
     setStatus ("redo");
 }
 
+void OramAudioProcessor::invalidateJobs()
+{
+    const juce::ScopedLock publish (publicationLock);
+    ++generationEpoch;
+    ++commandEpoch;
+    pendingClear = 0;
+}
+
 void OramAudioProcessor::resetAll()
 {
+    const juce::ScopedLock publish (publicationLock);
+    invalidateJobs();
     OramAudioCore::HistoryEntry entry;
     if (core.resetAll (&entry))
         pushUndo (std::move (entry));
@@ -345,6 +382,13 @@ void OramAudioProcessor::requestGenerate (
     if (trimmed.isEmpty())
         return;
 
+    const juce::ScopedLock publish (publicationLock);
+    if (backgroundPool.getNumJobs() > 0)
+    {
+        setStatus ("busy: a render is already pending");
+        return;
+    }
+    setStatus ("generating for plug-in · type cancel placement to keep in library only");
     const auto providerName = provider.isNotEmpty() ? provider : "local";
     const auto modelName = model.isNotEmpty() ? model : generationModelForProvider (providerName);
     backgroundPool.addJob (
@@ -358,7 +402,41 @@ void OramAudioProcessor::requestCommand (const juce::String& text)
     if (trimmed.isEmpty())
         return;
 
-    backgroundPool.addJob (new CommandJob (*this, trimmed), true);
+    const auto local = trimmed.toLowerCase().trimCharactersAtEnd (".!?").trim();
+    if (local == "stop" || local == "stop recording" || local == "stop overdub"
+        || local == "stop it" || local == "stop that" || local == "stop the take")
+    {
+        stopRecording();
+        return;
+    }
+    const juce::ScopedLock publish (publicationLock);
+    if (local == "undo") return undo();
+    if (local == "redo") return redo();
+    if (local == "reset") return resetAll();
+    if (local == "kill" || local == "silence" || local == "kill audio" || local == "silence all" || local == "stop all")
+    {
+        invalidateJobs();
+        core.silenceAll();
+        return setStatus ("silenced plug-in audio");
+    }
+    if (local == "cancel placement")
+    {
+        ++generationEpoch;
+        return setStatus ("placement cancelled, daemon can still save to library");
+    }
+    const bool confirm = local.startsWith ("confirm clear");
+    const auto clear = confirm ? local.substring (8) : local;
+    if (clear == "clear" || clear.startsWith ("clear layer "))
+    {
+        const auto number = clear.fromFirstOccurrenceOf ("layer ", false, false).trim();
+        const int slot = clear == "clear" ? core.selectedLayer()
+            : (number.containsOnly ("0123456789") ? number.getIntValue() : 0);
+        return confirmClear (slot, confirm);
+    }
+    if (commandPool.getNumJobs() > 0)
+        return setStatus ("busy: another command is pending");
+    setStatus ("parsing plug-in command...");
+    commandPool.addJob (new CommandJob (*this, trimmed), true);
 }
 
 juce::String OramAudioProcessor::status() const
@@ -376,11 +454,45 @@ void OramAudioProcessor::setStatus (const juce::String& message)
 bool OramAudioProcessor::applyAction (const juce::var& action)
 {
     const auto actionName = action.getProperty ("action", juce::var()).toString();
-    if (action.getProperty("target", {}).toString() == "all")
-        return false;
-    const auto target = targetLayerFromAction (action);
-    if (target > 0)
+    const auto reject = [this] (juce::String reason) { setStatus (reason); return false; };
+    if (actionName == "undo") { undo(); return true; }
+    if (actionName == "redo") { redo(); return true; }
+    static const juce::StringArray supported { "record", "overdub", "stop_recording", "select_layer", "clear_layer",
+        "mute_layer", "solo_layer", "set_volume", "set_pan", "kill_audio", "generate_layer", "set_loop_region", "apply_effect" };
+    if (! supported.contains (actionName)) return reject ("unsupported command for plug-in");
+    if (actionName == "apply_effect")
+    {
+        const auto effect = action.getProperty ("effect", {}).toString();
+        static const juce::StringArray effects { "reverse", "speed", "lowpass", "highpass", "reverb", "spatial_far",
+                                                "fade_in", "fade_out", "trim_start", "trim_end" };
+        if (effect == "pitch") return reject ("duration-preserving pitch is unavailable in the native engine");
+        if (! effects.contains (effect)) return reject ("unsupported plug-in effect: " + effect);
+    }
+
+    const auto raw = action.getProperty ("target", "selected").toString();
+    const int target = raw == "selected" ? core.selectedLayer()
+        : (raw.containsOnly ("0123456789") ? raw.getIntValue() : 0);
+    if (actionName != "generate_layer" && (target < 1 || target > OramAudioCore::maxLayers))
+        return reject ("choose a single plug-in layer 1–4");
+    if (actionName == "clear_layer")
+    {
+        confirmClear (target, (bool) action.getProperty ("confirmed", false));
+        return true;
+    }
+    if (actionName == "record" || actionName == "overdub")
+    {
+        const int bars = (int) action.getProperty ("bars", 0);
+        const double seconds = bars > 0 ? bars * barSeconds.load() : (double) action.getProperty ("duration", 0.0);
+        if (bars > 0 && seconds <= 0.0) return reject ("host tempo unavailable, specify seconds");
+        if (! std::isfinite (seconds) || seconds < 0.0 || seconds > OramAudioCore::maxRecordSeconds)
+            return reject ("duration outside plug-in recording range");
+        for (const auto& layer : core.snapshot())
+            if (layer.recording) return reject ("already recording");
         core.selectLayer (target);
+        startRecordingSelected (actionName == "overdub" || (bool) action.getProperty ("overdub", false), seconds);
+        return true;
+    }
+    if (actionName != "generate_layer" && raw != "selected") core.selectLayer (target);
 
     if (actionName == "select_layer")
     {
@@ -388,32 +500,9 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
         return true;
     }
 
-    if (actionName == "record")
-    {
-        startRecordingSelected (false, (double) action.getProperty("duration", 0.0));
-        return true;
-    }
-
-    if (actionName == "overdub")
-    {
-        startRecordingSelected (true, (double) action.getProperty("duration", 0.0));
-        return true;
-    }
-
     if (actionName == "stop_recording")
     {
         stopRecording();
-        return true;
-    }
-
-    if (actionName == "clear_layer")
-    {
-        if (! (bool) action.getProperty("confirmed", false))
-        {
-            setStatus("confirm clear before removing layer audio");
-            return true;
-        }
-        clearSelectedLayer();
         return true;
     }
 
@@ -456,6 +545,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "kill_audio")
     {
+        invalidateJobs();
         core.silenceAll();
         setStatus("silenced audio");
         return true;
@@ -501,11 +591,6 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
         if (effect == "reverse")
             return applyAudioEdit ("reverse", [this] (auto* entry) { return core.reverseSelected (entry); });
-        if (effect == "pitch")
-        {
-            setStatus ("duration-preserving pitch is unavailable in the native engine");
-            return false;
-        }
         if (effect == "speed")
         {
             const auto speed = (float) (double) parameters.getProperty ("speed", juce::var (1.0));
@@ -542,23 +627,28 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
     return false;
 }
 
-int OramAudioProcessor::targetLayerFromAction (const juce::var& action) const
+void OramAudioProcessor::confirmClear (int slot, bool confirm)
 {
-    auto target = action.getProperty ("target", juce::var());
-    if (target.isInt() || target.isInt64() || target.isDouble())
-        return juce::jlimit (1, OramAudioCore::maxLayers, (int) target);
-
-    if (target.isString())
+    if (slot < 1 || slot > OramAudioCore::maxLayers)
+        return setStatus ("choose a single plug-in layer 1–4");
+    const auto layer = core.snapshot()[(size_t) slot - 1];
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    const auto valid = pendingClear == slot && layer.revision == pendingRevision && now <= clearDeadline;
+    pendingClear = 0;
+    if (layer.empty || layer.recording) return setStatus ("cannot clear an empty or recording layer");
+    if (valid)
     {
-        auto text = target.toString();
-        if (text.containsOnly ("0123456789"))
-            return juce::jlimit (1, OramAudioCore::maxLayers, text.getIntValue());
+        core.selectLayer (slot);
+        return clearSelectedLayer();
     }
-
-    return 0;
+    if (confirm) return setStatus ("clear confirmation expired or layer changed");
+    pendingClear = slot;
+    pendingRevision = layer.revision;
+    clearDeadline = now + 5000.0;
+    setStatus ("repeat or type confirm clear layer " + juce::String (slot) + " within 5 s");
 }
 
-bool OramAudioProcessor::importAudioFile (const juce::String& path, int& assignedLayer)
+bool OramAudioProcessor::importAudioFile (const juce::String& path, int& assignedLayer, uint64_t epoch)
 {
     auto file = juce::File (path);
     if (! file.existsAsFile())
@@ -574,6 +664,8 @@ bool OramAudioProcessor::importAudioFile (const juce::String& path, int& assigne
     if (! reader->read (&imported, 0, (int) reader->lengthInSamples, 0, true, true))
         return false;
     OramAudioCore::HistoryEntry entry;
+    const juce::ScopedLock publish (publicationLock);
+    if (generationEpoch.load() != epoch) return false;
     assignedLayer = core.loadAudioToFirstEmpty (imported, reader->sampleRate, &entry);
     if (assignedLayer > 0)
         pushUndo (std::move (entry));

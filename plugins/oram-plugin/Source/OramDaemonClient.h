@@ -5,6 +5,9 @@
 class OramDaemonClient
 {
 public:
+    using Transport = std::function<juce::var (const juce::String&, const juce::var&)>;
+    explicit OramDaemonClient (Transport transport = {}) : send (std::move (transport)) {}
+
     struct GenerateResult
     {
         bool ok = false;
@@ -21,12 +24,14 @@ public:
         const juce::String& prompt,
         double durationSeconds,
         const juce::String& provider,
-        const juce::String& model);
+        const juce::String& model,
+        const std::function<bool()>& detached);
     juce::var parseCommand (const juce::String& text);
 
 private:
     juce::URL endpoint (const juce::String& path) const;
-    juce::var postJson (const juce::String& path, const juce::var& body, int timeoutMs = 30000) const;
+    Transport send;
+    juce::var request (const juce::String& path, const juce::var& body = {}) const;
     juce::String authHeaders() const;
 
     juce::String host = "127.0.0.1";

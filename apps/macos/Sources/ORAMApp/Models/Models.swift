@@ -64,7 +64,25 @@ struct MasterWriterState: Decodable {
     }
 }
 
+struct GenerationJob: Decodable, Identifiable {
+    let id: String
+    let state: String
+    let message: String
+    let terminal: Bool
+    let detached: Bool?
+    let source: Int?
+    let target: Int?
+    let providerState: String
+
+    enum CodingKeys: String, CodingKey {
+        case id = "job_id", state, message, terminal, source, target, detached
+        case providerState = "provider_state"
+    }
+}
+
 struct EngineState: Decodable {
+    let jobs: [GenerationJob]?
+    let generationRevision: Int?
     let version: String
     let mode: String
     let scene: String
@@ -109,7 +127,8 @@ struct EngineState: Decodable {
     enum CodingKeys: String, CodingKey {
         case version
         case mode
-        case scene
+        case scene, jobs
+        case generationRevision = "generation_revision"
         case sampleRate = "sample_rate"
         case blockSize = "block_size"
         case sessionDir = "session_dir"
@@ -477,7 +496,7 @@ struct StableAudioRenderPayload: Encodable {
     let localProvider: String
     let localModel: String
     let serviceURL: String
-    let chunkedDecode: Bool
+    let chunkedDecode: Bool?
     let sourceLayer: Int?
     let targetLayer: String?
     let assignLayer: Bool

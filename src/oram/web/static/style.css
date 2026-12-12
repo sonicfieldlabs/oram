@@ -3751,3 +3751,17 @@ body:not(.stable-audio-local) .inpaint-regions {
     padding: 0 6px;
   }
 }
+
+#generation-jobs { display: flex; gap: 6px; max-width: 75%; overflow-x: auto; }
+#generation-jobs:not(:empty) { margin-right: 12px; }
+#generation-jobs button {
+  flex: none;
+  color: var(--generated);
+  border: 1px solid currentColor;
+  background: transparent;
+  border-radius: 4px;
+  padding: 2px 6px;
+  cursor: pointer;
+  font: inherit;
+}
+#generation-jobs button:hover { background: var(--bg-hover); }

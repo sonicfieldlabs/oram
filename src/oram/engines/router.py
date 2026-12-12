@@ -161,6 +161,8 @@ class EngineRouter:
             decision.reason,
         )
 
+        if request.before_dispatch:
+            request.before_dispatch(adapter.spec.provider.value, adapter.spec.id)
         t0 = time.monotonic()
         try:
             result = adapter.generate(request)

@@ -127,6 +127,120 @@ static void writeHostTake (const juce::File& file)
     require (file.replaceWithData (state.getData(), state.getSize()), "could not save host fixture");
 }
 
+template <typename Test>
+static void waitFor (Test ready, const char* message)
+{
+    for (int i = 0; i < 1000 && ! ready(); ++i)
+        juce::Thread::sleep (2);
+    require (ready(), message);
+}
+
+static void checkDaemonJobs()
+{
+    juce::TemporaryFile sample (".wav");
+    {
+        std::unique_ptr<juce::OutputStream> file = sample.getFile().createOutputStream();
+        auto writer = juce::WavAudioFormat().createWriterFor (file, juce::AudioFormatWriterOptions()
+            .withSampleRate (48000).withNumChannels (1).withBitsPerSample (16));
+        juce::AudioBuffer<float> audio (1, 256);
+        juce::FloatVectorOperations::fill (audio.getWritePointer (0), 0.25f, 256);
+        require (writer && writer->writeFromAudioSampleBuffer (audio, 0, 256), "write fixture WAV");
+    }
+    juce::WaitableEvent polling, release;
+    std::atomic<int> submitted { 0 };
+    OramAudioProcessor p ([&] (const juce::String& path, const juce::var& body) -> juce::var
+    {
+        if (path == "/plugin/generate?wait=false")
+        {
+            ++submitted;
+            return juce::JSON::parse (R"({"job_id":"one","status":"ok"})");
+        }
+        if (path == "/jobs/one" && body.isVoid())
+        {
+            polling.signal();
+            if (! release.wait (3000)) return {};
+            auto response = juce::JSON::parse (R"({"job_id":"one","terminal":true,"status":"ok","sound":{"id":"fake"}})");
+            response["sound"].getDynamicObject()->setProperty ("path", sample.getFile().getFullPathName());
+            return response;
+        }
+        if (path == "/actions/parse")
+        {
+            const auto text = body["text"].toString();
+            if (text == "pitch")
+                return juce::JSON::parse (R"({"action":{"action":"apply_effect","target":2,"effect":"pitch"}})");
+            if (text == "bars")
+                return juce::JSON::parse (R"({"action":{"action":"record","target":2,"bars":1}})");
+            return juce::JSON::parse (R"({"action":{"action":"select_layer","target":9}})");
+        }
+        return {};
+    });
+    p.prepareToPlay (48000.0, 128);
+    juce::MemoryBlock empty;
+    p.getStateInformation (empty);
+
+    for (int test = 0; test < 4; ++test)
+    {
+        p.requestGenerate ("rain", "local", {}, 1);
+        require (polling.wait (2000), "did not receive job ID");
+        p.requestGenerate ("duplicate", "local", {}, 1);
+        require (p.status().contains ("busy"), "unbounded dispatch");
+        if (test == 0)
+        {
+            p.startRecordingSelected (false);
+            runBlocks (p, 2, 128, 0.5f);
+            p.requestCommand ("Stop!");
+            require (! p.audioCore().snapshot()[0].recording, "typed Stop waited for generation");
+            p.requestCommand ("pitch");
+            waitFor ([&] { return p.status().contains ("duration-preserving"); }, "pitch explanation");
+            require (p.audioCore().selectedLayer() == 1, "unsupported effect changed selection");
+            p.resetAll();
+        }
+        else if (test == 1) p.setStateInformation (empty.getData(), (int) empty.getSize());
+        else if (test == 2) p.requestCommand ("cancel placement");
+        release.signal();
+        waitFor ([&] { return ! p.generating(); }, "generation stalled");
+        require (p.audioCore().snapshot()[0].empty == (test != 3), "incorrect late placement");
+    }
+    require (submitted == 4, "duplicate submission");
+    runBlocks (p, 1, 128, 0);
+    auto track = p.audioCore().snapshot()[0];
+    require (track.peak > 0 && track.playheadPct == 50.0, "meter or playhead");
+    p.requestCommand ("bars");
+    waitFor ([&] { return p.status().contains ("host tempo"); }, "missing host tempo");
+    p.requestCommand ("bad layer");
+    waitFor ([&] { return p.status().contains ("single plug-in layer"); }, "out of range");
+    require (p.audioCore().selectedLayer() == 1, "invalid target or tempo changed selection");
+    p.requestCommand ("clear layer 1");
+    require (! p.audioCore().snapshot()[0].empty, "missing confirmation");
+    p.requestCommand ("confirm clear layer 1");
+    require (p.audioCore().snapshot()[0].empty, "confirmation did not clear");
+    p.requestCommand ("undo");
+    require (! p.audioCore().snapshot()[0].empty, "typed undo");
+    p.requestCommand ("clear layer 1");
+    p.requestCommand ("redo");
+    p.requestCommand ("undo");
+    p.requestCommand ("confirm clear layer 1");
+    require (! p.audioCore().snapshot()[0].empty, "stale confirmation");
+
+    struct Host : juce::AudioPlayHead
+    {
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo pos;
+            pos.setBpm (120.0);
+            pos.setTimeSignature (TimeSignature { 3, 4 });
+            return pos;
+        }
+    } host;
+    p.setPlayHead (&host);
+    runBlocks (p, 1, 128, 0);
+    p.requestCommand ("bars");
+    waitFor ([&] { return p.audioCore().snapshot()[1].recording; }, "bar capture");
+    runBlocks (p, 564, 128, 0.25f);
+    require (duration (p, 2) == 1.5 && ! p.audioCore().snapshot()[1].recording, "3/4 bar length");
+    p.setPlayHead (nullptr);
+}
+
 int main (int argc, char** argv)
 {
     const juce::ScopedJuceInitialiser_GUI juce;
@@ -134,6 +248,7 @@ int main (int argc, char** argv)
     {
         checkUndoRedo();
         checkHostStateRoundTrip();
+        checkDaemonJobs();
         if (argc == 2)
             writeHostTake (juce::File (argv[1]));
     }

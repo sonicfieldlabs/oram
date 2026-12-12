@@ -38,6 +38,9 @@ public:
         float pan = 0.0f;
         bool playbackReverse = false;
         double durationSeconds = 0.0;
+        uint64_t revision = 0;
+        double playheadPct = 0;
+        float peak = 0;
         bool loopEnabled = false;
         double loopStartPct = 0.0;
         double loopEndPct = 100.0;
@@ -175,6 +178,7 @@ private:
     mutable juce::CriticalSection editLock;
     std::array<Layer, maxLayers> layers;
     std::array<uint64_t, maxLayers> revisions {};
+    std::array<float, maxLayers> peaks {};
 
     double sampleRate = 44100.0;
     int channels = 2;

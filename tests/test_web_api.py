@@ -310,7 +310,9 @@ class TestInpaintAndReverseEndpoints:
 
         assert response.status_code == 200
         assert captured["duration"] == 12.0
-        assert captured["source_layer"] is layer
+        assert captured["source_layer"] is not layer
+        assert captured["source_layer"].buffer is layer.buffer
+        assert captured["source_layer"].take_version == layer.take_version
         assert captured["parameters"]["inpaint_ranges"] == [{"start": 8.5, "end": 10.0}]
         srv._runtime.reset_audio_state()
 

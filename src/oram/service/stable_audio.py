@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 MODES: tuple[dict[str, Any], ...] = (
     {
@@ -23,26 +23,19 @@ MODES: tuple[dict[str, Any], ...] = (
         "id": "continue",
         "label": "ORAM Continue",
         "requires_source": True,
-        "controls": ["prompt", "duration", "seed", "inpaint_range"],
+        "controls": ["prompt", "duration", "seed"],
     },
     {
         "id": "inpaint",
         "label": "ORAM Inpaint",
         "requires_source": True,
-        "controls": ["prompt", "seed", "noise_depth", "inpaint_range"],
+        "controls": ["prompt", "seed", "inpaint_range"],
     },
     {
         "id": "lora_mixer",
         "label": "ORAM LoRA Mixer",
         "requires_source": False,
-        "controls": ["prompt", "duration", "seed", "lora_stack", "lora_interval"],
-    },
-    {
-        "id": "latent",
-        "label": "ORAM Latent",
-        "requires_source": True,
-        "controls": ["prompt", "duration", "seed"],
-        "status": "sidecar_required",
+        "controls": ["prompt", "duration", "seed", "lora_stack", "variation_count"],
     },
 )
 
@@ -80,22 +73,23 @@ class StableAudioInpaintRange(BaseModel):
 
 
 class StableAudioRenderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     prompt: str = Field(min_length=1)
     mode: str = Field(default="generate", pattern="^(generate|morph|continue|inpaint|latent|lora_mixer)$")
     duration: float = 8.0
     provider: str = "auto"
     model: str = "auto"
-    decoder: str = "same-s"
+    decoder: str = "auto"
     local_provider: str = "stable_audio_mlx"
     local_model: str = "medium-mlx"
     service_url: str = ""
-    chunked_decode: bool = True
+    chunked_decode: bool | None = None
     source_layer: int | str | None = None
     target_layer: int | str | None = "first_empty"
     assign_layer: bool = True
     tags: list[str] = Field(default_factory=list)
     negative_prompt: str = ""
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=-1, le=2147483631)
     steps: int = Field(default=8, ge=1, le=100)
     cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
     noise_depth: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -111,6 +105,81 @@ class StableAudioRenderRequest(BaseModel):
     lora_interval_min: float = Field(default=0.0, ge=0.0, le=1.0)
     lora_interval_max: float = Field(default=1.0, ge=0.0, le=1.0)
     init_audio_path: str | None = None
+
+
+def capabilities(max_duration):
+    modes = ["generate", "morph", "inpaint", "continue"]
+    defaults = {"duration": 8, "steps": 8, "cfg_scale": 1, "noise_depth": 0.55, "variation_count": 1}
+    limits = {"duration": [0.5, min(380, max_duration)], "steps": [1, 100], "cfg_scale": [0, 20],
+              "noise_depth": [0, 1], "seed": [-1, 2147483631], "variation_count": [1, 16]}
+    profiles = {}
+    for provider in ("stable_audio_mlx", "stable_audio_python", "mock", "stability"):
+        python = provider == "stable_audio_python"
+        supported = modes + (["lora_mixer"] if python else [])
+        profiles[provider] = {
+            "modes": supported, "chunked_decode": python, "lora_limit": int(python),
+            "mock": provider == "mock",
+            "models": {
+                "stable_audio_mlx": ["sm-music", "sm-sfx", "medium", "medium-mlx"],
+                "stable_audio_python": ["small-music", "small-sfx", "medium",
+                                        "small-music-base", "small-sfx-base", "medium-base"],
+                "mock": ["mock-sine", "mock-silence"],
+                "stability": ["large"],
+            }[provider],
+            "decoder": "provider default", "defaults": dict(defaults, **({"chunked_decode": True} if python else {})),
+            "ranges": limits, "max_variations": {m: 16 if m in ("generate", "lora_mixer") else 1 for m in supported},
+        }
+    return profiles
+
+
+def validate_controls(req, engine, max_duration):
+    from oram.engines.stable_audio import _loopback_service_url, _normalize_local_model
+
+    if engine not in (LOCAL_ENGINE, API_ENGINE):
+        raise ValueError("select a Stable Audio 3 model")
+    expected = "local" if engine == LOCAL_ENGINE else "stability"
+    if req.provider not in ("", "auto", expected):
+        raise ValueError("Stable Audio model conflicts with the selected provider")
+    backend = req.local_provider if engine == LOCAL_ENGINE else "stability"
+    if engine == LOCAL_ENGINE and backend not in {"stable_audio_mlx", "stable_audio_python", "mock"}:
+        raise ValueError("Local requires MLX, Python or mock")
+    if engine == LOCAL_ENGINE and req.service_url not in ("", "embedded") and not _loopback_service_url(req.service_url):
+        raise ValueError("Local requires a loopback service URL")
+    profile = capabilities(max_duration)[backend]
+    if req.mode not in profile["modes"]:
+        raise ValueError(f"{backend} does not support {req.mode}")
+    if not 0.5 <= req.duration <= profile["ranges"]["duration"][1]:
+        raise ValueError(f"duration must be between 0.5 and {max_duration} seconds")
+    if req.variation_count > profile["max_variations"][req.mode]:
+        raise ValueError(f"{req.mode} supports one variation per render")
+    if req.decoder not in ("", "auto"):
+        raise ValueError("decoder selection is automatic for this backend")
+    if req.chunked_decode is not None and not profile["chunked_decode"]:
+        raise ValueError("chunked decoding requires the Python backend")
+    if req.noise_depth is not None and req.mode != "morph":
+        raise ValueError("noise depth is available only for morph")
+    if req.init_audio_path and req.source_layer is not None:
+        raise ValueError("choose one audio source")
+    if req.mode in {"generate", "lora_mixer"} and (req.init_audio_path or req.source_layer is not None):
+        raise ValueError("text generation does not accept source audio")
+    if req.mode != "inpaint" and (req.inpaint_ranges or req.inpaint_start is not None or req.inpaint_end is not None):
+        raise ValueError("ranges require inpaint mode")
+    if (req.inpaint_start is None) != (req.inpaint_end is None) or any(v.start >= v.end for v in req.inpaint_ranges):
+        raise ValueError("each range requires a start before its end")
+    if req.inpaint_ranges and req.inpaint_start is not None:
+        raise ValueError("use a single range or a range list")
+    stack = _lora_stack(req)
+    if (len(req.lora_stack) + bool(req.lora_a_path) + bool(req.lora_b_path) != len(stack)
+            or any(not item["path"].strip() or item["strength"] <= 0 for item in stack)):
+        raise ValueError("LoRA requires a checkpoint and a positive strength")
+    if len(stack) > profile["lora_limit"] or (req.mode == "lora_mixer" and not stack):
+        raise ValueError("LoRA requires one checkpoint on the Python backend")
+    if any(item.get("interval", [0, 1]) != [0, 1] or item.get("layer_filter")
+           or item.get("conditioner_strength") is not None for item in stack):
+        raise ValueError("LoRA intervals, layer filters and conditioner strengths are unavailable")
+    model = _normalize_local_model(req.local_model, backend)
+    if backend in {"stable_audio_mlx", "stable_audio_python"} and model not in profile["models"]:
+        raise ValueError(f"unsupported {backend} model")
 
 
 def select_engine(registry, model: str, provider: str, *, available=None) -> str:
@@ -180,8 +249,9 @@ def engine_params(req: StableAudioRenderRequest, *, source_layer=None, duration:
         "local_provider": req.local_provider,
         "local_model": req.local_model,
         "service_url": req.service_url,
-        "chunked_decode": req.chunked_decode,
     }
+    if req.local_provider == "stable_audio_python":
+        params["chunked_decode"] = req.chunked_decode if req.chunked_decode is not None else True
     if source_layer is not None:
         params["source_duration"] = round(source_layer.duration_seconds, 4)
     if req.noise_depth is not None:
@@ -192,6 +262,8 @@ def engine_params(req: StableAudioRenderRequest, *, source_layer=None, duration:
 
 
 def _inpaint_ranges(req: StableAudioRenderRequest, source_layer, duration: float) -> list[dict[str, float]]:
+    if req.mode != "inpaint":
+        return []
     if req.inpaint_ranges:
         return [
             {"start": round(item.start, 4), "end": round(item.end, 4)}
@@ -212,8 +284,6 @@ def _inpaint_ranges(req: StableAudioRenderRequest, source_layer, duration: float
         looper = source_layer.looper
         end = looper.end_offset if looper.end_offset > 0 else source_layer.length_samples
         return [{"start": round(looper.start_offset / rate, 4), "end": round(end / rate, 4)}]
-    if req.mode == "continue":
-        return [{"start": round(source_layer.duration_seconds, 4), "end": round(duration, 4)}]
     return []
 
 

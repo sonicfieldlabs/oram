@@ -36,6 +36,7 @@ from oram.command.schemas import ForkLayerAction, ListenAction, SetLayerModeActi
 from oram.config import OramConfig, load_dotenv
 from oram.service import OramRuntime
 from oram.service.frames import FrameGate
+from oram.service.job_api import install_jobs
 from oram.service.stable_audio import StableAudioRenderRequest
 from oram_security.local_http import is_loopback_host
 
@@ -56,7 +57,7 @@ _NOT_READY = {"status": "error", "error": "not initialized", "message": "not ini
 def _respond(payload: dict[str, Any], *, error_status: int = 400):
     """Map a runtime result to an HTTP response."""
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=409 if payload.get("error") == "busy" else error_status)
+        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else error_status)
     return payload
 
 
@@ -75,6 +76,7 @@ def _get_state_snapshot() -> dict[str, Any]:
         engines=[{key: engine[key] for key in _STATE_ENGINE_KEYS} for engine in runtime.engines(available_only=True)],
         stable_audio_service_url=runtime.config.stable_audio_service_url,
         log=list(runtime.logs[-16:]),
+        log_events=runtime.log_events[-16:],
     )
     return payload
 
@@ -243,6 +245,7 @@ def _is_origin_allowed(origin: str | None, authority: str = "") -> bool:
 # ── app ──
 
 app = FastAPI(title=f"ORAM {__version__} Dashboard", lifespan=lifespan)
+install_jobs(app, lambda: _runtime, "/api")
 app.add_middleware(TokenAuthMiddleware)
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -396,7 +399,8 @@ class ListenRequest(BaseModel):
 
 
 class SoundRequest(BaseModel):
-    prompt: str
+    prompt: str = Field(min_length=1)
+    duration: float = 8.0
     provider: str = "auto"
     model: str = "auto"
 
@@ -431,10 +435,10 @@ async def listen_to_layer(req: ListenRequest):
 
 
 @app.post("/api/generate/text")
-async def generate_sound(req: SoundRequest):
+async def generate_sound(req: SoundRequest, wait: bool = True):
     if _runtime is None:
         return _not_ready()
-    return _respond(await asyncio.to_thread(_runtime.generate, **req.model_dump(), require_layer=True))
+    return _respond(await asyncio.to_thread(_runtime.generate, **req.model_dump(), require_layer=True, wait=wait))
 
 
 @app.post("/api/generate")
@@ -445,15 +449,20 @@ async def generate_from_layer(req: GenerateRequest):
     return await asyncio.to_thread(_runtime.generate_from, **req.model_dump())
 
 
+@app.get("/api/stable-audio/modes")
+async def stable_audio_modes():
+    return _runtime.stable_audio_modes() if _runtime else _not_ready()
+
+
 @app.post("/api/stable-audio/render")
-async def stable_audio_render(req: StableAudioRenderRequest):
+async def stable_audio_render(req: StableAudioRenderRequest, wait: bool = True):
     """render Stable Audio 3 local/API modes from the dashboard."""
     if _runtime is None:
         return _not_ready()
     try:
         # the dashboard has no library browser: refuse up front rather
         # than render a clip the user would never see
-        payload = await asyncio.to_thread(_runtime.stable_audio_render, req, require_layer=True)
+        payload = await asyncio.to_thread(_runtime.stable_audio_render, req, require_layer=True, wait=wait)
     except ValueError:
         logger.warning("invalid Stable Audio dashboard request", exc_info=True)
         return JSONResponse(

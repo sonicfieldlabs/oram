@@ -319,6 +319,26 @@ quit
 Provider keys are managed from the shell (`oram credentials …`) or the app,
 not by command.
 
+## Generation jobs
+
+Commands, the dashboard, the Mac app and the plug-in use the same generation
+limits within a runtime. A queued message reserves a destination when one is
+needed. The completion message names the actual layer or confirms a library
+save. Reset, Silence and session recall prevent an old render from playing in
+the new session. Completed audio can still arrive in the library.
+
+The dashboard and Mac job controls can cancel a render. In the terminal use
+`/jobs` and `/cancel job <id>` from keyboard mode. In the plug-in, **Cancel
+placement** leaves the daemon free to save to the library. Cancellation
+cannot guarantee that a running provider stops or reverses a charge.
+
+For asynchronous HTTP generation use `POST /generate?wait=false` and keep
+the returned `job_id`. Check `GET /jobs/{id}` or use `POST /jobs/{id}/cancel`.
+Use one `Idempotency-Key` per intended submission. Keys expire when the
+runtime restarts or the job leaves its 128-entry history. Check the library
+before resubmitting after a connection loss. See the [job API and test
+report](docs/audit/PHASE4.md) for dashboard paths, limits and outcomes.
+
 ## Local-First Model
 
 The macOS app About view describes ORAM as a "Local-first BYOK sound
@@ -773,6 +793,5 @@ required by the default checks; model weights are not installed by these command
 
 Stable Audio adapters accept at most 96 MiB of encoded audio bytes, 24 million frames, 400 seconds,
 192 kHz, and two channels. HTTP responses have a separate bounded base64-envelope allowance.
-Redirects and HTTP compression are rejected. Cloud downloads require an allowlisted HTTPS host;
-local adapters additionally accept loopback HTTP or explicitly configured `ORAM_NETWORK_ALLOWLIST`
-hosts. A local adapter is an operator-trusted service and may return local result files.
+Redirects and HTTP compression are rejected. Cloud downloads require an allowlisted HTTPS host.
+Local Stable Audio requests and result URLs must use loopback hosts. A local adapter is an operator-trusted service and may return local result files.

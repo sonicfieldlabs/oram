@@ -13,12 +13,19 @@
     || (document.querySelector('meta[name="oram-token"]') || {}).content
     || '';
 
+  let retryDelay = 500;
+  let connection = 0;
   function connect() {
+    connection++;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const tokenQuery = _authToken ? `?token=${encodeURIComponent(_authToken)}` : '';
     ws = new WebSocket(`${proto}//${location.host}/ws${tokenQuery}`);
 
     ws.onopen = () => {
+      retryDelay = 500;
+      waveformCache.clear();
+      waveformPending.clear();
+      invalidateWaveforms();
       addLog('connected', 'system', '⚡');
     };
 
@@ -29,7 +36,8 @@
         return;
       }
       addLog('disconnected — reconnecting…', 'error', '✕');
-      setTimeout(connect, 2000);
+      setTimeout(connect, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 15000);
     };
 
     ws.onmessage = (evt) => {
@@ -123,6 +131,7 @@
   async function apiPost(endpoint, body = {}) {
     try {
       const headers = { 'Content-Type': 'application/json' };
+      if (globalThis.crypto?.randomUUID) headers['Idempotency-Key'] = globalThis.crypto.randomUUID();
       if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -272,7 +281,7 @@
 
   function numericField(id, fallback) {
     const raw = fieldValue(id, '');
-    const value = Number(raw);
+    const value = raw === '' ? fallback : Number(raw);
     return Number.isFinite(value) ? value : fallback;
   }
 
@@ -310,11 +319,10 @@
       duration,
       provider: 'local',
       model: 'stable-audio-3-local',
-      decoder: 'same-s',
+      decoder: 'auto',
       local_provider: fieldValue('sa3-provider', 'stable_audio_mlx'),
       local_model: fieldValue('sa3-model', 'medium-mlx'),
       service_url: fieldValue('sa3-service-url', 'http://127.0.0.1:8765'),
-      chunked_decode: true,
       source_layer: sourceLayer,
       target_layer: 'first_empty',
       assign_layer: true,
@@ -323,7 +331,7 @@
       seed: Number.isFinite(seed) ? seed : null,
       steps: numericField('sa3-steps', 8),
       cfg_scale: numericField('sa3-cfg', 1),
-      noise_depth: mode === 'generate' ? null : numericField('sa3-noise', 0.55),
+      noise_depth: mode === 'morph' ? numericField('sa3-noise', 0.55) : null,
       inpaint_ranges: inpaintRanges,
       variation_count: 1,
     };
@@ -334,9 +342,9 @@
     const workflow = payload.source_layer ? 'audio-to-audio' : 'text-to-audio';
     const origin = payload.source_layer ? ` from layer ${payload.source_layer}` : '';
     addLog(`local render ${workflow} ${payload.mode}${origin}…`, 'generated', '✦');
-    const res = await apiPost('/api/stable-audio/render', payload);
+    const res = await apiPost('/api/stable-audio/render?wait=false', payload);
     if (res && res.status === 'ok') {
-      addLog(`local render → layer ${res.layer || 'library'} via ${res.engine || 'stable-audio-3-local'}`, 'generated', '✦');
+      addLog('Queued' + origin, 'generated', '✦');
       return true;
     }
     addLog('local render failed: ' + (res?.message || 'unknown error'), 'error', '✕');
@@ -359,6 +367,33 @@
   function formatDb(db) {
     if (!isFinite(db)) return '-∞';
     return db.toFixed(1);
+  }
+
+  let displayedJobs = '';
+  function renderJobs(jobs) {
+    const group = document.getElementById('generation-jobs');
+    if (!group) return;
+    const active = jobs.filter(j => !j.terminal);
+    const next = JSON.stringify(active);
+    if (displayedJobs === next) return;
+    displayedJobs = next;
+    group.textContent = '';
+    for (const job of active) {
+      const button = document.createElement('button');
+      const source = job.source ? ' from L' + job.source : '';
+      const target = job.target && !job.detached ? ' → L' + job.target : ' → library';
+      const label = (job.state === 'rendering' && job.provider_state || job.state) + source + target;
+      button.textContent = label + ' ×';
+      button.title = job.description + ' · ' + job.provider + ' · Cancel placement. The provider may keep running.';
+      button.setAttribute('aria-label', 'Cancel ' + label + ' · ' + job.description);
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        const reply = await apiPost('/api/jobs/' + encodeURIComponent(job.job_id) + '/cancel');
+        if (!reply?.job_id) button.disabled = false;
+        if (reply?.message) addLog(reply.message, 'system');
+      });
+      group.appendChild(button);
+    }
   }
 
   function render(s) {
@@ -447,9 +482,8 @@
     }
 
     // server log sync
-    if (s.log && s.log.length > 0) {
-      syncServerLog(s.log);
-    }
+    syncServerLog(s.log_events || s.log || []);
+    renderJobs(s.jobs || []);
   }
 
   // log dedup — §3.4: LRU Map capped at 200
@@ -457,8 +491,9 @@
   const _SEEN_CAP = 200;
 
   function syncServerLog(serverLog) {
-    serverLog.forEach(msg => {
-      const key = msg.substring(0, 80);
+    serverLog.forEach(event => {
+      const msg = event.message || event;
+      const key = event.id || msg;
       if (_seenServerMsgs.has(key)) return;
       _seenServerMsgs.set(key, true);
       // evict oldest when cap reached
@@ -691,16 +726,20 @@
     const key = waveformCacheKey(layer, points);
     if (waveformCache.has(key) || waveformPending.has(key)) return;
 
+    const generation = connection;
     const request = apiPost('/api/waveform', { target: layer.slot, points })
       .then(data => {
+        if (generation !== connection) return;
         waveformPending.delete(key);
-        if (!data || data.error || data.revision !== layer.waveform_revision) return;
+        const latest = state.layers?.[layer.slot - 1];
+        if (!data || data.error || !latest || data.revision !== latest.waveform_revision ||
+            waveformCacheKey(latest, points) !== key) return;
         waveformCache.set(key, data);
         trimWaveformCache();
-        drawWaveform(canvas, layer, data);
+        drawWaveform(canvas, latest, data);
       })
       .catch(() => {
-        waveformPending.delete(key);
+        if (generation === connection) waveformPending.delete(key);
       });
     waveformPending.set(key, request);
   }
@@ -1013,7 +1052,7 @@
       } else if (localStableAudioEnabled()) {
         ok = await renderLocalStableAudio((state.selected_layer || 0) + 1, text, { mode: 'generate' });
       } else if (selectedApiEngineReady()) {
-        const res = await apiPost('/api/generate/text', { prompt: text, ...generationChoice() });
+        const res = await apiPost('/api/generate/text?wait=false', { prompt: text, ...generationChoice() });
         ok = res?.status === 'ok';
         if (res) addLog(res.message || 'generation failed', ok ? 'generated' : 'error');
       }
@@ -1360,7 +1399,7 @@
     apiPost('/api/command', { text: 'solo layer ' + target });
   });
 
-  // ── auto-generate: listen to what's sounding → generate into this layer ──
+  // ── auto-generate: use this layer as the source and reserve a free destination ──
   async function autoGenerate(layerNum) {
     const btn = document.querySelector(`[data-action="auto-gen"][data-target="${layerNum}"]`);
     if (btn) btn.classList.add('generating');
@@ -1378,8 +1417,6 @@
       return;
     }
 
-    addLog(`generating into layer ${layerNum} via ${selectedEngine}…`, 'generated', '✦');
-
     const res = await apiPost('/api/generate', {
       target: layerNum,
       route: 'hybrid',
@@ -1390,8 +1427,7 @@
     if (btn) btn.classList.remove('generating');
 
     if (res && res.status === 'ok') {
-      const engineUsed = res.engine_used || selectedEngine;
-      addLog(`layer ${layerNum} ← generated via ${engineUsed}`, 'generated', '✦');
+      addLog('Queued from L' + layerNum, 'generated', '✦');
     } else {
       addLog('generate failed: ' + (res?.message || 'unknown error'), 'error', '✕');
     }
@@ -2197,7 +2233,6 @@
   // summon button → directly listen to what's sounding and generate
   document.getElementById('btn-summon').addEventListener('click', async () => {
     const sel = (state.selected_layer || 0) + 1;
-    addLog(`summoning: listening to layer ${sel} and generating…`, 'generated', '✦');
     const btn = document.getElementById('btn-summon');
     if (btn) btn.classList.add('generating');
 
@@ -2223,7 +2258,7 @@
 
     if (btn) btn.classList.remove('generating');
     if (res && res.status === 'ok') {
-      addLog(`summoned → generated from layer ${sel}`, 'generated', '✦');
+      addLog(`Queued from L${sel}`, 'generated', '✦');
     } else {
       addLog('summon failed: ' + (res?.message || 'unknown error'), 'error', '✕');
     }
@@ -2911,6 +2946,21 @@
     });
   }
 
+  const modeSelector = document.getElementById('sa3-mode');
+  function updateStableControls() {
+    const noise = document.getElementById('sa3-noise');
+    const mock = fieldValue('sa3-provider', '') === 'mock';
+    for (const id of ['sa3-model', 'sa3-steps', 'sa3-cfg']) {
+      const field = document.getElementById(id);
+      field.disabled = mock;
+      field.title = mock ? 'Mock generates test tones without model inference' : '';
+    }
+    noise.disabled = mock || ['inpaint', 'continue'].includes(modeSelector.value);
+    noise.title = 'Noise depth applies to morphing from a layer';
+  }
+  modeSelector.addEventListener('change', updateStableControls);
+  document.getElementById('sa3-provider').addEventListener('change', updateStableControls);
+  updateStableControls();
   const sa3ServiceUrlInputForListen = document.getElementById('sa3-service-url');
   if (sa3ServiceUrlInputForListen) {
     sa3ServiceUrlInputForListen.addEventListener('input', () => {

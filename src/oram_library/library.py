@@ -35,7 +35,7 @@ def _utc_now() -> datetime:
 
 _COLUMNS = (
     "id, created_at, provider, model, prompt, duration_seconds, "
-    "sample_rate, format, source, tags_json, session_id, favorite, path"
+    "sample_rate, format, source, tags_json, session_id, favorite, path, settings_json"
 )
 MAX_PAGE = 500
 
@@ -59,6 +59,7 @@ class SoundRecord:
     session_id: str | None = None
     favorite: bool = False
     path: str = ""
+    settings: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +76,7 @@ class SoundRecord:
             "session_id": self.session_id,
             "favorite": self.favorite,
             "path": self.path,
+            "settings": dict(self.settings),
         }
 
 
@@ -94,6 +96,7 @@ class OramLibrary:
         for path in (self.sessions_dir, self.sounds_dir, self.database_dir, self.exports_dir):
             path.mkdir(parents=True, exist_ok=True)
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sounds (
@@ -113,6 +116,8 @@ class OramLibrary:
                 )
                 """
             )
+            if "settings_json" not in {row[1] for row in conn.execute("PRAGMA table_info(sounds)")}:
+                conn.execute("ALTER TABLE sounds ADD COLUMN settings_json TEXT DEFAULT '{}'")
             conn.execute("CREATE INDEX IF NOT EXISTS sounds_created ON sounds (created_at DESC)")
             self._migrate_paths(conn)
 
@@ -172,6 +177,7 @@ class OramLibrary:
         tags: list[str] | None = None,
         session_id: str | None = None,
         sound_id: str | None = None,
+        settings: dict | None = None,
     ) -> SoundRecord:
         """Write generated audio and metadata to the library."""
 
@@ -197,6 +203,7 @@ class OramLibrary:
             tags=tags or [],
             session_id=session_id,
             path=str(sound_path),
+            settings=settings or {},
         )
 
         with tempfile.TemporaryDirectory(dir=folder.parent) as temporary:
@@ -220,8 +227,8 @@ class OramLibrary:
                 """
                 INSERT OR REPLACE INTO sounds
                 (id, created_at, provider, model, prompt, duration_seconds, sample_rate,
-                 format, source, tags_json, session_id, favorite, path)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 format, source, tags_json, session_id, favorite, path, settings_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -237,6 +244,7 @@ class OramLibrary:
                     record.session_id,
                     1 if record.favorite else 0,
                     self._relative_path(record.path),
+                    json.dumps(record.settings),
                 ),
             )
 
@@ -374,6 +382,7 @@ class OramLibrary:
             session_id=row[10],
             favorite=bool(row[11]),
             path=str(self._absolute_path(row[12])),
+            settings=json.loads(row[13] or "{}"),
         )
 
 

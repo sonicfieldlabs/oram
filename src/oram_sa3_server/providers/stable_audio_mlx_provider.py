@@ -79,6 +79,9 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         job_id = request.job_id or self.storage.new_job(
             mode, request.model_dump(exclude={"job_id"})
         )
+        if request.lora:
+            raise ValueError("MLX does not support LoRA")
+        self.storage.update_job(job_id, metrics={"decoder": self._decoder_for_model(request.model)})
         count = request.batch_size if mode == "text-to-audio" else 1
         paths = self.storage.reserve_paths(request=request, mode=mode, job_id=job_id, count=count)
         first_seed = request.seed if request.seed >= 0 else self.storage.random_seed()

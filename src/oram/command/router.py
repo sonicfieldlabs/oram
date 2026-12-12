@@ -18,6 +18,7 @@ import numpy as np
 
 from oram.audio.layer import copy_layer
 from oram.audio.transport import marker_frame
+from oram.command.jobs import GenerationJobs
 from oram.command.result import ActionResult, Outcome
 from oram.command.schemas import (
     AnalyzeMixAction,
@@ -110,10 +111,11 @@ class ActionRouter:
             history = SessionHistory(session, layer_manager)
         self.history = history
         self._save_lock = threading.Lock()
-        # (audio, prompt, provider, engine) after a worker places generated audio
+        # Save all returned clips before attempting layer placement.
         self._on_generated_audio = on_generated_audio
         self._quit_requested = False
         self._audio_kill_epoch = 0
+        self.jobs = GenerationJobs(self)
         from concurrent.futures import ThreadPoolExecutor
 
         self._dsp_workers = [ThreadPoolExecutor(max_workers=1, thread_name_prefix="oram-fx")
@@ -166,7 +168,9 @@ class ActionRouter:
 
     def kill_all_audio(self) -> list[str]:
         """hard-silence ORAM without clearing layer buffers."""
-        self._audio_kill_epoch += 1
+        with self.layers.edit_lock:
+            self._audio_kill_epoch += 1
+            self.jobs.detach()
         results: list[str] = []
 
         was_recording = bool(getattr(self.engine, "is_recording", False))
@@ -194,7 +198,8 @@ class ActionRouter:
             reply = self._handle_generate_from(action, source=source) if source is not None else self._dispatch(action)
             if not isinstance(reply, ActionResult):
                 reply = ActionResult(reply)
-            result = ActionResult(redact_text(str(reply)), reply.outcome, error=reply.error, changed=reply.changed)
+            result = ActionResult(redact_text(str(reply)), reply.outcome, error=reply.error, changed=reply.changed,
+                                  job_id=reply.job_id, target=reply.target, source=reply.source)
         except Exception as exc:
             result = ActionResult.reject(redact_text(f"error: {exc}"))
 
@@ -724,7 +729,7 @@ class ActionRouter:
             if target in ("first_empty", "generated_bed"):
                 candidates = [layer for layer in self.layers.layers if layer.is_empty]
             elif target == "source" and source_layer is not None:
-                candidates = [source_layer]
+                candidates = [self.layers.layers[source_layer.slot]]
             else:
                 candidates = [self.layers.get_layer(target)]
             return [(layer, layer.take_version) for layer in candidates if layer.state != LayerState.RECORDING]
@@ -765,144 +770,141 @@ class ActionRouter:
             layer = source if source is not None else copy_layer(live)
             if layer.is_empty:
                 return ActionResult.reject(f"layer {layer.slot + 1} is empty")
-            targets = self.generation_targets("first_empty")
-            if not targets:
-                return ActionResult.reject("no empty layer slots available")
-            if not self._reserve_background():
-                return ActionResult.reject(self._BUSY.format(n=self.MAX_BACKGROUND_JOBS), "busy")
-            audio_epoch = self._audio_kill_epoch
-            source_take = layer.take_version
-            self.session.mode = Mode.SUMMON
-        self._on_status(f"listening and generating from layer {layer.slot + 1}...")
-
-        self._run_reserved(
-            self._generate_from_worker,
-            layer,
-            action.route,
-            action.engine,
-            action.duration,
-            audio_epoch,
-            targets,
-            source_take,
-            action.provider,
-            action.intent,
+            if live.state == LayerState.RECORDING:
+                return ActionResult.reject("source is recording", "busy")
+            job = self.jobs.admit(description=f"listen via {action.route} from L{layer.slot + 1}",
+                                  provider=action.provider, target="first_empty", source=layer,
+                                  payload=action.model_dump())
+        return self.jobs.start(
+            job, lambda j: self._generate_from_worker(j, layer, action),
+            message=f"queued from L{layer.slot + 1} ({action.route} → {action.engine})",
+            notice=f"listening and generating from layer {layer.slot + 1}...",
         )
 
-        return ActionResult(f"generating from layer {layer.slot + 1} ({action.route} → {action.engine})", Outcome.QUEUED)
+    def _generate_from_worker(self, job, source_layer, action):
+        route_name, provider = action.route, action.provider
+        if job.detached:
+            return
+        from oram.ears.prompt_compiler import compile_prompt
+        from oram.ears.routes import create_route
+        from oram.gateway.router import select_engine
 
-    def _generate_from_worker(
-        self,
-        source_layer,
-        route_name: str,
-        engine_mode: str,
-        duration: float | None,
-        audio_epoch: int,
-        targets: list[tuple[Layer, int]],
-        source_take: int,
-        provider: str = "",
-        intent: str = "auto",
-    ) -> None:
-        """listen + compile + generate in background."""
-        try:
-            if not self.is_audio_epoch_current(audio_epoch):
+        # 1. listen
+        source_snapshot = self._snapshot_layer_for_generation(source_layer)
+        if self.layers.layers[source_layer.slot].take_version != source_layer.take_version:
+            self.jobs.finish(job, "cancelled", "source changed before generation")
+            return
+        route = create_route(route_name, llm_adapter=None if provider == "local" else self.llm_adapter)
+        report = route.listen(source_snapshot.buffer, source_snapshot.sample_rate)
+        with self.layers.edit_lock:
+            if job.done.is_set() or job.detached:
                 return
-
-            from oram.ears.prompt_compiler import compile_prompt
-            from oram.ears.routes import create_route
-            from oram.gateway.router import select_engine
-
-            # 1. listen
-            source_snapshot = self._snapshot_layer_for_generation(source_layer)
-            if self.layers.layers[source_layer.slot].take_version != source_take:
-                self._on_status("source changed before generation")
-                return
-            route = create_route(route_name, llm_adapter=None if provider == "local" else self.llm_adapter)
-            report = route.listen(source_snapshot.buffer, source_snapshot.sample_rate)
             self._listening_reports[source_layer.id] = report
 
-            # 2. select engine
-            analysis_data = {
-                "contains_speech": report.technical.contains_speech,
-                "contains_voice": report.technical.contains_voice,
-                "pitch_confidence": report.technical.pitch_confidence,
-                "rhythmic_regularity": report.technical.rhythmic_regularity,
-                "is_noisy": report.technical.is_noisy,
-                "is_gestural": report.technical.is_gestural,
-                "duration": report.technical.duration,
-            }
-            decision = select_engine(analysis_data, engine_mode)
-            self._on_status(f"engine: {decision.engine} — {decision.reason}")
+        # 2. select engine
+        analysis_data = {
+            "contains_speech": report.technical.contains_speech,
+            "contains_voice": report.technical.contains_voice,
+            "pitch_confidence": report.technical.pitch_confidence,
+            "rhythmic_regularity": report.technical.rhythmic_regularity,
+            "is_noisy": report.technical.is_noisy,
+            "is_gestural": report.technical.is_gestural,
+            "duration": report.technical.duration,
+        }
+        decision = select_engine(analysis_data, action.engine)
+        self._on_status(f"engine: {decision.engine} — {decision.reason}")
 
-            # 3. compile prompt with mix context
-            mix_ctx = None
-            try:
-                from oram.ears.mix_context import build_mix_context
-                active_layers = [
-                    self._snapshot_layer_for_generation(l)
-                    for l in self.layers.layers
-                    if not l.is_empty
-                ]
-                if active_layers:
-                    mix_ctx = build_mix_context(active_layers, source_snapshot.sample_rate)
-            except Exception:  # mix context is optional
-                logger.debug("mix context unavailable", exc_info=True)
+        # 3. compile prompt with mix context
+        mix_ctx = None
+        try:
+            from oram.ears.mix_context import build_mix_context
+            active_layers = [
+                self._snapshot_layer_for_generation(l)
+                for l in self.layers.layers
+                if not l.is_empty
+            ]
+            if active_layers:
+                mix_ctx = build_mix_context(active_layers, source_snapshot.sample_rate)
+        except Exception:  # mix context is optional
+            logger.debug("mix context unavailable", exc_info=True)
 
-            prompt = compile_prompt(report, decision.engine, mix_context=mix_ctx)
-            self._on_status(f"prompt: {prompt[:100]}...")
+        prompt = compile_prompt(report, decision.engine, mix_context=mix_ctx)
+        self._on_status(f"prompt: {prompt[:100]}...")
 
-            if not self.is_audio_epoch_current(audio_epoch):
-                self._on_status("generation discarded after kill")
+        duration = self._clamp_duration(action.duration or min(source_snapshot.duration_seconds * 1.2, 30.0),
+                                        kind="generated")
+        engine = action.engine if action.engine not in ("auto", "", "sfx", "voice", "music") else decision.engine
+        self.render_generation(job, engine, prompt, duration, source=source_snapshot, parent=source_layer,
+                               intent=action.intent, provider=provider, route=route_name, label="generate from layer")
+
+    def render_generation(self, job, engine, prompt, duration, *, source=None, parent=None, intent="auto",
+                          provider="", route=None, params=None, tags=(), volume=None, label="generate"):
+        """One store-before-placement transaction for every generation surface."""
+        with self.layers.edit_lock:
+            if job.done.is_set() or job.detached:
+                self.jobs.finish(job, "cancelled", "session changed before render")
                 return
-
-            # 4. generate
-            gen_duration = self._clamp_duration(
-                duration or min(source_snapshot.duration_seconds * 1.2, 30.0),
-                kind="generated",
-            )
-            provenance = {"sample_rate": self.session.sample_rate}
-            audio = self._call_engine(
-                decision.engine,
-                prompt,
-                gen_duration,
-                source_snapshot,
-                intent=intent,
-                provider=provider,
-                provenance=provenance,
-            )
-
-            if audio is None:
-                self._on_status("generation failed: no audio returned")
+            job.state = "rendering"
+            job.model = engine
+        info = {"sample_rate": job.rate}
+        audio = self._call_engine(
+            engine, prompt, duration, source, intent=intent, provider=provider, provenance=info,
+            parameters=params, allow_mock_fallback=params is None, job=job,
+        )
+        if audio is None:
+            raise RuntimeError("no audio returned")
+        with self.layers.edit_lock:
+            if job.done.is_set():
                 return
-
-            if not self.is_audio_epoch_current(audio_epoch):
-                self._on_status("generation discarded after kill")
-                return
-
-            new_layer = self.place_generation(
-                targets, audio, label="generate from layer", audio_epoch=audio_epoch,
-                prompt=prompt, parent=source_layer, source_take=source_snapshot.take_version, route=route_name,
-                engine=provenance.get("engine", decision.engine), model=provenance.get("model", ""), provider=provenance.get("provider", provider),
-            )
-            if new_layer is None:
-                self._on_status("destination changed during generation")
-                return
-            self._generated_audio(
-                audio, prompt, sample_rate=provenance["sample_rate"],
-                provider=provenance.get("provider", provider),
-                engine=provenance.get("engine", decision.engine),
-            )
-
-            self._on_status(
-                f"generated → layer {new_layer.slot + 1} "
-                f"(from layer {source_layer.slot + 1}, depth {new_layer.generation_depth})"
-            )
-
-        except Exception as e:
-            logger.warning("generation error", exc_info=True)
-            self._on_status(redact_text(f"generation error: {e}"))
-        finally:
-            if self.is_audio_epoch_current(audio_epoch) and self.session.mode == Mode.SUMMON:
-                self.session.mode = Mode.RECORD
+            job.state = "saving"
+            job.provider = info.get("provider", provider or "auto")
+            job.model = info.get("model", engine)
+        clips = [audio, *info.get("variations", [])]
+        records = []
+        requested = (params or {}).get("variation_count", 1)
+        if self._on_generated_audio:
+            for index, clip in enumerate(clips):
+                settings = dict(info.get("effective", {}))
+                settings.setdefault("duration", duration)
+                settings.setdefault("model", job.model)
+                if requested > 1:
+                    settings["batch_index"] = index
+                    if settings.get("provider") in ("stable_audio_mlx", "mock") and settings.get("seed") is not None:
+                        settings["seed"] += index
+                record = self._on_generated_audio(
+                    clip, prompt, job.provider, job.model, sample_rate=job.rate, tags=tags,
+                    session_id=job.session_id, settings=settings,
+                )
+                if record:
+                    records.append(record.as_dict())
+                    with self.layers.edit_lock:
+                        job.result.update(sound=records[0], sounds=list(records))
+                        if job.done.is_set():
+                            # A writer may return after our deadline. Keep its library
+                            # entry visible without reviving the timed-out placement.
+                            self.jobs.revision += 1
+                            job.message = "saved to the library after timeout, placement cancelled"
+                            self._on_status(job.message)
+        with self.layers.edit_lock:
+            assigned = None
+            if not job.detached and not job.done.is_set():
+                candidates = [(layer, version) for layer, version in job.targets
+                              if self.jobs.owners.get(layer.slot, job.id) == job.id]
+                assigned = self.place_generation(
+                    candidates, audio, label=label, audio_epoch=job.epoch, prompt=prompt,
+                    provider=job.provider, engine=info.get("engine", engine), model=job.model,
+                    parent=parent, source_take=parent.take_version if parent else None, route=route, volume=volume,
+                )
+            slot = assigned.slot + 1 if assigned is not None else None
+            message = f"placed on layer {slot}" if slot else "saved to the library"
+            if job.model == "local-mock" or job.provider == "mock":
+                message += " (procedural mock)"
+            if len(clips) != requested:
+                message += f" ({len(clips)} of {requested} clips)"
+            self.jobs.finish(job, "placed" if slot else "saved_only", message, layer=slot,
+                             status="ok" if len(clips) == requested else "partial",
+                             requested=requested, returned=len(clips), engine=job.model,
+                             mode=(params or {}).get("stable_audio_mode", "generate"))
 
     def _call_engine(
         self,
@@ -915,9 +917,10 @@ class ActionRouter:
         parameters: dict | None = None,
         allow_mock_fallback: bool = True,
         provenance: dict | None = None,
+        job=None,
     ) -> np.ndarray | None:
         """Dispatch once. A failed call may already have incurred a charge."""
-        target_rate = self.session.sample_rate
+        target_rate = job.rate if job else self.session.sample_rate
         if provenance is not None:
             provenance["sample_rate"] = target_rate
         generic = engine in ("", "auto", "sfx", "music", "voice")
@@ -928,6 +931,8 @@ class ActionRouter:
             engine = "local-mock"
             generic = False
 
+        if generic and provider in ("", "auto") and getattr(self.config, "engine_router_mode", "") == "manual":
+            raise ValueError("manual routing requires an explicit provider or engine")
         if self.engine_router is not None:
             try:
                 from oram.engines.adapter import GenerationRequest
@@ -984,6 +989,10 @@ class ActionRouter:
                 )
 
                 # route and execute
+                if job:
+                    request.before_dispatch = lambda p, m: self.jobs.bind(job, p, m)
+                    request.cancel_event = job.done
+                    request.on_progress = lambda key, state: self.jobs.progress(job, key, state)
                 result = self.engine_router.execute(request)
 
                 # track usage
@@ -1023,13 +1032,15 @@ class ActionRouter:
                 primary = prepare_clip(result.audio, result.sample_rate)
                 if provenance is not None:
                     provenance.update(
-                        engine=result.engine_id,
+                        engine=result.engine_id, effective=result.metadata.get("effective", {}),
                         provider=result.provider, model=result.metadata.get("model") or result.engine_id,
                         variations=[prepare_clip(clip, rate) for clip, rate in result.variations],
                     )
                 self._on_status(f"engine: generated with {result.engine_id} ({result.provider})")
                 return primary
             except Exception as e:
+                if job:
+                    raise
                 logger.warning("engine router error", exc_info=True)
                 self._on_status(redact_text(f"engine router error: {e}"))
 
@@ -1038,6 +1049,8 @@ class ActionRouter:
         # Compatibility for standalone routers constructed without a registry.
         if generic and provider in ("", "auto", "elevenlabs") and self.gateway and engine in self.gateway:
             try:
+                if job:
+                    self.jobs.bind(job, "elevenlabs", engine)
                 adapter = self.gateway[engine]
                 params = {"duration_seconds": duration}
                 result = adapter.generate(prompt, params)
@@ -1062,6 +1075,8 @@ class ActionRouter:
                     target_sr=target_rate,
                 )
             except Exception as e:
+                if job:
+                    raise
                 logger.warning("engine %s error", engine, exc_info=True)
                 self._on_status(redact_text(f"engine {engine} error: {e}"))
 
@@ -1147,81 +1162,26 @@ class ActionRouter:
 
     # --- generation (v1 compat) ---
 
-    def _handle_generate(self, action: GenerateLayerAction) -> str:
+    def _handle_generate(self, action: GenerateLayerAction) -> ActionResult:
         if self.generator is None and not self.gateway and self.engine_router is None:
             return ActionResult.reject("generator not available")
-
-        with self.layers.edit_lock:
-            targets = self.generation_targets(action.target)
-            if not targets:
-                return ActionResult.reject("no empty layer slots available")
-            if not self._reserve_background():
-                return ActionResult.reject(self._BUSY.format(n=self.MAX_BACKGROUND_JOBS), "busy")
-            audio_epoch = self._audio_kill_epoch
+        job = self.jobs.admit(description=action.prompt, provider=action.provider, target=action.target,
+                              payload=action.model_dump())
+        if not isinstance(job, ActionResult):
             self._last_generate = action
-            self.session.mode = Mode.SUMMON
-        self._on_status(f"summon: generating \"{action.prompt}\"")
+        return self.jobs.start(job, lambda j: self._generate_worker(action, j.epoch, j),
+                               message=f"summoning: {action.prompt}", notice=f"summon: generating {action.prompt}")
 
-        self._run_reserved(self._generate_worker, action, audio_epoch, targets)
-
-        return ActionResult(f"summoning: {action.prompt}", Outcome.QUEUED)
-
-    def _generate_worker(
-        self, action: GenerateLayerAction, audio_epoch: int, targets: list[tuple[Layer, int]] | None = None,
-    ) -> None:
-        """generate sound in a worker thread."""
-        try:
+    def _generate_worker(self, action, audio_epoch, job=None):
+        if job is None:
             if not self.is_audio_epoch_current(audio_epoch):
                 return
-
-            if targets is None:
-                targets = self.generation_targets(action.target)
-            if not targets:
-                self._on_status("generation failed: no available layer slots")
-                return
-
-            engine = action.engine if action.engine != "auto" else "sfx"
-            duration = self._clamp_duration(action.duration, kind="generated") or action.duration
-            provenance = {"sample_rate": self.session.sample_rate}
-            audio = self._call_engine(
-                engine,
-                action.prompt,
-                duration,
-                intent=action.intent,
-                provider=action.provider,
-                provenance=provenance,
-            )
-
-            if audio is None:
-                self._on_status("generation failed")
-                return
-
-            if not self.is_audio_epoch_current(audio_epoch):
-                self._on_status("generation discarded after kill")
-                return
-
-            assigned = self.place_generation(
-                targets, audio, label="generate", audio_epoch=audio_epoch, prompt=action.prompt,
-                engine=provenance.get("engine", action.engine), model=provenance.get("model", ""),
-                provider=provenance.get("provider", action.provider), volume=action.mix_level,
-            )
-            if assigned is None:
-                self._on_status("destination changed during generation")
-                return
-            self._generated_audio(
-                audio, action.prompt, sample_rate=provenance["sample_rate"],
-                provider=provenance.get("provider", action.provider),
-                engine=provenance.get("engine", engine),
-            )
-
-            self._on_status(f"generated \"{action.prompt}\" → layer {assigned.slot + 1}")
-
-        except Exception as e:
-            logger.warning("generation failed", exc_info=True)
-            self._on_status(redact_text(f"generation failed: {e}"))
-        finally:
-            if self.is_audio_epoch_current(audio_epoch) and self.session.mode == Mode.SUMMON:
-                self.session.mode = Mode.RECORD
+            task = self.jobs.admit(description=action.prompt, provider=action.provider, target=action.target)
+            return self.jobs.start(task, lambda j: self._generate_worker(action, audio_epoch, j),
+                                   message="generating", wait=True)
+        self.render_generation(job, action.engine if action.engine != "auto" else "sfx", action.prompt,
+                               self._clamp_duration(action.duration, kind="generated") or action.duration,
+                               intent=action.intent, provider=action.provider, volume=action.mix_level)
 
     def _handle_regenerate(self, provider: str = "") -> str:
         """re-summon with the most recent generation prompt."""
@@ -1349,16 +1309,6 @@ class ActionRouter:
         except Exception as exc:
             logger.warning("history warning", exc_info=True)
             self._on_status(redact_text(f"history warning: {exc}"))
-
-    def _generated_audio(self, audio, prompt: str, *, sample_rate: int, provider: str, engine: str) -> None:
-        """Hand newly generated audio to the host (the sound library)."""
-        if self._on_generated_audio is None:
-            return
-        try:
-            self._on_generated_audio(audio, prompt, provider or "", engine or "", sample_rate=sample_rate)
-        except Exception as exc:
-            logger.warning("library warning", exc_info=True)
-            self._on_status(redact_text(f"library warning: {exc}"))
 
     def _snapshot_layer_for_generation(self, layer, max_seconds: float = 12.0):
         """Copy a bounded layer window for listening, mix context, and source conditioning."""

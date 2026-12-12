@@ -54,6 +54,7 @@
 
   <!-- hint bar — slim line below header -->
   <div id="hint-bar">
+    <div id="generation-jobs" role="group" aria-label="Generation jobs" aria-live="polite"></div>
     <span id="hint-text">hover over a button for details</span>
   </div>
 
@@ -128,7 +129,6 @@
           <option value="morph">morph</option>
           <option value="continue">continue</option>
           <option value="inpaint">inpaint</option>
-          <option value="lora_mixer">lora</option>
         </select>
       </div>
       <div class="sa3-field">
@@ -429,7 +429,8 @@
     </ul>
 
     <h3>engines</h3>
-    <p>ORAM opens in local mode and routes generation to the configured local audio service when available. API / auto mode can use configured ElevenLabs and Stability AI APIs. Keys stay server-side.</p>
+    <p>ORAM opens in local mode and routes generation to the configured local audio service when available. API / auto mode can use configured ElevenLabs and Stability AI APIs. Prompts and source audio can leave this device and incur charges. Keys stay server-side.</p>
+    <p>Local commands use built-in rules. Other modes may send unrecognized commands to a configured language model. Terminal transcription uses its own speech backend.</p>
     <pre class="env-block">oram credentials set elevenlabs
 oram credentials set stability
 oram credentials status</pre>

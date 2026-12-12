@@ -15,6 +15,7 @@ import logging
 import math
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,7 +30,7 @@ from oram import __version__
 from oram.agent.controller import AgentController
 from oram.audio.engine import MockAudioEngine, UnavailableAudioEngine
 from oram.audio.importer import assign_imported_audio, decode_audio_bytes
-from oram.audio.layer import LayerManager
+from oram.audio.layer import LayerManager, copy_layer
 from oram.audio.transport import marker_frame
 from oram.command.parser import CommandParser
 from oram.command.result import ActionResult, Outcome
@@ -283,6 +284,8 @@ class OramRuntime:
         self._export_dir = export_dir
         self.on_status = on_status
         self.logs: list[str] = []
+        self.log_events = []
+        self._log_lock = threading.Lock()
         self._waveform_cache: OrderedDict[tuple, dict] = OrderedDict()
         self._waveform_lock = threading.Lock()
         # chosen devices by name: PortAudio indices shift when hardware is
@@ -373,8 +376,11 @@ class OramRuntime:
 
     def append_log(self, message: str) -> None:
         message = redact_text(message)
-        self.logs.append(message)
-        del self.logs[:-self.LOG_LIMIT]
+        with self._log_lock:
+            self.logs.append(message)
+            del self.logs[:-self.LOG_LIMIT]
+            self.log_events.append({"id": uuid.uuid4().hex, "message": message})
+            del self.log_events[:-self.LOG_LIMIT]
         if self.on_status is not None:
             self.on_status(message)
 
@@ -545,14 +551,15 @@ class OramRuntime:
             self.append_log(f"recorded layer {layer.slot + 1} ({layer.duration_seconds:.1f}s)")
         self.router.on_record_complete(layer)
 
-    def _store_generated(self, audio, prompt: str, provider: str, engine: str, tags=(), *, sample_rate: int):
+    def _store_generated(self, audio, prompt, provider, engine, tags=(), *, sample_rate, session_id, settings):
         return self.library.store_sound(
             audio,
             sample_rate,
             prompt=prompt,
             provider=provider or "local",
             model=engine or "auto",
-            session_id=self.session.id,
+            session_id=session_id,
+            settings=settings,
             tags=list(tags),
         )
 
@@ -575,6 +582,7 @@ class OramRuntime:
             "sample_rate": self.session.sample_rate,
             "block_size": self.config.block_size,
             "bpm": self.session.bpm,
+            **self.router.jobs.summary(),
             "audio_running": bool(engine.is_running()),
             "input_available": bool(getattr(engine, "has_input", lambda: True)()),
             "recording": engine.is_recording,
@@ -716,7 +724,7 @@ class OramRuntime:
 
     def parse_action(self, text: str) -> dict[str, Any]:
         """Parse command text without changing anything."""
-        return redact_mapping({"status": "ok", "action": self.agent.process_command(text).model_dump()})
+        return redact_mapping({"status": "ok", "action": CommandParser().parse(text).model_dump()})
 
     def _history_result(self, verb: str, label: str | None) -> dict[str, Any]:
         if label is None:
@@ -1131,7 +1139,13 @@ class OramRuntime:
 
     # ── session settings (not undoable: they are UI state, not content) ──
 
+    @_control_change
     def set_input_mode(self, mode: str) -> dict[str, Any]:
+        previous = "listen" if self.session.auto_listen else self.session.input_mode
+        if mode in {"audio", "listen", "prompt"} and mode != previous:
+            if self.engine.is_command_capturing:
+                self.engine.stop_command_capture()
+            self.session.listening = False
         if mode == "listen":
             self.session.input_mode = "prompt"
             self.session.auto_listen = True
@@ -1304,60 +1318,26 @@ class OramRuntime:
         return message.payload()
 
     def generate(
-        self,
-        prompt: str,
-        *,
-        duration: float = 8.0,
-        provider: str = "auto",
-        model: str = "auto",
-        target_layer: int | str | None = "first_empty",
-        tags=(),
-        assign: bool = True,
-        require_layer: bool = False,
+        self, prompt: str, *, duration: float = 8.0, provider: str = "auto", model: str = "auto",
+        target_layer: int | str | None = "first_empty", tags=(), assign: bool = True,
+        require_layer: bool = False, wait: bool = True, request_id: str = "",
     ) -> dict[str, Any]:
-        """Generate from a text prompt, store it in the library, optionally assign it.
-
-        With ``require_layer`` the request is refused up front when no layer
-        is free; otherwise the sound still reaches the library.
-        """
-        audio_epoch = self.router.audio_kill_epoch
+        """All callers use the same admission path, including library-only renders."""
         duration = self.config.validate_duration(duration, kind="generated")
-        engine = model or "auto"
-        wants_layer = assign and target_layer not in (None, "none")
-        targets = self.router.generation_targets(target_layer) if wants_layer else []
-        if wants_layer and not targets:
-            if target_layer != "first_empty":
-                return {"status": "error", "error": "busy", "message": "destination is recording"}
-            if require_layer:
-                return _no_free_layer()
-        provenance: dict[str, Any] = {"sample_rate": self.session.sample_rate}
-        audio = self.router._call_engine(engine, prompt, duration, provider=provider, provenance=provenance)
-        if audio is None:
-            return {"status": "error", "error": "generation_failed", "message": "generation failed: no audio returned"}
-        if not self.router.is_audio_epoch_current(audio_epoch):
-            self.append_log("generation discarded after kill")
-            return {"status": "cancelled", "message": "generation discarded after kill"}
-
-        provider = provenance.get("provider", stable_audio.provider_for_engine(engine, provider))
-        engine = provenance.get("model", engine)
-        record = self._store_generated(audio, prompt, provider, engine, tags, sample_rate=provenance["sample_rate"])
-        assigned = self.router.place_generation(
-            targets, audio, label="generate", audio_epoch=audio_epoch,
-            prompt=prompt, provider=provider, engine=provenance.get("engine", engine), model=engine,
-        )
-        layer_slot = assigned.slot + 1 if assigned is not None else None
-        self.session.mode = Mode.RECORD
-        self.append_log(f"generated {record.id} via {provider}/{engine}")
-        return {
-            "status": "ok",
-            "sound": record.as_dict(),
-            "layer": layer_slot,
-            "message": _placement_message(wants_layer, layer_slot),
-        }
+        target = target_layer if assign else None
+        jobs = self.router.jobs
+        job = jobs.admit(description=prompt, provider=provider, target=target, required=require_layer,
+                         payload=["text", prompt, duration, provider, model, target, tags, require_layer],
+                         key=request_id)
+        reply = jobs.start(job, lambda j: self.router.render_generation(
+            j, model or "auto", prompt, duration, provider=provider, tags=tags,
+        ), message="generation queued", wait=wait)
+        return reply.payload() if isinstance(reply, ActionResult) else reply
 
     def stable_audio_modes(self) -> dict[str, Any]:
         return {
             "modes": [dict(mode) for mode in stable_audio.MODES],
+            "providers": stable_audio.capabilities(self.config.max_generated_seconds),
             "default_model": stable_audio.select_engine(
                 self.engine_registry, "auto", "auto", available=self._available_engines,
             ),
@@ -1374,117 +1354,87 @@ class OramRuntime:
         *,
         plugin_owned: bool = False,
         require_layer: bool = False,
+        wait: bool = True,
+        request_id: str = "",
     ) -> dict[str, Any]:
-        """Render a Stable Audio mode, store every clip, optionally assign the first.
-
-        With ``require_layer`` a request that asks for a layer is refused
-        before the (possibly paid) render when none is free. Raises
-        ValueError when the request names an empty source layer.
-        """
-        audio_epoch = self.router.audio_kill_epoch
-        source_layer = self._stable_audio_source(req)
-        duration = self.config.validate_duration(req.duration, kind="generated")
-        if req.mode == "inpaint" and source_layer is not None:
-            source_duration = float(source_layer.duration_seconds)
-            if source_duration > self.config.max_generated_seconds:
-                return {
-                    "status": "error",
-                    "error": "duration_exceeded",
-                    "message": (
-                        f"Stable Audio inpaint source layer is {source_duration:.1f}s, "
-                        f"over the {float(self.config.max_generated_seconds):.1f}s generated-audio limit"
-                    ),
-                }
-            duration = max(duration, source_duration)
-        if req.mode == "continue" and source_layer is not None and duration <= source_layer.duration_seconds:
-            duration = self.config.validate_duration(source_layer.duration_seconds + req.duration, kind="generated")
-
-        wants_layer = req.assign_layer and not plugin_owned and req.target_layer not in (None, "none")
-        targets = self.router.generation_targets(req.target_layer, source_layer) if wants_layer else []
-        if wants_layer and not targets:
-            if req.target_layer != "first_empty":
-                return {"status": "error", "error": "busy", "message": "destination is recording"}
-            if require_layer:
-                return _no_free_layer()
-
-        source_take = source_layer.take_version if source_layer is not None else None
-        params = stable_audio.engine_params(req, source_layer=source_layer, duration=duration)
-        engine = stable_audio.select_engine(self.engine_registry, req.model, req.provider)
+        engine = stable_audio.select_engine(self.engine_registry, req.model, req.provider, available=self._available_engines)
+        try:
+            stable_audio.validate_controls(req, engine, self.config.max_generated_seconds)
+        except ValueError as exc:
+            return ActionResult.reject(str(exc), "invalid_request").payload()
         provider = stable_audio.provider_for_engine(engine, req.provider)
-        provenance: dict[str, Any] = {"sample_rate": self.session.sample_rate}
-        audio = self.router._call_engine(
-            engine,
-            req.prompt,
-            duration,
-            source_layer,
-            intent=stable_audio.intent_for_mode(req.mode),
-            provider=provider if req.provider != "auto" else "",
-            parameters=params,
-            allow_mock_fallback=False,
-            provenance=provenance,
-        )
-        if audio is None:
-            return {
-                "status": "error",
-                "error": "generation_failed",
-                "message": f"Stable Audio {req.mode} failed or no SA3 engine is available",
-            }
-        if not self.router.is_audio_epoch_current(audio_epoch):
-            self.append_log("stable audio generation discarded after kill")
-            return {"status": "cancelled", "message": "generation discarded after kill"}
+        jobs = self.router.jobs
+        with self.mutate_lock:
+            source = self._stable_audio_source(req)
+            if source is not None:
+                if source.state == LayerState.RECORDING:
+                    return ActionResult.reject("source is recording", "busy").payload()
+                source = copy_layer(source)
+            duration = self.config.validate_duration(req.duration, kind="generated")
+            if req.mode == "inpaint" and source is not None:
+                if source.duration_seconds > self.config.max_generated_seconds:
+                    return ActionResult.reject("inpaint source exceeds generation limit", "duration_exceeded").payload()
+                duration = max(duration, source.duration_seconds)
+            if req.mode == "continue" and source is not None and duration <= source.duration_seconds:
+                duration = self.config.validate_duration(source.duration_seconds + req.duration, kind="generated")
+                if duration <= source.duration_seconds:
+                    return ActionResult.reject("no room to extend this source", "duration_exceeded").payload()
+            params = stable_audio.engine_params(req, source_layer=source, duration=duration)
+            if req.mode == "inpaint" and (not params["inpaint_ranges"] or any(
+                not 0 <= v["start"] < v["end"] <= (source.duration_seconds + 0.00005 if source else self.config.max_generated_seconds)
+                for v in params["inpaint_ranges"]
+            )):
+                return ActionResult.reject("select a valid inpaint region inside the source", "invalid_request").payload()
+            target = req.target_layer if req.assign_layer and not plugin_owned else None
+            if target == "source" and source is None:
+                return ActionResult.reject("no source layer to replace", "invalid_request").payload()
+            job = jobs.admit(description=req.prompt, provider=provider, target=target, source=source,
+                             required=require_layer, payload=["stable", req.model_dump(), plugin_owned, require_layer],
+                             key=request_id)
 
-        provider = provenance.get("provider", provider)
-        engine = provenance.get("model", engine)
-        tags = stable_audio.library_tags(req)
-        records = [
-            self._store_generated(clip, req.prompt, provider, engine, tags, sample_rate=provenance["sample_rate"])
-            for clip in (audio, *provenance.get("variations", []))
-        ]
-        assigned = self.router.place_generation(
-            targets, audio, label=f"stable audio {req.mode}", audio_epoch=audio_epoch,
-            prompt=req.prompt, provider=provider, parent=source_layer,
-            engine=provenance.get("engine", engine), model=engine, source_take=source_take,
-        )
-        layer_slot = assigned.slot + 1 if assigned is not None else None
-        self.session.mode = Mode.RECORD
-        self.append_log(f"stable audio {req.mode}: {records[0].id} → layer {layer_slot or '-'} via {provider}/{engine}")
-        return {
-            "status": "ok" if len(records) == req.variation_count else "partial",
-            "sounds": [record.as_dict() for record in records],
-            "requested": req.variation_count,
-            "returned": len(records),
-            "sound": records[0].as_dict(),
-            "layer": layer_slot,
-            "message": _placement_message(wants_layer, layer_slot),
-            "mode": req.mode,
-            "engine": engine,
-        }
+        render_source = source
+
+        def prepare_input(job):
+            # Decode a caller-owned file once, outside the control lock but
+            # within the admission limit. It may disappear after the receipt.
+            from types import SimpleNamespace
+
+            from oram.audio.importer import MAX_UPLOAD_BYTES
+
+            nonlocal render_source, duration
+            path = Path(params.pop("init_audio_path")).expanduser()
+            if not path.is_file():
+                raise ValueError("audio file not found")
+            with path.open("rb") as file:
+                data = file.read(MAX_UPLOAD_BYTES + 1)
+            audio, rate = decode_audio_bytes(data, target_sample_rate=job.rate)
+            audio.flags.writeable = False
+            render_source = SimpleNamespace(id=job.id, buffer=audio, sample_rate=rate)
+            length = len(audio) / rate
+            if req.mode == "inpaint":
+                if any(item["end"] > length + 0.00005 for item in params["inpaint_ranges"]):
+                    raise ValueError("inpaint range outside the source")
+                duration = max(duration, length)
+            if req.mode == "continue" and duration <= length:
+                duration += length
+            if duration > min(380, self.config.max_generated_seconds):
+                raise ValueError("source and requested duration exceed the generation limit")
+
+        reply = jobs.start(job, lambda j: self.router.render_generation(
+            j, engine, req.prompt, duration, source=render_source, parent=source, intent=stable_audio.intent_for_mode(req.mode),
+            provider=provider, params=params, tags=stable_audio.library_tags(req), label=f"stable audio {req.mode}",
+        ), message=f"Stable Audio {req.mode} queued", wait=wait, prepare=prepare_input if req.init_audio_path else None)
+        return reply.payload() if isinstance(reply, ActionResult) else reply
 
     def _stable_audio_source(self, req: stable_audio.StableAudioRenderRequest):
         if req.init_audio_path:
             return None
         if req.mode in {"generate", "lora_mixer"} and req.source_layer is None:
             return None
-        layer = self.layers.get_layer(req.source_layer or "selected")
+        layer = self.layers.get_layer(req.source_layer if req.source_layer is not None else "selected")
         if layer.is_empty:
             raise ValueError(f"source layer {layer.slot + 1} is empty")
         return layer
-
-
-def _no_free_layer() -> dict[str, Any]:
-    return {
-        "status": "error",
-        "error": "no_empty_layer",
-        "message": "all layers are full; clear a layer first",
-    }
-
-
-def _placement_message(wanted_layer: bool, layer_slot: int | None) -> str:
-    if layer_slot is not None:
-        return f"placed on layer {layer_slot}"
-    if wanted_layer:
-        return "saved to the library; no layer was free"
-    return "saved to the library"
 
 
 def _query_devices() -> list:

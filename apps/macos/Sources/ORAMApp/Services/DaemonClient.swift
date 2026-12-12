@@ -3,18 +3,29 @@ import Foundation
 @MainActor
 final class DaemonClient {
     private let session: URLSession
-    nonisolated(unsafe) private(set) var metadata: DaemonMetadata?
+    private(set) var metadata: DaemonMetadata?
 
-    init(session: URLSession = .shared) {
+    private let discoveryFile: URL
+
+    init(session: URLSession = .shared, discoveryFile: URL = DaemonClient.metadataURL) {
         self.session = session
+        self.discoveryFile = discoveryFile
     }
 
     var isConfigured: Bool {
         metadata != nil
     }
 
-    nonisolated func loadMetadata() throws -> DaemonMetadata {
-        let data = try Data(contentsOf: Self.metadataURL)
+    private(set) var connection = 0
+
+    func invalidate() {
+        connection &+= 1
+        metadata = nil
+    }
+
+    func loadMetadata() throws -> DaemonMetadata {
+        invalidate()
+        let data = try Data(contentsOf: discoveryFile)
         let decoded = try JSONDecoder().decode(DaemonMetadata.self, from: data)
         metadata = decoded
         return decoded
@@ -103,7 +114,7 @@ final class DaemonClient {
     func rescanDevices() async throws -> DevicesResponse {
         var request = try request(path: "/devices/rescan", method: "POST")
         request.httpBody = try JSONEncoder().encode(EmptyPayload())
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         return try JSONDecoder().decode(DevicesResponse.self, from: data)
     }
@@ -126,11 +137,15 @@ final class DaemonClient {
     }
 
     func generate(_ payload: GeneratePayload) async throws -> GenerateResponse {
-        try await post("/generate", payload: payload)
+        try await post("/generate?wait=false", payload: payload)
     }
 
     func stableAudioRender(_ payload: StableAudioRenderPayload) async throws -> GenerateResponse {
-        try await post("/stable-audio/render", payload: payload)
+        try await post("/stable-audio/render?wait=false", payload: payload)
+    }
+
+    func cancelGeneration(_ id: String) async throws {
+        try await action("/jobs/\(id)/cancel", payload: [String: String]())
     }
 
     func recordStart() async throws {
@@ -245,7 +260,7 @@ final class DaemonClient {
     private func get<T: Decodable>(_ path: String) async throws -> T {
         var request = try request(path: path, method: "GET")
         request.httpBody = nil
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -255,7 +270,7 @@ final class DaemonClient {
     private func action<Payload: Encodable>(_ path: String, payload: Payload) async throws -> ActionResult {
         var request = try request(path: path, method: "POST")
         request.httpBody = try JSONEncoder().encode(payload)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         let result = (try? JSONDecoder().decode(ActionResult.self, from: data)) ?? ActionResult(status: nil, message: nil)
         if result.status == "error" {
@@ -267,7 +282,7 @@ final class DaemonClient {
     private func post<T: Decodable, Payload: Encodable>(_ path: String, payload: Payload) async throws -> T {
         var request = try request(path: path, method: "POST")
         request.httpBody = try JSONEncoder().encode(payload)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         if data.isEmpty {
             guard let result = EmptyResponse() as? T else {
@@ -276,6 +291,13 @@ final class DaemonClient {
             return result
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let expected = connection
+        let result = try await session.data(for: request)
+        guard expected == connection else { throw CancellationError() }
+        return result
     }
 
     private func request(path: String, method: String) throws -> URLRequest {
@@ -287,6 +309,9 @@ final class DaemonClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if method == "POST" {
+            request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token = metadata.auth?.token, metadata.auth?.enabled == true {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

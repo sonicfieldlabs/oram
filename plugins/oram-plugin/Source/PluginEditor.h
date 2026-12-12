@@ -23,6 +23,7 @@ private:
     void timerCallback() override;
     void configureSlider (juce::Slider& slider);
     void refreshLayerLabels();
+    juce::TooltipWindow tooltips { this, 500 };
 
     OramAudioProcessor& audioProcessor;
 
@@ -35,8 +36,9 @@ private:
     juce::TextButton clearButton { "Clear" };
     juce::TextButton resetButton { "Reset" };
     juce::TextButton reversePlaybackButton { "Reverse Play" };
-    juce::TextButton fadeInButton { "Fade In" };
-    juce::TextButton fadeOutButton { "Fade Out" };
+    juce::Slider fadeInSlider, fadeOutSlider;
+    juce::Label fadeInLabel, fadeOutLabel;
+    juce::TextButton cancelPlacement { "Cancel placement" };
     juce::TextButton generateButton { "Generate" };
     juce::TextButton commandButton { "Run" };
     juce::TextEditor promptEditor;

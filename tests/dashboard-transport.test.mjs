@@ -88,7 +88,7 @@ for (const mode of ['local', 'api']) {
     byId('cmd-input').value = 'stop motion rain';
     byId('btn-submit-command').emit('click', {});
     assert.equal(actions.length, 1);
-    assert.equal(actions[0].url, mode === 'local' ? '/api/stable-audio/render' : '/api/generate/text');
+    assert.equal(actions[0].url, mode === 'local' ? '/api/stable-audio/render?wait=false' : '/api/generate/text?wait=false');
     assert.equal(actions[0].body.prompt, 'stop motion rain');
     assert.equal(actions[0].body.provider, mode === 'local' ? 'local' : 'auto');
   });
@@ -181,4 +181,20 @@ test('a slow master save disables restart and reports the published path once', 
   assert.equal(button.disabled, false);
   const log = byId('log-lines').children.map(line => line.children[2].textContent);
   assert.equal(log.filter(text => text.includes('/mix/late.wav')).length, 1);
+});
+
+test('generation jobs show source and destination, cancel by id and keep distinct log events', () => {
+  const { actions, socket, byId } = dashboard('local');
+  const message = 'same prefix '.repeat(10);
+  const data = JSON.stringify({
+    jobs: [{ job_id: 'abc', source: 2, target: 3, state: 'rendering' }],
+    log_events: [{ id: 'a', message }, { id: 'b', message }],
+  });
+  socket.onmessage({ data });
+  socket.onmessage({ data });
+  const button = byId('generation-jobs').children[0];
+  assert.match(button.textContent, /from L2 → L3/);
+  button.emit('click', {});
+  assert.equal(actions[0].url, '/api/jobs/abc/cancel');
+  assert.equal(byId('log-lines').children.filter(line => line.children[2].textContent === message).length, 2);
 });

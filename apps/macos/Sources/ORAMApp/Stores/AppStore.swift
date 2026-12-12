@@ -75,11 +75,18 @@ final class AppStore: ObservableObject {
     @Published var isGenerating = false
 
     let meters = LiveMeters()
-    let client = DaemonClient()
+    let client: DaemonClient
+
+    init(client: DaemonClient? = nil) {
+        self.client = client ?? DaemonClient()
+    }
+
     private let daemonManager = DaemonManager()
     private var retryTask: Task<Void, Never>?
     private var wsTask: URLSessionWebSocketTask?
-    private var wsRetryTask: Task<Void, Never>?
+    private var retryDelay: UInt64 = 1
+    private var libraryRevision = 0
+    private var loadingLibrary = false
     private var lastFrameAt: Date?
     private var stateStructure: Data?
     private var waveformCacheKeys: [Int: String] = [:]
@@ -122,23 +129,39 @@ final class AppStore: ObservableObject {
     /// Full reload: at launch and when reconnecting. Actions use the targeted
     /// refreshes below instead.
     func refreshAll() async {
+        guard !isShuttingDown else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        lastFrameAt = nil
+        libraryRevision &+= 1
+        waveformCacheKeys.removeAll()
+        waveforms.removeAll()
+        let discovery = Result { try client.loadMetadata() }
+        let expected = client.connection
         do {
-            _ = try client.loadMetadata()
+            _ = try discovery.get()
             health = try await client.health()
             let nextState = try await client.state()
+            guard expected == client.connection, !isShuttingDown else { return }
             apply(state: nextState)
-            if wsTask == nil { connectWebSocket() }
-            if let next = try? await client.providers() { providers = next.engines }
-            if let next = try? await client.devices() { devices = next }
-            if let next = try? await client.credentialStatus() { credentials = next }
-            await refreshLibrary()
-            await refreshSessions()
-            await refreshWaveforms(for: nextState)
             connectionStatus = "connected"
             errorMessage = nil
-            retryTask?.cancel()
-            retryTask = nil
+            connectWebSocket()
+            if let next = try? await client.providers() { providers = next.engines }
+            guard expected == client.connection else { return }
+            if let next = try? await client.devices() { devices = next }
+            guard expected == client.connection else { return }
+            if let next = try? await client.credentialStatus() { credentials = next }
+            guard expected == client.connection else { return }
+            await refreshLibrary()
+            guard expected == client.connection else { return }
+            await refreshSessions()
+            guard expected == client.connection, let state else { return }
+            await refreshWaveforms(for: state)
         } catch {
+            guard expected == client.connection, !isShuttingDown else { return }
             if daemonManager.launchedDaemonIsRunning && health == nil {
                 // still installing or starting up: not an error yet
                 connectionStatus = DaemonManager.startingStatus
@@ -147,13 +170,27 @@ final class AppStore: ObservableObject {
                 connectionStatus = "offline"
                 errorMessage = error.localizedDescription
             }
-            // Auto-reconnect after 5 seconds on failure
-            retryTask?.cancel()
-            retryTask = Task {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard !Task.isCancelled else { return }
-                await self.refreshAll()
-            }
+            scheduleReconnect()
+        }
+    }
+
+    private func scheduleReconnect() {
+        client.invalidate()
+        for task in liveVolumeTasks.values { task.cancel() }
+        liveVolumeTasks.removeAll()
+        pendingVolume.removeAll()
+        volumeGestures.removeAll()
+        state = nil
+        libraryRevision &+= 1
+        lastFrameAt = nil
+        retryTask?.cancel()
+        let delay = retryDelay
+        retryDelay = min(delay * 2, 16)
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.retryTask = nil
+            await self.refreshAll()
         }
     }
 
@@ -164,7 +201,10 @@ final class AppStore: ObservableObject {
         if let lastFrameAt, Date().timeIntervalSince(lastFrameAt) < Self.frameTimeout {
             return
         }
-        if let next = try? await client.state() {
+        let last = lastFrameAt
+        guard retryTask == nil, client.isConfigured else { return }
+        if let next = try? await client.state(), lastFrameAt == last {
+            updateLibraryIfNeeded(next)
             apply(state: next)
             await refreshWaveforms(for: next)
         }
@@ -172,21 +212,30 @@ final class AppStore: ObservableObject {
 
     /// Reload the first page of the library (keeps the current search).
     func refreshLibrary() async {
-        guard let page = try? await client.sounds(offset: 0, limit: Self.libraryPageSize, query: soundsQuery) else {
-            return
-        }
+        libraryRevision &+= 1
+        let current = libraryRevision
+        let query = soundsQuery
+        loadingLibrary = true
+        defer { if current == libraryRevision { loadingLibrary = false } }
+        guard let page = try? await client.sounds(offset: 0, limit: Self.libraryPageSize, query: query),
+              current == libraryRevision, query == soundsQuery else { return }
         sounds = page.sounds
         soundsTotal = page.total ?? page.sounds.count
     }
 
     func loadMoreSounds() async {
-        guard hasMoreSounds else { return }
+        guard hasMoreSounds, !loadingLibrary else { return }
+        let current = libraryRevision
+        let offset = sounds.count
+        let query = soundsQuery
         do {
-            let page = try await client.sounds(offset: sounds.count, limit: Self.libraryPageSize, query: soundsQuery)
+            let page = try await client.sounds(offset: offset, limit: Self.libraryPageSize, query: query)
+            guard current == libraryRevision, query == soundsQuery, offset == sounds.count else { return }
             let known = Set(sounds.map(\.id))
             sounds.append(contentsOf: page.sounds.filter { !known.contains($0.id) })
             soundsTotal = page.total ?? sounds.count
         } catch {
+            guard current == libraryRevision else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -251,7 +300,6 @@ final class AppStore: ObservableObject {
             errorMessage = nil
             handleGenerated(response)
             await refreshStateIfStale()
-            await refreshLibrary()
             return response.status == "ok"
         } catch {
             errorMessage = error.localizedDescription
@@ -269,7 +317,6 @@ final class AppStore: ObservableObject {
             errorMessage = nil
             handleGenerated(response)
             await refreshStateIfStale()
-            await refreshLibrary()
             return response.status == "ok"
         } catch {
             errorMessage = error.localizedDescription
@@ -287,7 +334,7 @@ final class AppStore: ObservableObject {
     }
 
     func generateFromLayer(_ target: Int, engine: String = "auto") async {
-        await perform(library: true) { try await client.generateFromLayer(target, engine: engine) }
+        await perform { try await client.generateFromLayer(target, engine: engine) }
     }
 
     // ── transport and commands ──
@@ -308,7 +355,7 @@ final class AppStore: ObservableObject {
     @discardableResult
     func sendCommand(_ text: String, provider: String = "", model: String = "auto") async -> Bool {
         // a typed command can generate (library) or save a session
-        await perform(library: true, sessions: true) { try await client.sendCommand(text, provider: provider, model: model) }
+        await perform(sessions: true) { try await client.sendCommand(text, provider: provider, model: model) }
     }
 
     func undo() async {
@@ -402,8 +449,7 @@ final class AppStore: ObservableObject {
         deviceWatcher = nil
         retryTask?.cancel()
         retryTask = nil
-        wsRetryTask?.cancel()
-        wsRetryTask = nil
+        libraryRevision &+= 1
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
         // stop the daemon this app launched so loops and the microphone stop
@@ -567,8 +613,7 @@ final class AppStore: ObservableObject {
             components.queryItems = [URLQueryItem(name: "token", value: token)]
         }
         guard let url = components.url else { return }
-        let session = URLSession(configuration: .default)
-        let task = session.webSocketTask(with: url)
+        let task = URLSession.shared.webSocketTask(with: url)
         wsTask = task
         task.resume()
         receiveWSMessage(task)
@@ -597,14 +642,8 @@ final class AppStore: ObservableObject {
                 guard let self, !self.isShuttingDown, self.wsTask === task else { return }
                 if failed {
                     self.wsTask = nil
-                    self.lastFrameAt = nil
-                    // Reconnect after delay
-                    self.wsRetryTask?.cancel()
-                    self.wsRetryTask = Task {
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        guard !Task.isCancelled else { return }
-                        self.connectWebSocket()
-                    }
+                    self.connectionStatus = "reconnecting"
+                    self.scheduleReconnect()
                     return
                 }
                 // keep receiving while this frame's waveforms load
@@ -616,16 +655,30 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func cancelGeneration(_ id: String) async {
+        await perform { try await client.cancelGeneration(id) }
+    }
+
+    private func updateLibraryIfNeeded(_ next: EngineState) {
+        guard let old = state?.generationRevision, next.generationRevision != old else { return }
+        Task { await self.refreshLibrary() }
+    }
+
     private func receive(_ frame: StateFrame) {
+        retryDelay = 1
         lastFrameAt = Date()
         meters.update(from: frame.state)
         guard frame.structure != stateStructure else { return }
         stateStructure = frame.structure
+        updateLibraryIfNeeded(frame.state)
         state = frame.state
         Task { await self.refreshWaveforms(for: frame.state) }
     }
 
-    private func refreshWaveforms(for state: EngineState) async {
+    func refreshWaveforms(for state: EngineState) async {
+        let connection = client.connection
+        guard self.state?.layers.map(\.waveformRevision) == state.layers.map(\.waveformRevision),
+              self.state?.layers.map(\.id) == state.layers.map(\.id) else { return }
         let activeSlots = Set(state.layers.filter { $0.state != "empty" }.map(\.slot))
         for slot in Array(waveforms.keys) where !activeSlots.contains(slot) {
             waveforms.removeValue(forKey: slot)
@@ -634,19 +687,22 @@ final class AppStore: ObservableObject {
 
         for layer in state.layers where layer.state != "empty" {
             let revision = layer.waveformRevision ?? 0
-            let key = "\(layer.id):\(revision):512"
+            guard connection == client.connection else { return }
+            let key = "\(connection):\(layer.slot):\(layer.id):\(revision):512"
             if waveformCacheKeys[layer.slot] == key || waveformFetches.contains(key) {
                 continue
             }
             waveformFetches.insert(key)
             do {
                 let waveform = try await client.waveform(target: layer.slot, points: 512)
-                if waveform.revision == revision {
+                if connection == client.connection, waveform.revision == revision,
+                   let latest = self.state?.layers.first(where: { $0.slot == layer.slot }),
+                   latest.id == layer.id, latest.state != "empty", latest.waveformRevision == layer.waveformRevision {
                     waveforms[layer.slot] = waveform
                     waveformCacheKeys[layer.slot] = key
                 }
             } catch {
-                errorMessage = error.localizedDescription
+                if connection == client.connection { errorMessage = error.localizedDescription }
             }
             waveformFetches.remove(key)
         }

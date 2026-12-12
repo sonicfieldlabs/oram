@@ -31,7 +31,6 @@ struct ContentView: View {
     @State private var stableLocalProvider = "stable_audio_mlx"
     @State private var stableLocalModel = "medium-mlx"
     @State private var stableServiceURL = "http://127.0.0.1:8765"
-    @State private var stableDecoder = "same-s"
     @State private var stableChunkedDecode = true
     @State private var stableSeed = ""
     @State private var stableNegativePrompt = "voice, speech, vocals"
@@ -305,6 +304,18 @@ struct ContentView: View {
 
     private var hintBar: some View {
         HStack {
+            ForEach((store.state?.jobs ?? []).filter { !$0.terminal }) { job in
+                let source = job.source.map { "L\($0) → " } ?? ""
+                let target = job.detached == true ? "library" : job.target.map { "L\($0)" } ?? "library"
+                let phase = job.state == "rendering" && !job.providerState.isEmpty ? job.providerState : job.state
+                Button("\(source)\(target) · \(phase) ×") {
+                    Task { await store.cancelGeneration(job.id) }
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel generation \(source)\(target)")
+                .help("\(job.message) · Cancel placement. The provider may keep running.")
+            }
             Text(hint)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(hint == "hover over a button for details" ? DashboardTheme.dim(lightTheme) : DashboardTheme.accent(lightTheme))
@@ -764,8 +775,7 @@ struct ContentView: View {
                         ("generate", "Generate"),
                         ("morph", "Morph"),
                         ("continue", "Continue"),
-                        ("inpaint", "Inpaint"),
-                        ("lora_mixer", "LoRA")
+                        ("inpaint", "Inpaint")
                     ],
                     theme: lightTheme
                 )
@@ -790,29 +800,31 @@ struct ContentView: View {
                     ],
                     theme: lightTheme
                 )
-                StringSettingMenu(
-                    title: "decoder",
-                    selection: $stableDecoder,
-                    values: [
-                        ("same-s", "same-s"),
-                        ("same-l", "same-l")
-                    ],
-                    theme: lightTheme
-                )
-                Toggle("chunked", isOn: $stableChunkedDecode)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(DashboardTheme.secondary(lightTheme))
-                    .frame(height: 30)
+                .disabled(stableLocalProvider == "mock")
+                if stableLocalProvider == "stable_audio_python" {
+                    Toggle("chunked", isOn: $stableChunkedDecode)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(DashboardTheme.secondary(lightTheme))
+                        .frame(height: 30)
+                }
             }
 
             HStack(alignment: .bottom, spacing: 10) {
                 NumericSettingField(title: "duration", value: $stableDuration, suffix: "s", theme: lightTheme)
-                IntSettingField(title: "steps", value: $stableSteps, theme: lightTheme)
-                NumericSettingField(title: "cfg", value: $stableCfgScale, suffix: "", theme: lightTheme)
-                NumericSettingField(title: "noise", value: $stableNoiseDepth, suffix: "", theme: lightTheme)
+                if stableLocalProvider != "mock" {
+                    IntSettingField(title: "steps", value: $stableSteps, theme: lightTheme)
+                    NumericSettingField(title: "cfg", value: $stableCfgScale, suffix: "", theme: lightTheme)
+                }
+                if stableMode == "morph" && stableLocalProvider != "mock" {
+                    NumericSettingField(title: "noise", value: $stableNoiseDepth, suffix: "", theme: lightTheme)
+                }
                 TextSettingField(title: "seed", value: $stableSeed, placeholder: "-1", theme: lightTheme)
-                TextSettingField(title: "negative", value: $stableNegativePrompt, placeholder: "voice, speech", theme: lightTheme)
+                if stableLocalProvider == "mock" {
+                    Text("Mock · test tone").font(.caption)
+                } else {
+                    TextSettingField(title: "negative", value: $stableNegativePrompt, placeholder: "voice, speech", theme: lightTheme)
+                }
             }
 
             HStack(alignment: .bottom, spacing: 10) {
@@ -855,11 +867,11 @@ struct ContentView: View {
             duration: stableDuration,
             provider: "local",
             model: "stable-audio-3-local",
-            decoder: stableDecoder,
+            decoder: "auto",
             localProvider: stableLocalProvider,
             localModel: stableLocalModel,
             serviceURL: stableServiceURL,
-            chunkedDecode: stableChunkedDecode,
+            chunkedDecode: stableLocalProvider == "stable_audio_python" ? stableChunkedDecode : nil,
             sourceLayer: sourceLayer,
             targetLayer: "first_empty",
             assignLayer: true,
@@ -868,7 +880,7 @@ struct ContentView: View {
             seed: Int(stableSeed.trimmingCharacters(in: .whitespacesAndNewlines)),
             steps: stableSteps,
             cfgScale: stableCfgScale,
-            noiseDepth: mode == "generate" ? nil : stableNoiseDepth,
+            noiseDepth: mode == "morph" ? stableNoiseDepth : nil,
             inpaintStart: nil,
             inpaintEnd: nil,
             variationCount: 1,

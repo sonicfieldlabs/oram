@@ -24,6 +24,7 @@ from oram.audio.importer import MAX_UPLOAD_BYTES
 from oram.config import OramConfig, load_dotenv
 from oram.service import OramRuntime
 from oram.service.frames import FrameGate
+from oram.service.job_api import install_jobs
 from oram.service.stable_audio import StableAudioRenderRequest
 from oram_daemon.metadata import (
     DaemonAlreadyRunningError,
@@ -380,7 +381,7 @@ class LocalOramService(OramRuntime):
 
 def _ok_or_400(payload: dict[str, Any]):
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=409 if payload.get("error") == "busy" else 400)
+        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else 400)
     return payload
 
 
@@ -399,6 +400,7 @@ def create_app(
     app = FastAPI(title="ORAM Local Daemon", lifespan=lifespan)
     app.state.service = service
     app.state.request_shutdown = None
+    install_jobs(app, lambda: service)
     app.add_middleware(BearerAuthMiddleware, token=auth_token)
 
     @app.get("/health")
@@ -455,18 +457,18 @@ def create_app(
         return service.parse_action(req.text)
 
     @app.post("/generate")
-    async def generate(req: GenerateRequest):
+    async def generate(req: GenerateRequest, wait: bool = True):
         return await asyncio.to_thread(
             service.generate, req.prompt, duration=req.duration, provider=req.provider,
-            model=req.model, target_layer=req.target_layer, tags=req.tags,
+            model=req.model, target_layer=req.target_layer, tags=req.tags, wait=wait,
         )
 
     @app.post("/plugin/generate")
-    async def plugin_generate(req: PluginGenerateRequest):
+    async def plugin_generate(req: PluginGenerateRequest, wait: bool = True):
         # the plug-in owns the audio: store it, never assign a daemon layer
         return await asyncio.to_thread(
             service.generate, req.prompt, duration=req.duration, provider=req.provider,
-            model=req.model, tags=req.tags, assign=False,
+            model=req.model, tags=req.tags, assign=False, wait=wait,
         )
 
     @app.get("/stable-audio/modes")
@@ -474,9 +476,9 @@ def create_app(
         return service.stable_audio_modes()
 
     @app.post("/stable-audio/render")
-    async def stable_audio_render(req: StableAudioRenderRequest):
+    async def stable_audio_render(req: StableAudioRenderRequest, wait: bool = True):
         try:
-            payload = await asyncio.to_thread(service.stable_audio_render, req)
+            payload = await asyncio.to_thread(service.stable_audio_render, req, wait=wait)
         except ValueError:
             logger.warning("invalid Stable Audio daemon request", exc_info=True)
             return JSONResponse(
@@ -487,9 +489,9 @@ def create_app(
         return JSONResponse(payload, status_code=status)
 
     @app.post("/plugin/stable-audio/render")
-    async def plugin_stable_audio_render(req: StableAudioRenderRequest):
+    async def plugin_stable_audio_render(req: StableAudioRenderRequest, wait: bool = True):
         try:
-            payload = await asyncio.to_thread(service.stable_audio_render, req, plugin_owned=True)
+            payload = await asyncio.to_thread(service.stable_audio_render, req, plugin_owned=True, wait=wait)
         except ValueError:
             logger.warning("invalid plug-in Stable Audio request", exc_info=True)
             return JSONResponse(
@@ -727,6 +729,15 @@ def create_app(
                 return
 
         await ws.accept()
+
+        async def wait_for_disconnect():
+            # A quiet socket can otherwise survive until the next heartbeat,
+            # keeping the old daemon alive during replacement.
+            while True:
+                if (await ws.receive())["type"] == "websocket.disconnect":
+                    return
+
+        disconnected = asyncio.create_task(wait_for_disconnect())
         gate = FrameGate()
         try:
             while True:
@@ -734,11 +745,15 @@ def create_app(
                 # unchanged frames are skipped, apart from a periodic heartbeat
                 if gate.should_send(frame):
                     await ws.send_text(frame)
-                await asyncio.sleep(1 / 12)
-        except WebSocketDisconnect:
+                await asyncio.wait((disconnected,), timeout=1 / 12)
+                if disconnected.done():
+                    disconnected.result()
+                    return
+        except (WebSocketDisconnect, RuntimeError):
             return
-        except RuntimeError:
-            return
+        finally:
+            disconnected.cancel()
+            await asyncio.gather(disconnected, return_exceptions=True)
 
     return app
 

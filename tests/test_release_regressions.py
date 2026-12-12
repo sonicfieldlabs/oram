@@ -790,3 +790,312 @@ def test_upload_body_cannot_replace_a_later_take(http_client, runtime, monkeypat
     assert response.status_code == 409
     assert response.json()["error"] == "busy"
     np.testing.assert_array_equal(layer.buffer, ramp(256))
+
+
+def _finish(runtime, receipt):
+    job = runtime.router.jobs.jobs[receipt["job_id"]]
+    assert job.done.wait(5)
+    return runtime.router.jobs.lookup(job.id)
+
+
+def test_command_and_api_share_admission_and_provider_limits(runtime, monkeypatch):
+    from threading import Event
+
+    gate, entered = Event(), Barrier(5, timeout=5)
+    runtime.router.generator = Mock()
+
+    def render(*args, **kwargs):
+        entered.wait()
+        assert gate.wait(5)
+        return ramp()
+
+    monkeypatch.setattr(runtime.router, "_call_engine", render)
+    try:
+        first = runtime.command("summon plucks", provider="local")
+        second = runtime.generate("wind", provider="local", wait=False)
+        assert runtime.generate("full", provider="local", wait=False)["error"] == "busy"
+        jobs = [first, second, runtime.generate("a", assign=False, wait=False),
+                runtime.generate("b", assign=False, wait=False)]
+        entered.wait()
+        assert runtime.generate("c", assign=False)["error"] == "busy"
+        assert runtime.command("summon more")["error"] == "busy"
+        assert (first["target"], second["target"]) == (1, 2)
+        assert runtime.state()["generation_busy"]
+    finally:
+        gate.set()
+    results = [_finish(runtime, reply) for reply in jobs]
+    assert [r["state"] for r in results] == ["placed", "placed", "saved_only", "saved_only"]
+    assert len(runtime.history) == 2 and len(runtime.library.list_sounds()) == 4
+
+
+@pytest.mark.parametrize("interrupt", ["reset", "recall", "silence", "capture"])
+def test_delayed_command_keeps_asset_without_stale_placement(runtime, capture, monkeypatch, interrupt):
+    from threading import Event
+
+    ready, gate = Event(), Event()
+    runtime.router.generator = Mock()
+    original = runtime.session.id
+    if interrupt == "recall":
+        runtime.command("save session")
+        original = runtime.session.id
+
+    def render(*args, **kwargs):
+        ready.set()
+        assert gate.wait(5)
+        return -ramp()
+
+    monkeypatch.setattr(runtime.router, "_call_engine", render)
+    reply = runtime.command("summon texture")
+    assert ready.wait(5)
+    try:
+        if interrupt == "reset":
+            runtime.reset()
+        elif interrupt == "recall":
+            assert runtime.open_session()["status"] == "ok"
+        elif interrupt == "capture":
+            runtime.record_start(1)
+            capture(ramp())
+            runtime.record_stop()
+            for layer in runtime.layers.layers[1:]:
+                runtime.layers.assign_recording(layer, ramp())
+        else:
+            runtime.command("silence")
+        revision = runtime.session.edit_revision
+    finally:
+        gate.set()
+    result = _finish(runtime, reply)
+    assert result["state"] == "saved_only" and result["layer"] is None
+    assert result["sound"]["session_id"] == original and runtime.session.edit_revision == revision
+    assert len(runtime.library.list_sounds()) == 1 and not runtime.router.jobs.owners
+
+
+def test_http_job_reconnect_dedup_and_running_discard(http_client, runtime, monkeypatch):
+    from threading import Event
+
+    ready, gate = Event(), Event()
+    client, prefix = http_client
+    path = ("/api/generate/text" if prefix else "/generate") + "?wait=false"
+
+    def render(*args, **kwargs):
+        ready.set()
+        assert gate.wait(5)
+        return ramp()
+
+    spy = Mock(side_effect=render)
+    monkeypatch.setattr(runtime.router, "_call_engine", spy)
+    headers = {"Idempotency-Key": "performance-1"}
+    try:
+        initial = client.post(path, json={"prompt": "p"}, headers=headers).json()
+        assert ready.wait(5) and initial["outcome"] == "queued"
+        assert initial["state"] == "queued" and initial["description"] == "p"
+        lookup = prefix + "/jobs/" + initial["job_id"]
+        assert client.get(lookup).json()["state"] == "rendering"
+        assert client.post(path, json={"prompt": "p"}, headers=headers).json()["job_id"] == initial["job_id"]
+        assert client.post(path, json={"prompt": "x"}, headers=headers).json()["error"] == "conflict"
+        result = client.post(lookup + "/cancel").json()
+        assert result["state"] == "discarded" and result["worker_active"]
+        assert not runtime.router.jobs.owners
+    finally:
+        gate.set()
+    assert client.get(lookup).json()["state"] == "discarded"
+    assert client.get(prefix + "/jobs/none").status_code == 404
+    assert spy.call_count == 1 and not runtime.library.list_sounds() and not runtime.history.can_undo
+
+
+def test_deadline_releases_target_without_resubmitting(runtime, monkeypatch):
+    from threading import Event
+
+    gate = Event()
+    monkeypatch.setattr(runtime.router.jobs, "TIMEOUT", 0.1)
+    render = Mock(side_effect=lambda *a, **kw: gate.wait(3) and ramp())
+    monkeypatch.setattr(runtime.router, "_call_engine", render)
+    try:
+        reply = runtime.generate("rain", request_id="unique")
+        assert reply["state"] == "timed_out" and not runtime.router.jobs.owners
+        assert runtime.generate("rain", request_id="unique")["job_id"] == reply["job_id"]
+        assert render.call_count == 1
+    finally:
+        gate.set()
+
+
+@pytest.mark.parametrize("method", ["post_json", "async_post_json", "post_multipart"])
+def test_elevenlabs_ambiguous_timeout_never_replays(monkeypatch, method):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from oram.gateway.client import ElevenLabsHTTPClient
+
+    asynchronous = method.startswith("async")
+    spy = (AsyncMock if asynchronous else Mock)(side_effect=httpx.ReadTimeout("unknown outcome"))
+    monkeypatch.setattr(httpx.AsyncClient if asynchronous else httpx, "post", spy)
+    with pytest.raises(httpx.ReadTimeout):
+        reply = getattr(ElevenLabsHTTPClient("test"), method)("/render", {})
+        if asynchronous:
+            asyncio.run(reply)
+    assert spy.call_count == 1
+
+
+@pytest.mark.parametrize("slow", ["save", "analyze", "interpret"])
+def test_terminal_stop_while_slow_command_pending(runtime, capture, monkeypatch, slow):
+    from threading import Event
+
+    from oram.app import TerminalCommands
+    from oram.command.schemas import AnalyzeMixAction, RecordAction, SaveSessionAction
+
+    entered, release = Event(), Event()
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return RecordAction() if slow == "interpret" else "done"
+
+    log = []
+    commands = TerminalCommands(runtime, log.append)
+    runtime.route(RecordAction())
+    assert runtime.engine.is_recording
+    try:
+        if slow == "interpret":
+            monkeypatch.setattr(runtime.agent, "process_command", blocked)
+            commands.typed("ambiguous phrase for interpreter")
+        else:
+            monkeypatch.setattr(runtime.router, f"_handle_{slow}", blocked)
+            commands.route(SaveSessionAction() if slow == "save" else AnalyzeMixAction(), slow)
+        assert entered.wait(2)
+        commands.typed("save")
+        assert "busy" in log[-1]
+        commands.typed("stop")
+        assert not runtime.engine.is_recording
+        release.set()
+        commands.pending[0].result(timeout=2)
+        commands.poll()
+        assert not runtime.engine.is_recording
+    finally:
+        release.set()
+        commands.close()
+
+
+@pytest.mark.parametrize("operation", ["cancel", "reset", "deadline"])
+def test_library_write_in_flight_cannot_publish_late(runtime, monkeypatch, operation):
+    from threading import Event
+
+    entered, gate = Event(), Event()
+    save = runtime.library.store_sound
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert gate.wait(5)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.library, "store_sound", blocked)
+    monkeypatch.setattr(runtime.router, "_call_engine", lambda *a, **kw: ramp())
+    jobs = runtime.router.jobs
+    reply = runtime.generate("first", target_layer=1, wait=False)
+    key = reply["job_id"]
+    try:
+        assert entered.wait(3)
+        if operation == "reset":
+            runtime.reset()
+        else:
+            status = jobs.cancel(key, timeout=operation == "deadline")
+            assert status["terminal"] == (operation == "deadline")
+        assert not jobs.owners
+        runtime.layers.assign_recording(runtime.layers.layers[0], -ramp())
+        revision = runtime.session.edit_revision
+    finally:
+        gate.set()
+    result = _finish(runtime, reply)
+    import time
+    until = time.monotonic() + 3
+    while result["worker_active"] and time.monotonic() < until:
+        time.sleep(0.005)
+        result = jobs.lookup(key)
+    assert not result["worker_active"]
+    assert result["state"] == ("timed_out" if operation == "deadline" else "saved_only")
+    assert result["saved"] == 1 and len(runtime.library.list_sounds()) == 1
+    assert runtime.session.edit_revision == revision
+    np.testing.assert_array_equal(runtime.layers.layers[0].buffer, -ramp())
+
+
+def test_wrapped_provider_timeout_is_definitive_and_deduplicated(runtime, monkeypatch):
+    import httpx
+
+    def timeout(*a, **kw):
+        raise RuntimeError("connection ended") from httpx.ReadTimeout("ambiguous response")
+
+    render = Mock(side_effect=timeout)
+    monkeypatch.setattr(runtime.router, "_call_engine", render)
+    reply = runtime.generate("wind", request_id="abc")
+    assert reply["state"] == "timed_out" and reply["error"] == "timeout"
+    replay = runtime.generate("wind", wait=False, request_id="abc")
+    assert replay["outcome"] == "rejected" and replay["job_id"] == reply["job_id"]
+    assert render.call_count == 1 and not runtime.router.jobs.owners
+
+
+def test_terminal_stop_suppresses_late_speech(runtime, capture):
+    from threading import Event
+
+    from oram.app import TerminalCommands
+
+    entered, gate = Event(), Event()
+    stt = Mock()
+    stt.transcribe.side_effect = lambda *args: entered.set() or (gate.wait(5) and "record")
+    commands = TerminalCommands(runtime, runtime.append_log)
+    try:
+        runtime.record_start(1)
+        capture(ramp())
+        commands.transcribe(stt, ramp(), RATE)
+        assert entered.wait(2)
+        commands.typed("stop")
+        assert not runtime.engine.is_recording
+        gate.set()
+        commands.transcription[0].result(timeout=2)
+        commands.poll()
+        assert not runtime.engine.is_recording
+        np.testing.assert_array_equal(runtime.layers.layers[0].buffer, ramp())
+    finally:
+        gate.set()
+        commands.close()
+
+
+def test_input_mode_switch_cancels_ptt_even_from_auto_listen(runtime, capture):
+    from oram.command.push_to_talk import PushToTalk
+
+    ptt = PushToTalk()
+    runtime.set_input_mode("listen")
+    ptt.toggle(runtime.engine)
+    runtime.session.listening = True
+    capture(ramp())
+    runtime.set_input_mode("prompt")
+    assert not ptt.is_active and not runtime.session.listening
+    assert ptt.toggle(runtime.engine) is None and ptt.is_active
+
+
+def test_cancel_before_worker_start_releases_destination_and_never_dispatches(runtime, monkeypatch):
+    jobs = runtime.router.jobs
+    original = runtime.router._run_reserved
+    pending = []
+    monkeypatch.setattr(runtime.router, "_run_reserved", lambda target, *args: pending.append((target, args)))
+    render = Mock(return_value=ramp())
+    monkeypatch.setattr(runtime.router, "_call_engine", render)
+    first = runtime.generate("first", target_layer=1, wait=False)
+    assert runtime.generate("second", target_layer=1, wait=False)["error"] == "busy"
+    assert jobs.cancel(first["job_id"])["state"] == "cancelled"
+    second = runtime.generate("second", target_layer=1, wait=False)
+    for target, args in pending:
+        original(target, *args)
+    assert _finish(runtime, second)["layer"] == 1
+    assert render.call_count == 1
+    assert jobs.lookup(first["job_id"])["state"] == "cancelled"
+    assert not jobs.owners
+
+
+def test_manual_generation_requires_provider_and_invalid_target_never_dispatches(runtime, cloud):
+    runtime.config.engine_router_mode = "manual"
+    assert runtime.generate("rain", target_layer=99)["error"] == "invalid_target"
+    refused = runtime.generate("rain", provider="auto", model="auto")
+    assert refused["status"] == "error" and "explicit" in refused["message"]
+    assert not cloud.generate.called
+    accepted = runtime.generate("rain", provider="stability")
+    assert accepted["layer"] == 1 and cloud.generate.call_count == 1
