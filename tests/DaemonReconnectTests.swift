@@ -14,7 +14,7 @@ private final class Fixture: URLProtocol, @unchecked Sendable {
         let url = request.url!
         let token = url.port == 8123 ? "old" : "new"
         precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)")
-        if url.path.hasPrefix("/waveform") || url.query?.contains("q=slow") == true {
+        if url.path.hasSuffix("/delete") || url.path.hasPrefix("/waveform") || url.query?.contains("q=slow") == true {
             Self.lock.withLock { Self.pending = self }
         } else {
             precondition(url.port == 8124)
@@ -73,6 +73,13 @@ struct DaemonReconnectTests {
         Fixture.release(#"{"sounds":[],"total":9}"#)
         await search.value
         precondition(store.soundsQuery == "fast" && store.soundsTotal == 7)
+
+        let deleting = Task { await store.deleteSound(soundID: "old") }
+        try await Fixture.wait()
+        await store.searchSounds("other")
+        Fixture.release(#"{"status":"ok"}"#)
+        await deleting.value
+        precondition(store.soundsQuery == "other" && store.soundsTotal == 7)
 
         func state(_ revision: Int) throws -> EngineState {
             let data = """

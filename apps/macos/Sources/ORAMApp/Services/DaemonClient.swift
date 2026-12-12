@@ -85,7 +85,7 @@ final class DaemonClient {
         let _: DaemonStatusResponse = try await post("/shutdown", payload: EmptyPayload())
     }
 
-    func sounds(offset: Int = 0, limit: Int = 100, query: String = "") async throws -> SoundsResponse {
+    func sounds(offset: Int = 0, limit: Int = 100, query: String = "", before: SoundRecord? = nil) async throws -> SoundsResponse {
         var components = URLComponents()
         components.path = "/library/sounds"
         components.queryItems = [
@@ -96,7 +96,12 @@ final class DaemonClient {
         if !trimmed.isEmpty {
             components.queryItems?.append(URLQueryItem(name: "q", value: trimmed))
         }
-        return try await get(components.string ?? "/library/sounds")
+        if let before {
+            components.queryItems?.append(URLQueryItem(name: "before_date", value: before.createdAt))
+            components.queryItems?.append(URLQueryItem(name: "before_id", value: before.id))
+        }
+        // Query form decoding treats a literal + in a UTC offset as a space.
+        return try await get(components.string?.replacingOccurrences(of: "+", with: "%2B") ?? "/library/sounds")
     }
 
     func deleteSound(soundID: String) async throws {
@@ -244,9 +249,17 @@ final class DaemonClient {
         try await action("/settings", payload: payload)
     }
 
-    func reveal(soundID: String) async throws {
-        let payload = ["sound_id": soundID]
-        try await action("/library/reveal", payload: payload)
+    func reveal(soundID: String) async throws -> URL {
+        struct Location: Decodable { let path: String }
+        let location: Location = try await post("/library/reveal", payload: ["sound_id": soundID])
+        guard location.path.hasPrefix("/"), FileManager.default.fileExists(atPath: location.path) else {
+            throw DaemonError.refused("The sound is missing. Check the library index.")
+        }
+        return URL(fileURLWithPath: location.path)
+    }
+
+    func checkLibrary() async throws -> LibraryCheck {
+        try await post("/library/reconcile", payload: [String: String]())
     }
 
     func favorite(soundID: String, favorite: Bool) async throws -> SoundRecord {

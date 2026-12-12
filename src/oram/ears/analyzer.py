@@ -24,6 +24,7 @@ from oram.types import OramSession
 class AnalysisResult:
     """result of analyzing a single audio buffer."""
 
+    mono_retention: float = 1.0  # RMS of mono sum relative to channel RMS
     rms: float = 0.0
     peak: float = 0.0
     spectral_centroid_hz: float = 0.0
@@ -185,20 +186,25 @@ def _spectral_flux_onsets(mono: np.ndarray, sample_rate: int,
     return float(onsets / max(duration, 0.01))
 
 
+def analysis_mono(buffer: np.ndarray) -> tuple[np.ndarray, float]:
+    """Use the stronger channel when a stereo downmix almost nulls."""
+    if buffer.ndim == 1:
+        return buffer, 1.0
+    mono = buffer.mean(axis=1)
+    energy = np.mean(np.square(buffer, dtype=np.float64), axis=0)
+    power = float(energy.mean())
+    if not power:
+        return mono, 1.0
+    retention = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64)) / power))
+    return (buffer[:, int(energy.argmax())] if retention < 0.1 else mono), retention
+
+
 def analyze_buffer(buffer: np.ndarray, sample_rate: int = 44100) -> AnalysisResult:
     """analyze a single audio buffer."""
-    if buffer.shape[0] == 0:
-        return AnalysisResult()
-
-    # mono-ize
-    if buffer.ndim > 1:
-        mono = np.mean(buffer, axis=1)
-    else:
-        mono = buffer
-
     result = AnalysisResult()
-    if buffer.ndim == 2 and np.mean(mono**2) < 0.01 * np.mean(buffer**2):
-        mono = buffer[:, int(np.argmax(np.mean(buffer**2, axis=0)))]
+    if buffer.shape[0] == 0:
+        return result
+    mono, result.mono_retention = analysis_mono(buffer)
 
     # RMS and peak
     result.rms = float(np.sqrt(np.mean(buffer**2)))

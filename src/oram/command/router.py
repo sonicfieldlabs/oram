@@ -42,6 +42,7 @@ from oram.command.schemas import (
     RegenerateAction,
     RemoveEffectAction,
     ReplaceLayerAction,
+    RetriggerAction,
     SaveSessionAction,
     SelectLayerAction,
     SetLayerModeAction,
@@ -220,6 +221,7 @@ class ActionRouter:
         handlers = {
             RecordAction: self._handle_record,
             StopRecordingAction: lambda a: self._handle_stop_recording(),
+            RetriggerAction: self._handle_retrigger,
             KillAudioAction: lambda a: self._handle_kill_audio(),
             OverdubAction: self._handle_overdub,
             SelectLayerAction: self._handle_select,
@@ -322,6 +324,19 @@ class ActionRouter:
         return ActionResult(f"overdubbing layer {self.layers.selected + 1}", Outcome.QUEUED)
 
     # --- selection / mute / solo / clear ---
+
+    def _handle_retrigger(self, action: RetriggerAction) -> str:
+        from oram.audio.transport import playback_transport
+
+        layer = self.layers.get_layer(action.target)
+        with layer._buf_lock:
+            if layer.is_empty or layer.state == LayerState.RECORDING:
+                return ActionResult.reject("retrigger needs a finished take")
+            layer.playhead = playback_transport(layer).start
+            layer._phase = float(layer.playhead)
+            layer._ended = False
+            layer._clock = layer._swap_fade = None
+        return f"retriggered layer {layer.slot + 1}"
 
     def _handle_select(self, action: SelectLayerAction) -> str:
         self.layers.select(action.target)
@@ -628,7 +643,8 @@ class ActionRouter:
             buf = stretch_breathe(buf, sr)
         else:
             raise ValueError(f"effect {action.effect} has no implementation")
-        buf = prepare_dsp_output(buf, sample_rate=sr, fade_edges=action.effect not in {"fade_in", "fade_out"})
+        blend = not self.layers.layers[slot].one_shot and action.effect not in {"fade_in", "fade_out"}
+        buf = prepare_dsp_output(buf, sample_rate=sr, fade_edges=blend)
         if not len(buf):
             raise ValueError(f"{action.effect} returned no audio")
         max_seconds = float(getattr(self.config, "max_loop_seconds", 120.0) or 120.0)
@@ -842,7 +858,7 @@ class ActionRouter:
                                intent=action.intent, provider=provider, route=route_name, label="generate from layer")
 
     def render_generation(self, job, engine, prompt, duration, *, source=None, parent=None, intent="auto",
-                          provider="", route=None, params=None, tags=(), volume=None, label="generate"):
+                          provider="", route=None, params=None, tags=(), volume=None, label="generate", one_shot=False):
         """One store-before-placement transaction for every generation surface."""
         with self.layers.edit_lock:
             if job.done.is_set() or job.detached:
@@ -850,7 +866,7 @@ class ActionRouter:
                 return
             job.state = "rendering"
             job.model = engine
-        info = {"sample_rate": job.rate}
+        info = {"sample_rate": job.rate, "one_shot": one_shot}
         audio = self._call_engine(
             engine, prompt, duration, source, intent=intent, provider=provider, provenance=info,
             parameters=params, allow_mock_fallback=params is None, job=job,
@@ -875,9 +891,15 @@ class ActionRouter:
                     settings["batch_index"] = index
                     if settings.get("provider") in ("stable_audio_mlx", "mock") and settings.get("seed") is not None:
                         settings["seed"] += index
+                extra = {}
+                if one_shot:
+                    settings["one_shot"] = True
+                if info.get("originals"):
+                    extra["original"] = info["originals"][index]
+                    settings["normalization"] = info["levels"][index]
                 record = self._on_generated_audio(
                     clip, prompt, job.provider, job.model, sample_rate=job.rate, tags=tags,
-                    session_id=job.session_id, settings=settings,
+                    session_id=job.session_id, settings=settings, **extra,
                 )
                 if record:
                     records.append(record.as_dict())
@@ -898,6 +920,7 @@ class ActionRouter:
                     candidates, audio, label=label, audio_epoch=job.epoch, prompt=prompt,
                     provider=job.provider, engine=info.get("engine", engine), model=job.model,
                     parent=parent, source_take=parent.take_version if parent else None, route=route, volume=volume,
+                    one_shot=one_shot, preserve_source=(params or {}).get("stable_audio_mode") in {"inpaint", "continue"},
                 )
             slot = assigned.slot + 1 if assigned is not None else None
             message = f"placed on layer {slot}" if slot else "saved to the library"
@@ -1015,30 +1038,38 @@ class ActionRouter:
                 mode = request.parameters.get("stable_audio_mode")
                 normalizer = AudioNormalizer(target_sr=target_rate)
 
+                originals, levels = [], []
+                hit = bool(provenance and provenance.get("one_shot"))
+
                 def prepare_clip(audio, rate):
+                    import os
+
+                    if not len(audio) or rate <= 0:
+                        raise ValueError("empty or invalid generated audio")
+                    originals.append((audio, rate))
+                    measure = {"source_rate": int(rate), "policy": mode}
+                    levels.append(measure)
                     if mode not in {"inpaint", "continue"}:
-                        return normalizer.normalize(audio, source_sr=rate, target_sr=target_rate)
-                    rendered = ensure_stereo_float32(audio, rate, target_rate, normalize_peak=False)
-                    np.clip(rendered, -0.98, 0.98, out=rendered)
+                        return normalizer.normalize(
+                            audio, source_sr=rate, policy="one_shot" if hit else "loop",
+                            integrated=os.getenv("ORAM_DSP_PROFILE") == "linked", measurements=measure,
+                        )
+                    from oram.engines.normalizer import splice_render
+
                     if source_audio is None:
-                        return rendered
+                        raise ValueError("edit requires source audio")
+                    rendered = ensure_stereo_float32(audio, rate, target_rate, normalize_peak=False)
                     original = ensure_stereo_float32(source_audio, source_sample_rate, target_rate, normalize_peak=False)
-                    if mode == "continue":
-                        return np.concatenate((original, rendered[len(original):]))
-                    for region in request.parameters.get("inpaint_ranges", []):
-                        start = max(0, round(region["start"] * target_rate))
-                        end = min(len(original), round(region["end"] * target_rate))
-                        if end > len(rendered):
-                            raise ValueError("Inpaint output does not cover requested region")
-                        if end > start:
-                            original[start:end] = rendered[start:end]
-                    return original
+                    return splice_render(original, rendered, target_rate, mode,
+                                         request.parameters.get("inpaint_ranges", []),
+                                         result.metadata.get("continuation_format", "full"))
 
                 primary = prepare_clip(result.audio, result.sample_rate)
                 if provenance is not None:
                     provenance.update(
                         engine=result.engine_id, effective=result.metadata.get("effective", {}),
                         provider=result.provider, model=result.metadata.get("model") or result.engine_id,
+                        originals=originals, levels=levels,
                         variations=[prepare_clip(clip, rate) for clip, rate in result.variations],
                     )
                 self._on_status(f"engine: generated with {result.engine_id} ({result.provider})")
@@ -1186,7 +1217,7 @@ class ActionRouter:
                                    message="generating", wait=True)
         self.render_generation(job, action.engine if action.engine != "auto" else "sfx", action.prompt,
                                self._clamp_duration(action.duration, kind="generated") or action.duration,
-                               intent=action.intent, provider=action.provider, volume=action.mix_level)
+                               intent=action.intent, provider=action.provider, volume=action.mix_level, one_shot=not action.loop)
 
     def _handle_regenerate(self, provider: str = "") -> str:
         """re-summon with the most recent generation prompt."""

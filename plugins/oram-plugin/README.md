@@ -71,7 +71,9 @@ notarytool keychain profile when making distributable builds.
 - Mono and stereo effect layouts.
 - Four native realtime layers with record, overdub, mute, solo, clear, volume,
   pan, and loop regions.
-- Host-input monitoring and loop-level controls.
+- Editable Start and End markers, fade percentages and a Full button to restore
+  the entire take. Marker edits support Undo and Redo.
+- Host-input monitoring, loop level and selected-layer playhead readouts.
 - Command parsing through the local daemon, applied to plugin-owned state.
 - Generation through Local SA3, ElevenLabs, or Stability routing, with returned
   WAV files imported into native layers.

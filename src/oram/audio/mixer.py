@@ -196,8 +196,9 @@ class Mixer:
                 continue
 
             block, volume, pan = pulled
-            self._apply_volume_inplace(block, volume)
-            self._apply_pan_inplace(block, pan)
+            if not self.realtime:
+                self._apply_volume_inplace(block, volume)
+                self._apply_pan_inplace(block, pan)
             layer.output_level = max(float(block.max()), -float(block.min()))
             master += block
 
@@ -231,22 +232,62 @@ class Mixer:
             if layer.is_empty:
                 layer.playhead, layer._phase, layer._clock = 0, 0.0, None
                 return None
+            if layer.one_shot and layer._ended:
+                return None
             playback = playback_transport(layer)
             if self.realtime and waiting_for_filter(layer, playback):
                 # Keep the first transient in place while the worker rebuilds.
                 return None
+            valid = min(block_size, playback.remaining()) if layer.one_shot else block_size
             playback.advance(layer, block_size)
-            if (any_solo and not layer.solo) or (not any_solo and layer.muted):
+            silent = not layer.solo if any_solo else layer.muted
+            volume, pan, fade = float(layer.volume), float(layer.pan), layer._swap_fade
+            if self.realtime:
+                gains = self._advance_gain(layer, 0.0 if silent else volume, pan, block_size)
+            if silent and (not self.realtime or not gains[2]):
                 layer._swap_fade = None
                 return None
             source, filtered, fades = self._source(layer, playback)
-            volume, pan, fade = float(layer.volume), float(layer.pan), layer._swap_fade
-        block = self._render(source, filtered, fades, playback, block_size, workspace)
+            one_shot = layer.one_shot
+        block = self._render(source, filtered, fades, playback, block_size, workspace, one_shot)
         if fade is not None and self._blend(fade, block):
             with layer._buf_lock:
                 if layer._swap_fade is fade:
                     layer._swap_fade = None
+        if self.realtime:
+            self._apply_gain(block, gains, workspace)
+        if valid < block_size:
+            block[valid:] = 0
         return block, volume, pan
+
+    def _advance_gain(self, layer, volume, pan, frames):
+        """Snapshot and advance a five millisecond control ramp under the layer lock."""
+        theta = (pan + 1) * (math.pi / 4)
+        target = (volume * math.cos(theta), volume * math.sin(theta)) if self.channels == 2 else (volume,)
+        current, previous, left = layer._gain or (target, target, 0)
+        if target != previous:
+            left = max(1, round(self.sample_rate * 0.005))
+        if left <= frames:
+            layer._gain = (target, target, 0)
+        else:
+            end = tuple(x + (y - x) * frames / left for x, y in zip(current, target, strict=True))
+            layer._gain = (end, target, left - frames)
+        return current, target, left
+
+    @staticmethod
+    def _apply_gain(block, gains, workspace):
+        current, target, left = gains
+        n = min(len(block), left)
+        if n:
+            ramp = workspace.gains[:n] if workspace else np.empty(n, "f")
+            offsets = workspace.frame_offsets[:n] if workspace else np.arange(n)
+        for ch, end in enumerate(target):
+            if n:
+                step = (end - current[ch]) / left
+                np.multiply(offsets, step, out=ramp)
+                ramp += current[ch] + step
+                block[:n, ch] *= ramp
+            block[n:, ch] *= end
 
     @staticmethod
     def _source(layer, playback):
@@ -268,13 +309,16 @@ class Mixer:
         playback: Playback | None = None,
     ) -> np.ndarray:
         """Read without advancing. Preview and callback use the same interpolation."""
-        if layer.is_empty:
+        if layer.is_empty or (layer.one_shot and layer._ended):
             return np.zeros((block_size, self.channels), dtype=np.float32)
 
         playback = playback or playback_transport(layer)
-        return self._render(*self._source(layer, playback), playback, block_size, workspace)
+        block = self._render(*self._source(layer, playback), playback, block_size, workspace, layer.one_shot)
+        if layer.one_shot:
+            block[playback.remaining():] = 0
+        return block
 
-    def _render(self, buf, filtered, fades, playback, block_size, workspace):
+    def _render(self, buf, filtered, fades, playback, block_size, workspace, one_shot=False):
         phase, start, end, speed, reverse = playback
         length = end - start
         if workspace is None:
@@ -292,7 +336,7 @@ class Mixer:
             # The same zero-phase low pass runs over a periodic window until
             # the full cache is ready. The source never falls back to raw PCM.
             region = buf[start:end]
-            block = self._cold_block(region[::-1] if reverse else region, playback, block_size, workspace)
+            block = self._cold_block(region[::-1] if reverse else region, playback, block_size, workspace, one_shot)
             if fades:
                 np.multiply(workspace.frame_offsets[:block_size], speed, out=workspace.positions[:block_size])
                 workspace.positions[:block_size] += phase
@@ -300,7 +344,7 @@ class Mixer:
             return block
         block = self._resample_region_into(
             buf, start=start, end=end, phase=phase, speed=speed, block_size=block_size,
-            reverse=reverse, workspace=workspace, out=workspace.scratch[:block_size],
+            reverse=reverse, workspace=workspace, out=workspace.scratch[:block_size], one_shot=one_shot,
         )
         if fades:
             self._apply_loop_fades_inplace(block, length, *fades, workspace)
@@ -320,7 +364,7 @@ class Mixer:
                 dest[done:done + size] = dest[:size]
                 done += size
 
-    def _cold_block(self, region, playback, n, workspace):
+    def _cold_block(self, region, playback, n, workspace, one_shot=False):
         speed = playback.speed
         key = antialias_key(speed)
         pad = max(256, math.ceil(32 * key))
@@ -342,10 +386,16 @@ class Mixer:
             np.multiply(_WARP[::_FFT_MAX // width], scale, out=response)
             response += 1
             np.reciprocal(response, out=response)
-            base = (math.floor(phase) - pad - 1) % len(region)
+            base = math.floor(phase) - pad - 1
             filtered = workspace.cold[:size]
             for channel in range(channels):
-                self._periodic(region[:, channel], base, window)
+                if one_shot:
+                    window.fill(0)
+                    lo, hi = max(0, base), min(len(region), base + width)
+                    if hi > lo:
+                        window[lo - base:hi - base] = region[lo:hi, channel]
+                else:
+                    self._periodic(region[:, channel], base % len(region), window)
                 if _FFT_OUT:
                     rfft(window, out=spectrum)
                     spectrum *= response
@@ -353,6 +403,15 @@ class Mixer:
                 else:  # NumPy 1.x lacks the out argument.
                     window[:] = irfft(rfft(window) * response)
                 filtered[:, channel] = window[pad:pad + size]
+            if one_shot:
+                # The prepared path clamps interpolation neighbours at
+                # the first and last filtered sample of the take.
+                first = math.floor(phase) - 1
+                if first < 0:
+                    filtered[0] = filtered[1]
+                limit = len(region) - first
+                if 0 < limit < size:
+                    filtered[limit:] = filtered[limit - 1]
             self._resample_region_into(
                 filtered, start=0, end=size, phase=1 + (phase - math.floor(phase)), speed=speed,
                 block_size=count, reverse=False, workspace=workspace, out=out[offset:offset + count],
@@ -371,6 +430,7 @@ class Mixer:
         reverse: bool,
         workspace: MixerWorkspace,
         out: np.ndarray,
+        one_shot: bool = False,
     ) -> np.ndarray:
         """Pull a region into *out* with Catmull-Rom interpolation, no heap churn.
 
@@ -413,11 +473,16 @@ class Mixer:
         np.remainder(indices, region_len, out=indices)
 
         np.subtract(indices, 1, out=prev_indices)
-        np.remainder(prev_indices, region_len, out=prev_indices)
         np.add(indices, 1, out=next_indices)
-        np.remainder(next_indices, region_len, out=next_indices)
         np.add(indices, 2, out=next2_indices)
-        np.remainder(next2_indices, region_len, out=next2_indices)
+        if one_shot:
+            np.maximum(prev_indices, 0, out=prev_indices)
+            np.minimum(next_indices, region_len - 1, out=next_indices)
+            np.minimum(next2_indices, region_len - 1, out=next2_indices)
+        else:
+            np.remainder(prev_indices, region_len, out=prev_indices)
+            np.remainder(next_indices, region_len, out=next_indices)
+            np.remainder(next2_indices, region_len, out=next2_indices)
 
         if reverse:
             np.subtract(end - 1, indices, out=indices)

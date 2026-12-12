@@ -366,6 +366,7 @@ class LayerManager:
             if layer._aa_cache is not None and layer._aa_cache.matches(layer, playback):
                 return
             buf = layer.buffer
+            one_shot = layer.one_shot
 
         # Only the audible region is periodic. The immutable source identity
         # also distinguishes revisions that have identical loop boundaries.
@@ -383,10 +384,10 @@ class LayerManager:
                 current = playback_transport(layer)
                 return (current.start, current.end, antialias_key(current.speed)) != (start, end, key)
 
-        audio = _band_limit_for_speed(buf[start:end], key, cancelled=superseded)
+        audio = _band_limit_for_speed(buf[start:end], key, cancelled=superseded, one_shot=one_shot)
         if audio is None:
             return
-        candidate = FilteredRegion(buf, key, start, end, audio)
+        candidate = FilteredRegion(buf, key, start, end, audio, one_shot)
         with layer._buf_lock:
             if candidate.matches(layer, playback_transport(layer)):
                 layer._aa_cache = candidate
@@ -440,6 +441,7 @@ class LayerManager:
         for layer in self.layers:
             with layer._buf_lock:
                 layer.solo = False
+                layer._gain = None
                 layer.playhead = 0
                 layer._phase = 0.0
                 layer._clock = None
@@ -519,9 +521,11 @@ class LayerManager:
         model: str = "",
         volume: float | None = None,
         expected_take: int | None = None,
+        one_shot: bool = False,
+        preserve_source: bool = False,
     ) -> Layer | None:
         """Assign generated audio and metadata in one layer lock."""
-        audio = coerce_audio_buffer(audio)
+        audio = coerce_audio_buffer(audio, peak=0 if preserve_source else 0.98)
         if audio.shape[0] == 0:
             raise ValueError("audio buffer must contain at least one sample")
 
@@ -538,6 +542,7 @@ class LayerManager:
             layer.state = LayerState.ACTIVE
             layer.muted = False
             self._reset_playback_modifiers(layer)
+            layer.one_shot = one_shot
             if volume is not None:
                 layer.volume = float(volume)
             self._reset_loop_region(layer)
@@ -594,7 +599,7 @@ class LayerManager:
                 layer.looper.fade_out_samples = 0
             self._clamp_loop_fades(layer)
             if enabled:
-                layer.layer_mode = LayerMode.LOOPER
+                self._enable_loop(layer)
                 if not start <= absolute_position(layer) < end:
                     layer.playhead = start
                     layer._phase = float(start)
@@ -623,7 +628,17 @@ class LayerManager:
                 layer.looper.fade_out_samples = max(0, int(fade_out_samples))
             self._clamp_loop_fades(layer)
             if layer.looper.enabled:
-                layer.layer_mode = LayerMode.LOOPER
+                self._enable_loop(layer)
+
+    @staticmethod
+    def _enable_loop(layer):
+        if layer._ended:
+            layer.playhead = layer.looper.start_offset
+            layer._phase = float(layer.playhead)
+            layer._clock = None
+        layer.one_shot = layer._ended = False
+        layer.layer_mode = LayerMode.LOOPER
+        layer.looper.enabled = True
 
     def set_playback_reverse(self, layer: Layer, enabled: bool) -> None:
         """toggle non-destructive reverse playback for all layer playback modes."""
@@ -656,6 +671,8 @@ class LayerManager:
     @staticmethod
     def _reset_playback_modifiers(layer: Layer) -> None:
         """clear per-buffer playback/DSP state when fresh audio is assigned."""
+        layer.one_shot = layer._ended = False
+        layer._gain = None
         layer._clock = None
         layer._aa_cache = None
         layer._swap_fade = None
@@ -769,6 +786,8 @@ class LayerManager:
                 target.take_version += 1
                 target.waveform_revision += 1
                 target._clock = target._swap_fade = None
+                target._ended = clone._ended
+                target._gain = None
                 target._phase = clone._phase
                 target._aa_cache = clone._aa_cache
                 target.agent_listening = False
@@ -786,7 +805,7 @@ class LayerManager:
         with layer._buf_lock:
             layer.layer_mode = mode
             if mode == LayerMode.LOOPER:
-                layer.looper.enabled = True
+                self._enable_loop(layer)
             elif mode == LayerMode.SAMPLER:
                 layer.looper.enabled = False
                 if prepared is not None and prepared.matches(layer, playback_transport(layer)):
@@ -819,6 +838,7 @@ def copy_layer(layer: Layer) -> Layer:
             effects_applied=list(layer.effects_applied), waveform_data=list(layer.waveform_data),
             inpaint_regions=list(layer.inpaint_regions),
         )
+        clone._ended = layer._ended
         clone._phase = absolute_position(layer)
         clone._aa_cache = layer._aa_cache
     if clone.buffer.flags.writeable:
@@ -839,7 +859,7 @@ def restore_after_recording(layer: Layer | None) -> None:
 
 
 def _band_limit_for_speed(
-    buf: np.ndarray, speed: float, *, cancelled: Callable[[], bool] | None = None,
+    buf: np.ndarray, speed: float, *, cancelled: Callable[[], bool] | None = None, one_shot: bool = False,
 ) -> np.ndarray | None:
     """low-pass *buf* so that playing it at *speed* stays below Nyquist.
 
@@ -852,7 +872,7 @@ def _band_limit_for_speed(
     # the cutoff at its own Nyquist as well as the target playback Nyquist.
     capacity = max(1, MAX_FILTER_BYTES // (4 * buf.shape[1]))
     size = min(length, capacity) if speed > LIVE_FILTER_LIMIT else length
-    if speed > LIVE_FILTER_LIMIT and size == length and length <= 65536:
+    if not one_shot and speed > LIVE_FILTER_LIMIT and size == length and length <= 65536:
         # One short sampler cycle fits in a single transform. Use its own
         # period (including odd lengths) and avoid a large filter import.
         freq = np.fft.rfftfreq(length)
@@ -884,7 +904,9 @@ def _band_limit_for_speed(
             lo = -pad
         if end == length:
             hi = length + pad
-        if lo < 0 or hi > length:
+        if one_shot and (lo < 0 or hi > length):
+            chunk = np.pad(buf[max(0, lo):hi], ((max(0, -lo), max(0, hi - length)), (0, 0)))
+        elif lo < 0 or hi > length:
             chunk = buf[np.arange(lo, hi) % length]
         else:
             chunk = buf[lo:hi]

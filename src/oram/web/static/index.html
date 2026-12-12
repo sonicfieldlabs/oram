@@ -17,7 +17,7 @@
     <div class="header-center">
       <!-- transport controls — compact icon buttons -->
       <div class="hdr-transport">
-        <span id="header-layer-indicator" class="hdr-layer-num" data-layer="0" data-hint="selected layer — click to cycle">1</span>
+        <button type="button" aria-label="Cycle selected layer" id="header-layer-indicator" class="hdr-layer-num" data-layer="0" data-hint="selected layer — click to cycle">1</button>
         <span class="hdr-sep"></span>
         <button class="hdr-btn hdr-undo" id="btn-undo" data-hint="undo last audio edit (⌘Z)" aria-label="Undo" disabled>↶</button>
         <button class="hdr-btn hdr-redo" id="btn-redo" data-hint="redo last undone audio edit (⇧⌘Z)" aria-label="Redo" disabled>↷</button>
@@ -30,7 +30,7 @@
         <button class="hdr-btn" id="btn-summon" data-hint="summon — listen to what's sounding and generate a new layer" aria-label="Summon from current layer">✦</button>
         <span class="hdr-sep"></span>
         <button class="hdr-btn" id="btn-master-rec" data-hint="record master bus — click to start/stop a timed WAV capture" aria-label="Record master output">
-          <span class="master-rec-icon">●</span>
+          <span class="master-rec-icon">●</span> Master
           <span class="master-rec-timer" id="master-rec-timer">0:00</span>
         </button>
         <button class="hdr-btn" id="btn-master-export" data-hint="export audible mix with playback settings in the selected format (⌘E)" aria-label="Export mix">◉</button>
@@ -229,6 +229,34 @@
   </section>
 
   <!-- ═══ LAYERS (3 visible by default, 4th hidden until "+") ═══ -->
+  <section class="take-panel" aria-label="Selected layer controls">
+    <div class="take-line">
+      <strong id="take-slot">L1</strong>
+      <button id="take-toggle" aria-keyshortcuts="r">Record L1</button>
+      <button id="take-overdub" aria-keyshortcuts="o" disabled>Overdub L1</button>
+      <time id="take-clock" aria-label="Layer recording duration">0:00</time>
+      <button id="take-retrigger" hidden>Retrigger</button>
+      <span id="take-status" role="status">Connecting…</span>
+      <button id="take-edit" aria-expanded="false" aria-controls="take-tools" disabled>Edit L1</button>
+    </div>
+    <div id="take-tools" class="take-line" hidden>
+      <label>Start s <input id="take-start" type="number" min="0" step=".01"></label>
+      <label>End s <input id="take-end" type="number" min="0" step=".01"></label>
+      <output id="take-length" for="take-start take-end"></output>
+      <label>Snap <select id="take-step">
+        <option value=".001">1 ms</option><option value=".01" selected>10 ms</option><option value=".1">100 ms</option>
+      </select></label>
+      <button id="take-apply">Apply loop</button>
+      <button id="take-full">Full</button>
+      <label>Zoom <select id="take-zoom">
+        <option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option>
+      </select></label>
+      <button id="take-unity">Unity</button>
+      <label>Pan <input id="take-pan" type="number" min="-1" max="1" step=".01"></label>
+      <button id="take-center">Center</button>
+    </div>
+    <div id="master-path" role="status" hidden></div>
+  </section>
   <section id="layers" class="layers-panel">
     <div class="layer-row" data-layer="0" id="layer-0">
       <button class="corner corner-tl" data-action="select" data-target="1" data-hint="click: select / toggle mute · right-click: solo" aria-label="Layer 1 — select / mute / right-click solo"><span class="corner-glyph">1</span></button>
@@ -238,7 +266,7 @@
       <button class="corner corner-bl" data-action="auto-gen" data-target="1" data-hint="auto-generate from what's sounding" aria-label="Generate layer 1"><span class="corner-glyph">✦</span></button>
       <button class="corner corner-bl2" data-action="inpaint-gen" data-target="1" data-hint="inpaint clone from right-click regions" aria-label="Inpaint-generate layer 1"><span class="corner-glyph">◒</span></button>
       <button class="corner corner-br" data-action="clear" data-target="1" data-hint="clear / delete layer audio" aria-label="Clear layer 1"><span class="corner-glyph">⌫</span></button>
-      <div class="waveform-shell" data-target="1">
+      <div class="wave-viewport"><div class="waveform-shell" data-target="1">
         <canvas class="waveform-canvas"></canvas>
         <div class="loop-selection" aria-hidden="true"></div>
         <div class="loop-fade loop-fade-in" aria-hidden="true"></div>
@@ -248,7 +276,7 @@
         <div class="inpaint-regions" aria-hidden="true"></div>
         <div class="playhead" aria-hidden="true"></div>
         <div class="loop-readout" aria-live="polite"></div>
-      </div>
+      </div></div>
       <div class="layer-meta">
         <span class="layer-dur">—</span>
         <span class="layer-state-tag"></span>
@@ -267,7 +295,7 @@
       <button class="corner corner-bl" data-action="auto-gen" data-target="2" data-hint="auto-generate from what's sounding" aria-label="Generate layer 2"><span class="corner-glyph">✦</span></button>
       <button class="corner corner-bl2" data-action="inpaint-gen" data-target="2" data-hint="inpaint clone from right-click regions" aria-label="Inpaint-generate layer 2"><span class="corner-glyph">◒</span></button>
       <button class="corner corner-br" data-action="clear" data-target="2" data-hint="clear / delete layer audio" aria-label="Clear layer 2"><span class="corner-glyph">⌫</span></button>
-      <div class="waveform-shell" data-target="2">
+      <div class="wave-viewport"><div class="waveform-shell" data-target="2">
         <canvas class="waveform-canvas"></canvas>
         <div class="loop-selection" aria-hidden="true"></div>
         <div class="loop-fade loop-fade-in" aria-hidden="true"></div>
@@ -277,7 +305,7 @@
         <div class="inpaint-regions" aria-hidden="true"></div>
         <div class="playhead" aria-hidden="true"></div>
         <div class="loop-readout" aria-live="polite"></div>
-      </div>
+      </div></div>
       <div class="layer-meta">
         <span class="layer-dur">—</span>
         <span class="layer-state-tag"></span>
@@ -296,7 +324,7 @@
       <button class="corner corner-bl" data-action="auto-gen" data-target="3" data-hint="auto-generate from what's sounding" aria-label="Generate layer 3"><span class="corner-glyph">✦</span></button>
       <button class="corner corner-bl2" data-action="inpaint-gen" data-target="3" data-hint="inpaint clone from right-click regions" aria-label="Inpaint-generate layer 3"><span class="corner-glyph">◒</span></button>
       <button class="corner corner-br" data-action="clear" data-target="3" data-hint="clear / delete layer audio" aria-label="Clear layer 3"><span class="corner-glyph">⌫</span></button>
-      <div class="waveform-shell" data-target="3">
+      <div class="wave-viewport"><div class="waveform-shell" data-target="3">
         <canvas class="waveform-canvas"></canvas>
         <div class="loop-selection" aria-hidden="true"></div>
         <div class="loop-fade loop-fade-in" aria-hidden="true"></div>
@@ -306,7 +334,7 @@
         <div class="inpaint-regions" aria-hidden="true"></div>
         <div class="playhead" aria-hidden="true"></div>
         <div class="loop-readout" aria-live="polite"></div>
-      </div>
+      </div></div>
       <div class="layer-meta">
         <span class="layer-dur">—</span>
         <span class="layer-state-tag"></span>
@@ -326,7 +354,7 @@
       <button class="corner corner-bl" data-action="auto-gen" data-target="4" data-hint="auto-generate from what's sounding" aria-label="Generate layer 4"><span class="corner-glyph">✦</span></button>
       <button class="corner corner-bl2" data-action="inpaint-gen" data-target="4" data-hint="inpaint clone from right-click regions" aria-label="Inpaint-generate layer 4"><span class="corner-glyph">◒</span></button>
       <button class="corner corner-br" data-action="clear" data-target="4" data-hint="clear / delete layer audio" aria-label="Clear layer 4"><span class="corner-glyph">⌫</span></button>
-      <div class="waveform-shell" data-target="4">
+      <div class="wave-viewport"><div class="waveform-shell" data-target="4">
         <canvas class="waveform-canvas"></canvas>
         <div class="loop-selection" aria-hidden="true"></div>
         <div class="loop-fade loop-fade-in" aria-hidden="true"></div>
@@ -336,7 +364,7 @@
         <div class="inpaint-regions" aria-hidden="true"></div>
         <div class="playhead" aria-hidden="true"></div>
         <div class="loop-readout" aria-live="polite"></div>
-      </div>
+      </div></div>
       <div class="layer-meta">
         <span class="layer-dur">—</span>
         <span class="layer-state-tag"></span>

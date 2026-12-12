@@ -63,6 +63,7 @@ def export_mix(
         proxy.playhead = playback.start
         proxy._phase = float(playback.start)
         proxy._clock = None
+        proxy._ended = False
         layer_manager.refresh_antialias_cache(proxy)
         cycle = (playback.end - playback.start) / playback.speed
         max_length = max(max_length, math.ceil(snap_frame(cycle)))

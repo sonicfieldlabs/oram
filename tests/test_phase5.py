@@ -101,7 +101,7 @@ def test_failed_or_superseded_filter_cannot_publish_or_starve_neighbours(monkeyp
         manager.assign_buffer(layer, np.full((100, 2), 0.1, dtype="f"))
         layer.speed = 2 + i
 
-    def build(buf, speed, *, cancelled):
+    def build(buf, speed, *, cancelled, one_shot=False):
         calls.append(speed)
         if speed == 2:
             raise ValueError("failed build")
@@ -298,7 +298,11 @@ def test_pending_sampler_holds_onset_without_silencing_backing():
     manager.refresh_antialias_caches()
     device._audio_callback(np.zeros_like(out), out, 64, None, None)
     assert b.playhead == 64 * 64 % 103 and a.playhead == 128 % 93
-    np.testing.assert_allclose(out, 0.25 / np.sqrt(2), atol=2e-7)
+    # The newly ready solo starts at full gain. The previous backing
+    # fades away over five milliseconds, without delaying the solo.
+    ramp = round(device.mixer.sample_rate * 0.005)
+    expected = (0.25 + 0.125 * (1 - np.arange(1, 65) / ramp)) / np.sqrt(2)
+    np.testing.assert_allclose(out[:, 0], expected, atol=2e-7)
 
 
 @pytest.mark.parametrize("reverse", [False, True])

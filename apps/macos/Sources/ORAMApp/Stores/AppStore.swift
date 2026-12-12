@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Values that change on almost every state frame. Kept out of `AppStore.state`
@@ -7,6 +8,7 @@ import Foundation
 final class LiveMeters: ObservableObject {
     @Published private(set) var inputLevel = 0.0
     @Published private(set) var outputLevel = 0.0
+    @Published private(set) var recordingSeconds = 0.0
     @Published private(set) var masterRecordingSeconds = 0.0
     @Published private(set) var playheads: [Int: Double] = [:]
 
@@ -18,10 +20,11 @@ final class LiveMeters: ObservableObject {
         for layer in state.layers {
             heads[layer.slot] = layer.playheadPct ?? 0
         }
-        update(input: input, output: output, master: master, heads: heads)
+        update(input: input, output: output, master: master, heads: heads, take: state.recordingSeconds ?? 0)
     }
 
-    func update(input: Double, output: Double, master: Double, heads: [Int: Double]) {
+    func update(input: Double, output: Double, master: Double, heads: [Int: Double], take: Double = 0) {
+        if take != recordingSeconds { recordingSeconds = take }
         // @Published fires on every assignment. Only assign real changes.
         if input != inputLevel { inputLevel = input }
         if output != outputLevel { outputLevel = output }
@@ -41,6 +44,7 @@ private struct MeterPacket: Decodable {
     let type: String
     let input_level: Double
     let output_level: Double
+    let recording_seconds: Double?
     let master_recording_seconds: Double
     let layers: [Layer]
 }
@@ -87,7 +91,10 @@ final class AppStore: ObservableObject {
     private var wsTask: URLSessionWebSocketTask?
     private var retryDelay: UInt64 = 1
     private var libraryRevision = 0
-    private var loadingLibrary = false
+    @Published private(set) var loadingLibrary = false
+    @Published private(set) var libraryNotice = ""
+    private var supportsCursor = false
+    private var pageEnded = false
     private var lastFrameAt: Date?
     private var waveformCacheKeys: [Int: String] = [:]
     private var waveformFetches: Set<String> = []
@@ -108,7 +115,7 @@ final class AppStore: ObservableObject {
     }
 
     var hasMoreSounds: Bool {
-        sounds.count < soundsTotal
+        !pageEnded && sounds.count < soundsTotal
     }
 
     private var hasBootstrapped = false
@@ -181,6 +188,7 @@ final class AppStore: ObservableObject {
         pendingVolume.removeAll()
         volumeGestures.removeAll()
         state = nil
+        loadingLibrary = false
         libraryRevision &+= 1
         lastFrameAt = nil
         retryTask?.cancel()
@@ -217,22 +225,42 @@ final class AppStore: ObservableObject {
         let query = soundsQuery
         loadingLibrary = true
         defer { if current == libraryRevision { loadingLibrary = false } }
-        guard let page = try? await client.sounds(offset: 0, limit: Self.libraryPageSize, query: query),
-              current == libraryRevision, query == soundsQuery else { return }
-        sounds = page.sounds
-        soundsTotal = page.total ?? page.sounds.count
+        do {
+            let page = try await client.sounds(offset: 0, limit: Self.libraryPageSize, query: query)
+            guard current == libraryRevision, query == soundsQuery else { return }
+            sounds = page.sounds
+            supportsCursor = page.cursor == true
+            pageEnded = page.sounds.count < Self.libraryPageSize
+            soundsTotal = page.total ?? page.sounds.count
+            if let id = selectedSoundID, !sounds.contains(where: { $0.id == id }) { selectedSoundID = nil }
+        } catch {
+            if current == libraryRevision { libraryNotice = error.localizedDescription }
+        }
+    }
+
+    func checkLibrary() async {
+        do {
+            let result = try await client.checkLibrary()
+            libraryNotice = "Recovered \(result.restored.count) · \(result.issues.count) issues"
+            if !result.issues.isEmpty { libraryNotice += "\n" + result.issues.joined(separator: "\n") }
+            await refreshLibrary()
+        } catch { libraryNotice = error.localizedDescription }
     }
 
     func loadMoreSounds() async {
         guard hasMoreSounds, !loadingLibrary else { return }
         let current = libraryRevision
+        loadingLibrary = true
+        defer { if current == libraryRevision { loadingLibrary = false } }
         let offset = sounds.count
         let query = soundsQuery
         do {
-            let page = try await client.sounds(offset: offset, limit: Self.libraryPageSize, query: query)
+            let page = try await client.sounds(offset: offset, limit: Self.libraryPageSize, query: query,
+                                               before: supportsCursor ? sounds.last : nil)
             guard current == libraryRevision, query == soundsQuery, offset == sounds.count else { return }
             let known = Set(sounds.map(\.id))
             sounds.append(contentsOf: page.sounds.filter { !known.contains($0.id) })
+            pageEnded = page.sounds.count < Self.libraryPageSize
             soundsTotal = page.total ?? sounds.count
         } catch {
             guard current == libraryRevision else { return }
@@ -241,6 +269,11 @@ final class AppStore: ObservableObject {
     }
 
     func searchSounds(_ query: String) async {
+        if query != soundsQuery {
+            sounds = []
+            soundsTotal = 0
+            selectedSoundID = nil
+        }
         soundsQuery = query
         await refreshLibrary()
     }
@@ -384,6 +417,10 @@ final class AppStore: ObservableObject {
         await perform {
             try await client.setLoopRegion(layer: target, startPct: startPct, endPct: endPct, enabled: enabled)
         }
+    }
+
+    func setPan(layer target: Int, pan: Double) async {
+        await perform { try await client.setPan(layer: target, pan: pan) }
     }
 
     func setLoopFades(layer target: Int, fadeInPct: Double, fadeOutPct: Double) async {
@@ -561,7 +598,8 @@ final class AppStore: ObservableObject {
     func revealSelectedSound() async {
         guard let selectedSoundID else { return }
         do {
-            try await client.reveal(soundID: selectedSoundID)
+            let url = try await client.reveal(soundID: selectedSoundID)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -582,11 +620,9 @@ final class AppStore: ObservableObject {
     func deleteSound(soundID: String) async {
         do {
             try await client.deleteSound(soundID: soundID)
-            sounds.removeAll { $0.id == soundID }
-            soundsTotal = max(0, soundsTotal - 1)
-            if selectedSoundID == soundID {
-                selectedSoundID = nil
-            }
+            if selectedSoundID == soundID { selectedSoundID = nil }
+            // The active search may have changed while the delete was in flight.
+            await refreshLibrary()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -675,7 +711,7 @@ final class AppStore: ObservableObject {
             var heads: [Int: Double] = [:]
             for layer in packet.layers { heads[layer.slot] = layer.playhead_pct }
             meters.update(input: packet.input_level, output: packet.output_level,
-                          master: packet.master_recording_seconds, heads: heads)
+                          master: packet.master_recording_seconds, heads: heads, take: packet.recording_seconds ?? 0)
         }
     }
 

@@ -365,6 +365,19 @@ void OramAudioProcessor::toggleReversePlaybackSelected()
     setStatus (enabled ? "reverse playback on" : "reverse playback off");
 }
 
+bool OramAudioProcessor::setLoopRegion (double start, double end, bool enabled)
+{
+    auto controls = core.captureControls();
+    if (! core.setSelectedLoopRegion (start, end, enabled))
+    {
+        setStatus ("Choose a loop end after the start");
+        return false;
+    }
+    pushUndo (std::move (controls));
+    setStatus (enabled ? "set loop region" : "cleared loop region");
+    return true;
+}
+
 void OramAudioProcessor::setSelectedLoopFades (float fadeInPct, float fadeOutPct)
 {
     pushControlsUndo();
@@ -402,7 +415,10 @@ void OramAudioProcessor::requestCommand (const juce::String& text)
     if (trimmed.isEmpty())
         return;
 
-    const auto local = trimmed.toLowerCase().trimCharactersAtEnd (".!?").trim();
+    auto words = juce::StringArray::fromTokens (trimmed.toLowerCase().trimCharactersAtEnd (".!?"), " \t\n\r", "");
+    words.removeEmptyStrings();
+    if (words.isEmpty()) return;
+    const auto local = words.joinIntoString (" ");
     if (local == "stop" || local == "stop recording" || local == "stop overdub"
         || local == "stop it" || local == "stop that" || local == "stop the take")
     {
@@ -413,7 +429,10 @@ void OramAudioProcessor::requestCommand (const juce::String& text)
     if (local == "undo") return undo();
     if (local == "redo") return redo();
     if (local == "reset") return resetAll();
-    if (local == "kill" || local == "silence" || local == "kill audio" || local == "silence all" || local == "stop all")
+    const auto silence = (local == "stop all" || local.startsWith ("stop all ")) ? juce::String ("stop all") : words[0];
+    const auto suffix = local.substring (silence.length()).trim();
+    if ((silence == "kill" || silence == "silence" || silence == "stop all")
+        && (suffix.isEmpty() || suffix == "audio" || suffix == "sound" || suffix == "sounds" || suffix == "all"))
     {
         invalidateJobs();
         core.silenceAll();
@@ -562,7 +581,6 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
 
     if (actionName == "set_loop_region")
     {
-        auto controls = core.captureControls();
         const auto enabled = (bool) action.getProperty ("enabled", juce::var (true));
         const auto duration = core.snapshot()[(size_t) core.selectedLayer() - 1].durationSeconds;
         const auto pct = [&] (const char* secondsKey, const char* percentKey, double fallback)
@@ -573,15 +591,8 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
                 return (double) seconds * 100.0 / duration;
             return percent.isVoid() ? fallback : (double) percent;
         };
-        if (! core.setSelectedLoopRegion (pct ("start_seconds", "start_pct", 0.0),
-                                          pct ("end_seconds", "end_pct", 100.0), enabled))
-        {
-            setStatus ("invalid loop region");
-            return false;
-        }
-        pushUndo (std::move (controls));
-        setStatus (enabled ? "set loop region" : "cleared loop region");
-        return true;
+        return setLoopRegion (pct ("start_seconds", "start_pct", 0.0),
+                              pct ("end_seconds", "end_pct", 100.0), enabled);
     }
 
     if (actionName == "apply_effect")

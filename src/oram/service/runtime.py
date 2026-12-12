@@ -75,6 +75,7 @@ _NO_HISTORY_ACTIONS = frozenset({
     "name_session",
     "quit",
     "stop_recording",
+    "retrigger",
     "undo",
     "redo",
     "generate_layer",
@@ -187,6 +188,7 @@ def layer_state(layer, layers=None) -> dict[str, Any]:
         "state": layer.state.value,
         "source_type": layer.source_type.value,
         "layer_mode": layer.layer_mode.value,
+        **({"one_shot": True, "playback_ended": layer._ended} if layer.one_shot else {}),
         **({"preparing_playback": True} if not empty and layer.layer_mode == LayerMode.SAMPLER
            and waiting_for_filter(layer, playback_transport(layer)) else {}),
         "duration": round(layer.duration_seconds, 3),
@@ -208,7 +210,7 @@ def layer_state(layer, layers=None) -> dict[str, Any]:
         "generation_engine": layer.generation_engine.value,
         "engine_provider": layer.engine_provider,
         "waveform": waveform,
-        "playhead_pct": 0.0 if empty else round(layer.playhead / length * 100, 1),
+        "playhead_pct": 0.0 if empty else 100.0 if layer._ended else round(layer.playhead / length * 100, 1),
         "waveform_revision": layer.waveform_revision,
         **{key: value for key, value in loop.items() if key != "loop_duration_seconds"},
         **fades,
@@ -395,7 +397,7 @@ class OramRuntime:
         with self._log_lock:
             self.logs.append(message)
             del self.logs[:-self.LOG_LIMIT]
-            self.log_events.append({"id": uuid.uuid4().hex, "message": message})
+            self.log_events.append({"id": uuid.uuid4().hex, "message": message, "time": datetime.now().timestamp()})
             del self.log_events[:-self.LOG_LIMIT]
         if self.on_status is not None:
             self.on_status(message)
@@ -567,7 +569,8 @@ class OramRuntime:
             self.append_log(f"recorded layer {layer.slot + 1} ({layer.duration_seconds:.1f}s)")
         self.router.on_record_complete(layer)
 
-    def _store_generated(self, audio, prompt, provider, engine, tags=(), *, sample_rate, session_id, settings):
+    def _store_generated(self, audio, prompt, provider, engine, tags=(), *, sample_rate, session_id, settings,
+                         original=None):
         return self.library.store_sound(
             audio,
             sample_rate,
@@ -576,6 +579,7 @@ class OramRuntime:
             model=engine or "auto",
             session_id=session_id,
             settings=settings,
+            original=original,
             tags=list(tags),
         )
 
@@ -602,6 +606,9 @@ class OramRuntime:
             "audio_running": bool(engine.is_running()),
             "input_available": bool(getattr(engine, "has_input", lambda: True)()),
             "recording": engine.is_recording,
+            "recording_seconds": round(getattr(getattr(engine, "_record_ring", None), "samples_written",
+                                              getattr(engine, "_record_samples", 0)) / self.session.sample_rate, 3)
+            if engine.is_recording else 0.0,
             "recording_finishing": getattr(engine, "_finishing", False),
             "master_writer": {key: value for key, value in self._master_status().items()
                               if key not in ("samples", "elapsed")},
@@ -674,7 +681,7 @@ class OramRuntime:
             if reply["status"] == "error":
                 return ActionResult.reject(reply["message"], reply["error"])
             return ActionResult(reply["message"], Outcome(reply["outcome"]), changed=reply["changed"])
-        if name in _NO_HISTORY_ACTIONS and name not in {"select_layer", "kill_audio", "set_mode", "name_session"}:
+        if name in _NO_HISTORY_ACTIONS and name not in {"select_layer", "kill_audio", "set_mode", "name_session", "retrigger"}:
             return self.router.route(action, raw_text=raw_text)
         with self.mutate_lock:
             if name in _NO_HISTORY_ACTIONS:
@@ -1425,7 +1432,8 @@ class OramRuntime:
                 raise ValueError("audio file not found")
             with path.open("rb") as file:
                 data = file.read(MAX_UPLOAD_BYTES + 1)
-            audio, rate = decode_audio_bytes(data, target_sample_rate=job.rate)
+            audio, rate = decode_audio_bytes(data, target_sample_rate=job.rate,
+                                             normalize_peak=req.mode not in {"continue", "inpaint"})
             audio.flags.writeable = False
             render_source = SimpleNamespace(id=job.id, buffer=audio, sample_rate=rate)
             length = len(audio) / rate

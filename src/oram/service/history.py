@@ -37,7 +37,7 @@ _SESSION_FIELDS = (
     "generated_bed_id",
     "commands",
 )
-_TRANSPORT = {"playhead", "_phase"}
+_TRANSPORT = {"playhead", "_phase", "_ended"}
 
 
 def _copy(value):
@@ -51,6 +51,7 @@ def snapshot_layer(layer: Layer) -> dict[str, Any]:
     with layer._buf_lock:
         values = {f.name: _copy(getattr(layer, f.name)) for f in fields(Layer) if f.name not in _RUNTIME_FIELDS}
         values["_phase"] = absolute_position(layer)
+        values["_ended"] = layer._ended
     buffer = values["buffer"]
     if buffer.flags.writeable:
         values["buffer"] = buffer.copy()
@@ -83,6 +84,8 @@ def restore_layer(
             layer.take_version += 1
             layer.waveform_revision += 1
             layer._aa_cache = prepared
+            layer._gain = None
+            layer._ended = snapshot.get("_ended", False) and layer.one_shot
             layer._swap_fade = None
             if not 0 <= layer.playhead < layer.length_samples:
                 layer.playhead, layer._phase = 0, 0.0

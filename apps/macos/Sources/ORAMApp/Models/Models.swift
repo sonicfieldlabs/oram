@@ -80,7 +80,17 @@ struct GenerationJob: Decodable, Identifiable {
     }
 }
 
+struct LogEvent: Decodable, Identifiable {
+    let id: String
+    let message: String
+    let time: Double?
+}
+
 struct EngineState: Decodable {
+    var logEvents: [LogEvent]? = nil
+    var recordingSeconds: Double? = nil
+    var recordingFinishing: Bool? = nil
+    var inputAvailable: Bool? = nil
     let jobs: [GenerationJob]?
     let generationRevision: Int?
     let version: String
@@ -136,6 +146,10 @@ struct EngineState: Decodable {
         case selectedLayer = "selected_layer"
         case audioRunning = "audio_running"
         case recording
+        case recordingSeconds = "recording_seconds"
+        case recordingFinishing = "recording_finishing"
+        case inputAvailable = "input_available"
+        case logEvents = "log_events"
         case masterRecording = "master_recording"
         case masterRecordingSeconds = "master_recording_seconds"
         case masterWriter = "master_writer"
@@ -170,6 +184,8 @@ struct LayerInpaintRegion: Decodable, Equatable {
 }
 
 struct LayerState: Decodable, Identifiable {
+    var oneShot: Bool? = nil
+    var playbackEnded: Bool? = nil
     let id: String
     let slot: Int
     let name: String
@@ -212,6 +228,8 @@ struct LayerState: Decodable, Identifiable {
         case state
         case sourceType = "source_type"
         case layerMode = "layer_mode"
+        case oneShot = "one_shot"
+        case playbackEnded = "playback_ended"
         case duration
         case muted
         case solo
@@ -426,7 +444,14 @@ struct SoundRecord: Decodable, Identifiable {
     }
 }
 
+struct LibraryCheck: Decodable {
+    let restored: [String]
+    let issues: [String]
+    let trash: String
+}
+
 struct SoundsResponse: Decodable {
+    let cursor: Bool?
     let sounds: [SoundRecord]
     /// matching sounds in the whole library (older daemons omit it)
     let total: Int?

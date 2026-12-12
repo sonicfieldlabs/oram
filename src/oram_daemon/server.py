@@ -266,6 +266,7 @@ class LocalOramService(OramRuntime):
             library_dir=str(self.library.root),
             selected_layer=self.layers.selected + 1,
             log=list(self.logs[-24:]),
+            log_events=self.log_events[-24:],
         )
         return payload
 
@@ -670,14 +671,24 @@ def create_app(
         }
 
     @app.get("/library/sounds")
-    async def library_sounds(limit: int = 200, offset: int = 0, q: str = "", favorites: bool = False):
+    async def library_sounds(limit: int = 200, offset: int = 0, q: str = "", favorites: bool = False,
+                             before_date: str = "", before_id: str = ""):
+        if bool(before_date) != bool(before_id):
+            return JSONResponse({"message": "incomplete sound cursor"}, status_code=400)
+
         def page():
             lib = service.library
-            sounds = lib.list_sounds(limit=limit, offset=offset, query=q, favorites=favorites)
+            sounds = lib.list_sounds(limit=limit, offset=offset, query=q, favorites=favorites,
+                                     before=(before_date, before_id) if before_id else None)
             total = lib.count_sounds(query=q, favorites=favorites)
-            return {"sounds": sounds, "total": total, "offset": max(0, offset), "limit": len(sounds)}
+            return {"sounds": sounds, "total": total, "offset": max(0, offset), "limit": len(sounds),
+                    "cursor": True}
 
         return await asyncio.to_thread(page)
+
+    @app.post("/library/reconcile")
+    async def library_reconcile():
+        return await asyncio.to_thread(service.library.reconcile)
 
     @app.get("/library/sounds/{sound_id}")
     async def library_sound(sound_id: str):
@@ -702,7 +713,11 @@ def create_app(
 
     @app.post("/library/sounds/{sound_id}/delete")
     async def library_delete(sound_id: str):
-        if not await asyncio.to_thread(service.library.delete_sound, sound_id):
+        try:
+            deleted = await asyncio.to_thread(service.library.delete_sound, sound_id)
+        except (OSError, ValueError) as error:
+            return JSONResponse({"status": "error", "message": str(error)}, status_code=409)
+        if not deleted:
             return JSONResponse({"status": "error", "error": "not_found", "message": "sound not found"}, status_code=404)
         service.append_log(f"deleted {sound_id} from the library")
         return {"status": "ok", "id": sound_id}

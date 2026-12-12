@@ -1,7 +1,5 @@
 /* oram v2 dashboard — high contrast, readable, dark instrument */
 
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&display=swap');
-
 :root {
   /* ── backgrounds ── */
   --bg: #080808;
@@ -3765,3 +3763,29 @@ body:not(.stable-audio-local) .inpaint-regions {
   font: inherit;
 }
 #generation-jobs button:hover { background: var(--bg-hover); }
+
+/* Layer transport stays separate from the master bus. */
+.take-panel { padding: 8px 10px; background: var(--bg-raised); border: 1px solid var(--border);
+  border-radius: var(--radius); font-size: 12px; color: var(--text-secondary); }
+.take-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.take-line[hidden], .take-line [hidden] { display: none; }
+.take-line button, .take-line input, .take-line select { font: inherit; color: var(--text);
+  background: var(--bg-hover); border: 1px solid var(--border); border-radius: 4px; min-height: 30px; padding: 4px 8px; }
+.take-line input { width: 80px; }
+.take-line button:disabled { color: var(--text-dim); cursor: default; }
+.take-line button:enabled:hover { border-color: var(--accent); }
+.take-line time, .take-line output { font-variant-numeric: tabular-nums; }
+#take-tools { margin-top: 8px; }
+#take-status { flex: 1; min-width: 140px; }
+#take-toggle.active { color: var(--record); border-color: var(--record); }
+#master-path { overflow-wrap: anywhere; margin-top: 6px; }
+#btn-master-rec { width: auto; min-width: 78px; padding: 0 7px; font-size: 11px; }
+.wave-viewport { flex: 1 1 0; min-width: 0; max-width: 100%; grid-area: wave; }
+.wave-viewport.zoomed { overflow-x: auto; }
+.wave-viewport .waveform-shell { width: 100%; }
+button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--text); outline-offset: 2px; }
+.layer-row:focus-within .corner, .fade-handle:focus-visible { opacity: 1; pointer-events: auto; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}

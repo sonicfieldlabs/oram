@@ -41,12 +41,9 @@ _KS_MINOR: np.ndarray = np.array(
 # ── helpers ────────────────────────────────────────────────────────────
 
 def _to_mono(buffer: np.ndarray) -> np.ndarray:
-    """convert buffer to mono float64 for processing."""
-    if buffer.ndim > 1:
-        mono = np.mean(buffer, axis=1)
-    else:
-        mono = buffer.copy()
-    return mono.astype(np.float64)
+    from oram.ears.analyzer import analysis_mono
+
+    return analysis_mono(buffer)[0].astype(np.float64) if len(buffer) else np.empty(0)
 
 
 def hz_to_note(hz: float) -> str:
@@ -75,26 +72,16 @@ def _spectral_flux_envelope(
     returns an array of flux values, one per frame.
     """
     length = len(mono)
-    num_frames = max(1, (length - frame_size) // hop)
+    num_frames = max(1, 1 + (length - frame_size) // hop)
     if num_frames < 2:
         return np.array([], dtype=np.float64)
 
-    prev_spectrum = None
-    flux_values: list[float] = []
-
-    for i in range(num_frames):
-        start = i * hop
-        frame = mono[start:start + frame_size]
-        windowed = frame * np.hanning(frame_size)
-        spectrum = np.abs(np.fft.rfft(windowed))
-
-        if prev_spectrum is not None:
-            diff = spectrum - prev_spectrum
-            flux = float(np.sum(np.maximum(diff, 0.0)))
-            flux_values.append(flux)
-
-        prev_spectrum = spectrum
-
+    frames = np.lib.stride_tricks.sliding_window_view(mono, frame_size)[::hop]
+    window = np.hanning(frame_size)
+    flux_values = []
+    for i in range(0, len(frames) - 1, 128):
+        power = np.abs(np.fft.rfft(frames[i:i + 129] * window, axis=1))
+        flux_values.extend(np.maximum(0, np.diff(power, axis=0)).sum(axis=1))
     return np.array(flux_values, dtype=np.float64)
 
 
@@ -121,56 +108,62 @@ def _detect_onsets(
 def detect_pitch(
     mono: np.ndarray, sample_rate: int
 ) -> tuple[float, str, float]:
-    """autocorrelation-based pitch detection.
+    """Find the earliest convincing period, including a fractional lag.
 
-    searches for the dominant fundamental between 50 Hz and 4000 Hz.
-    returns (pitch_hz, pitch_note, confidence).
+    An integer multiple can align more precisely with the sample grid
+    than the first period. Refine *all* peaks before comparing strengths.
     """
-    if len(mono) < 256:
-        return (0.0, "", 0.0)
-
-    # work on a centred, windowed signal
-    sig = mono - np.mean(mono)
-    sig = sig * np.hanning(len(sig))
-
-    # normalized autocorrelation via FFT (Wiener-Khinchin)
+    unknown = (0.0, "", 0.0)
+    if len(mono) < 256 or sample_rate <= 0:
+        return unknown
+    # Use the strongest two-second window for a single representative
+    # note. Bound the FFT even for long field recordings.
+    if len(mono) > 2 * sample_rate:
+        width = 2 * sample_rate
+        step = max(1, sample_rate // 2)
+        energy = np.array([np.sum(np.square(mono[i:i + step], dtype=np.float64))
+                           for i in range(0, len(mono), step)])
+        start = min(len(mono) - width, np.argmax(np.convolve(energy, np.ones(4), "valid")) * step)
+        mono = mono[start:start + width]
+    sig = np.asarray(mono, dtype=np.float64)
+    sig = (sig - sig.mean()) * np.hanning(len(sig))
     n = len(sig)
-    fft_size = 1
-    while fft_size < 2 * n:
-        fft_size *= 2
-    fft_sig = np.fft.rfft(sig, fft_size)
-    acf = np.fft.irfft(fft_sig * np.conj(fft_sig))[:n]
-
-    # normalize so lag-0 == 1.0
-    if acf[0] < 1e-12:
-        return (0.0, "", 0.0)
-    acf = acf / acf[0]
-
-    # search range in samples
-    min_lag = max(1, int(sample_rate / 4000))  # 4000 Hz
-    max_lag = min(n - 1, int(sample_rate / 50))  # 50 Hz
-
-    if min_lag >= max_lag:
-        return (0.0, "", 0.0)
-
-    search = acf[min_lag:max_lag + 1]
-    if len(search) == 0:
-        return (0.0, "", 0.0)
-
-    peak_idx = int(np.argmax(search))
-    confidence = float(search[peak_idx])
-
-    if confidence < 0.15:
-        return (0.0, "", 0.0)
-
-    lag = peak_idx + min_lag
-    if lag == 0:
-        return (0.0, "", 0.0)
-
-    pitch_hz = float(sample_rate / lag)
-    pitch_note = hz_to_note(pitch_hz)
-
-    return (pitch_hz, pitch_note, confidence)
+    lo = max(2, int(sample_rate / 4000))
+    hi = min(n // 2, int(np.ceil(sample_rate / 50)))
+    if hi <= lo:
+        return unknown
+    size = 1 << (n + hi + 1).bit_length()
+    spec = np.fft.rfft(sig, size)
+    corr = np.fft.irfft(spec * spec.conj(), size)[:hi + 2]
+    if not np.isfinite(corr[0]) or corr[0] < 1e-12:
+        return unknown
+    corr /= corr[0]
+    peaks = np.flatnonzero((corr[lo:hi + 1] > corr[lo - 1:hi]) &
+                           (corr[lo:hi + 1] >= corr[lo + 1:hi + 2])) + lo
+    if not len(peaks):
+        return unknown
+    left, mid, right = corr[peaks - 1], corr[peaks], corr[peaks + 1]
+    offset = 0.5 * (left - right) / (left - 2 * mid + right)
+    heights = mid + 0.25 * (right - left) * offset
+    best = heights.max()
+    if best < 0.48:
+        return unknown
+    i = np.flatnonzero(heights >= best * 0.99)[0]
+    hz = float(sample_rate / (peaks[i] + offset[i]))
+    if hz < 49.9 or hz > 4005:
+        return unknown
+    # A common subharmonic of two unrelated tones can look periodic.
+    # Require energy at the pitch or at consecutive low harmonics.
+    magnitude = np.abs(spec)
+    floor = magnitude.max() * 0.08
+    bins = hz * size / sample_rate
+    radius = max(1, int(np.ceil(1.5 * size / n)))
+    def present(k):
+        centre = round(k * bins)
+        return magnitude[max(1, centre - radius):centre + radius + 1].max(initial=0) >= floor
+    if not (present(1) or (present(2) and present(3))):
+        return unknown
+    return hz, hz_to_note(hz), float(np.clip(heights[i], 0.0, 1.0))
 
 
 # ── BPM estimation ───────────────────────────────────────────────────

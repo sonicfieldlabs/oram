@@ -23,6 +23,7 @@
 
     ws.onopen = () => {
       retryDelay = 500;
+      document.getElementById('take-status').textContent = 'Connected · syncing…';
       waveformCache.clear();
       waveformPending.clear();
       invalidateWaveforms();
@@ -30,6 +31,7 @@
     };
 
     ws.onclose = (evt) => {
+      document.getElementById('take-status').textContent = 'Offline · reconnecting…';
       for (const reply of commandReplies.splice(0)) reply(false);
       if (evt.code === 4001) {
         addLog('auth failed — set ?token= in URL', 'error', '✕');
@@ -75,9 +77,9 @@
   }
 
   function transportEndpoint(text) {
-    const command = text.trim().toLowerCase().replace(/[.!?]+$/, '');
-    if (/^stop(?:\s+(?:it|that|the take|recording))?$/.test(command)) return '/api/stop';
-    if (/^(kill|silence|stop all)(?:\s+(?:audio|sounds?))?$/.test(command)) return '/api/silence';
+    const command = text.trim().toLowerCase().replace(/[.!?]+$/, '').trim().replace(/\s+/g, ' ');
+    if (/^stop(?:\s+(?:it|that|the take|recording|overdub))?$/.test(command)) return '/api/stop';
+    if (/^(kill|silence|stop all)(?:\s+(?:audio|sounds?|all))?$/.test(command)) return '/api/silence';
     return null;
   }
 
@@ -392,7 +394,7 @@
       const button = document.createElement('button');
       const source = job.source ? ' from L' + job.source : '';
       const target = job.target && !job.detached ? ' → L' + job.target : ' → library';
-      const label = (job.state === 'rendering' && job.provider_state || job.state) + source + target;
+      const label = (job.provider ? job.provider + ' · ' : '') + (job.state === 'rendering' && job.provider_state || job.state) + source + target;
       button.textContent = label + ' ×';
       button.title = job.description + ' · ' + job.provider + ' · Cancel placement. The provider may keep running.';
       button.setAttribute('aria-label', 'Cancel ' + label + ' · ' + job.description);
@@ -413,6 +415,7 @@
       meterPending = false;
       if (document.hidden) return;
       renderLevels(state);
+      if (state.recording) updateTakeClock(state);
       if (state.master_recording) updateMasterRecordButton(true, state.master_recording_seconds || 0);
       state.layers?.forEach((layer, i) => paintCursor(i, layer));
     };
@@ -521,12 +524,16 @@
     ].filter(Boolean).join(' · ');
     if (warning && warning !== lastCaptureWarning) addLog(warning, 'error', '!');
     lastCaptureWarning = warning;
+    const path = document.getElementById('master-path');
+    path.textContent = warning || writer?.path || '';
+    path.hidden = !path.textContent;
 
     // prompt module
     const promptFrame = document.getElementById('prompt-frame');
     if (promptFrame) promptFrame.classList.toggle('recording', !!s.recording);
     const selIdx = s.selected_layer != null ? s.selected_layer : 0;
     updateLayerBadge(selIdx);
+    updateTake(s);
 
     renderLevels(s);
 
@@ -540,7 +547,7 @@
       });
 
       // auto-reveal layer 4 if it has content
-      if (s.layers.length > 3 && s.layers[3].state !== 'empty') {
+      if (s.layers.length > 3 && (selIdx === 3 || s.layers[3].state !== 'empty')) {
         const extraLayer = document.getElementById('layer-3');
         const addBtn = document.getElementById('btn-add-layer');
         if (extraLayer && !extraLayer.classList.contains('layer-revealed')) {
@@ -573,7 +580,7 @@
       }
 
       const cls = classifyLog(msg);
-      addLogDirect(msg, cls.type, cls.icon);
+      addLogDirect(msg, cls.type, cls.icon, event.time);
     });
   }
 
@@ -612,6 +619,9 @@
     const tagEl = row.querySelector('.layer-state-tag');
     let stateText = '';
     if (layer.state === 'recording') stateText = 'rec';
+    else if (layer.muted) stateText = 'muted';
+    else if (layer.solo) stateText = 'solo';
+    else if (layer.one_shot) stateText = layer.playback_ended ? 'ended' : 'hit';
     else if (layer.is_generated) stateText = 'gen d' + (layer.generation_depth || 0);
     tagEl.textContent = stateText;
     tagEl.className = 'layer-state-tag ' + (layer.is_generated ? 'generated' : (stateText || 'idle'));
@@ -1003,14 +1013,14 @@
     addLogDirect(msg, type || 'system', icon || '·');
   }
 
-  function addLogDirect(msg, type, icon) {
+  function addLogDirect(msg, type, icon, stamp) {
     const logEl = document.getElementById('log-lines');
     const div = document.createElement('div');
     div.className = 'log-line ' + (type || 'system');
 
     const timeSpan = document.createElement('span');
     timeSpan.className = 'log-time';
-    const ts = timeNow();
+    const ts = stamp ? new Date(stamp * 1000).toLocaleTimeString('en-US', {hour12: false}) : timeNow();
     timeSpan.textContent = ts;
 
     const iconSpan = document.createElement('span');
@@ -1312,6 +1322,7 @@
 
     // update local state so subsequent clicks reference the right layer
     if (state) state.selected_layer = layerIndex;
+    updateTake(state);
   }
 
   // layer controls (delegation)
@@ -1742,15 +1753,22 @@
     const shell = document.querySelector(`.waveform-shell[data-target="${target}"]`);
     if (shell) {
       shell._optimisticFades = {
-        fadeInPct,
-        fadeOutPct,
+        fadeInPct: fadeInPct ?? shell._optimisticFades?.fadeInPct,
+        fadeOutPct: fadeOutPct ?? shell._optimisticFades?.fadeOutPct,
+        revision: takeKey(state.layers?.[Number(target) - 1]),
         timestamp: Date.now(),
       };
     }
     const body = { target: parseInt(target) };
     if (fadeInPct != null) body.fade_in_pct = fadeInPct;
     if (fadeOutPct != null) body.fade_out_pct = fadeOutPct;
-    const res = await apiPost('/api/loop-fades', body);
+    // Preserve the order of quick keyboard changes while the state feed catches up.
+    const send = () => apiPost('/api/loop-fades', body);
+    const pending = shell?._fadeWrite;
+    const request = pending ? pending.then(send, send) : send();
+    if (shell) shell._fadeWrite = request;
+    const res = await request;
+    if (shell?._fadeWrite === request) delete shell._fadeWrite;
     if (res && res.status === 'error') {
       addLog(res.message || 'loop fade rejected', 'error', '✕');
       if (shell) delete shell._optimisticFades;
@@ -2037,6 +2055,22 @@
     });
 
     fadeHandles.forEach(handle => {
+      handle.addEventListener('keydown', e => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(e.key)) return;
+        const layer = currentLayer();
+        if (!layer?.loop_enabled || layer.state === 'empty') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const left = handle.dataset.fade === 'in';
+        const revision = takeKey(layer);
+        const pending = shell._optimisticFades;
+        const base = left ? layer.loop_fade_in_pct : layer.loop_fade_out_pct;
+        const value = pending?.revision === revision && Date.now() - pending.timestamp < 1200
+          ? (left ? pending.fadeInPct : pending.fadeOutPct) ?? base ?? 0 : base || 0;
+        const delta = (e.key === 'ArrowRight') === left ? 1 : -1;
+        const next = e.key === 'Home' ? 0 : Math.max(0, Math.min(100, value + delta * (e.shiftKey ? 1 : 0.1)));
+        commitLoopFades(target, left ? next : null, left ? null : next);
+      });
       handle.addEventListener('pointerdown', (e) => {
         const layer = currentLayer();
         if (!layer || !layer.loop_enabled || layer.state === 'empty') return;
@@ -2097,25 +2131,158 @@
     drawWaveform(canvas, layer, getCachedWaveform(layer, canvas));
   }
 
+  const take = name => document.getElementById('take-' + name);
+  const selectedSlot = () => (state.selected_layer ?? 0) + 1;
+  const selectedTake = () => state.layers?.[selectedSlot() - 1];
+  let editorRevision = '';
+  let panDraft = null;
+  const takeKey = layer => [layer?.take_id, layer?.audio_id, layer?.waveform_revision].join('|');
+  function updateTakeClock(s) {
+    take('clock').textContent = formatElapsed(s.recording ? s.recording_seconds : 0);
+  }
+  function setZoom() {
+    const zoom = take('tools').hidden ? 1 : Number(take('zoom').value) || 1;
+    document.querySelectorAll('.waveform-shell').forEach(shell => {
+      const active = Number(shell.dataset.target) === selectedSlot();
+      const width = (active ? 100 * zoom : 100) + '%';
+      if (shell.style.width === width) return;
+      shell.parentElement.classList.toggle('zoomed', active && zoom > 1);
+      shell.style.width = width;
+      const layer = state.layers?.[Number(shell.dataset.target) - 1];
+      if (layer) {
+        redrawWaveformForShell(shell, layer);
+        ensureWaveform(layer, shell.querySelector('canvas'));
+      }
+    });
+  }
+  function readSelection() {
+    const layer = selectedTake();
+    if (!layer) return;
+    const duration = layer.duration;
+    const step = Number(take('step').value) || 0.01;
+    const value = name => Math.round(Number(take(name).value) / step) * step;
+    const start = value('start');
+    const end = Math.min(duration, value('end'));
+    const valid = take('start').value !== '' && take('end').value !== '' &&
+      start >= 0 && end > start && Number(take('end').value) <= duration + 0.0005;
+    take('apply').disabled = !valid;
+    take('length').textContent = valid ? (end - start).toFixed(3) + ' s' : 'Check range';
+    if (valid) return [100 * start / duration, 100 * end / duration];
+  }
+  function updateTake(s) {
+    const layer = s.layers?.[s.selected_layer ?? 0];
+    const slot = (s.selected_layer ?? 0) + 1;
+    const active = s.layers?.find(row => row.state === 'recording')?.slot || slot;
+    const ready = s.audio_running !== false && s.input_available !== false;
+    const editable = layer?.duration > 0 && layer.state !== 'recording';
+    take('slot').textContent = 'L' + slot + (layer?.muted ? ' muted' : layer?.solo ? ' solo' : ' selected');
+    take('toggle').textContent = s.recording_finishing ? 'Finishing L' + active :
+      s.recording ? 'Stop L' + active : 'Record L' + slot;
+    take('toggle').disabled = btnRecord.disabled = !!s.recording_finishing || (!s.recording && !ready);
+    take('toggle').classList.toggle('active', !!s.recording);
+    updateTakeClock(s);
+    take('overdub').textContent = 'Overdub L' + slot;
+    take('overdub').disabled = document.getElementById('btn-overdub').disabled = !!s.recording || !ready || !editable;
+    take('retrigger').hidden = !layer?.one_shot;
+    take('retrigger').disabled = !editable;
+    take('status').textContent = (ws?.readyState === WebSocket.OPEN ? 'Connected' : 'Offline')
+      + (ready ? ' · input ready · ' : ' · input unavailable · ') + generationChoice().provider;
+    take('edit').disabled = !editable;
+    if (!editable) take('tools').hidden = true;
+    take('edit').textContent = take('tools').hidden ? 'Edit L' + slot : 'Close edit';
+    take('edit').setAttribute('aria-expanded', String(!take('tools').hidden));
+    const revision = [slot, layer?.audio_id, layer?.waveform_revision, layer?.loop_enabled,
+      layer?.loop_start_pct, layer?.loop_end_pct, editable].join('|');
+    if (editorRevision !== revision) {
+      editorRevision = revision;
+      if (editable) {
+        take('start').value = (layer.loop_enabled ? layer.loop_start_seconds || 0 : 0).toFixed(3);
+        take('end').value = (layer.loop_enabled ? layer.loop_end_seconds || layer.duration : layer.duration).toFixed(3);
+        readSelection();
+      }
+      setZoom();
+    }
+    if (panDraft && (panDraft.slot !== slot || panDraft.key !== takeKey(layer))) {
+      panDraft = null;
+      take('pan').blur();
+    }
+    if (!panDraft) take('pan').value = (layer?.pan || 0).toFixed(2);
+    take('unity').textContent = 'Gain ' + (layer?.volume ?? 1).toFixed(2) + ' · Unity';
+  }
+  function selectSlot(slot) {
+    _optimisticSelectLayer(slot - 1);
+    sendCommand('select layer ' + slot);
+  }
+  function overdubSelected() {
+    if (!take('overdub').disabled) sendCommand('overdub layer ' + selectedSlot());
+  }
+  take('toggle').addEventListener('click', () => state.recording ? stopRecording() : startRecording());
+  take('overdub').addEventListener('click', overdubSelected);
+  take('retrigger').addEventListener('click', () => sendCommand('retrigger layer ' + selectedSlot()));
+  take('edit').addEventListener('click', () => {
+    take('tools').hidden = !take('tools').hidden;
+    updateTake(state);
+    setZoom();
+    if (!take('tools').hidden) take('start').focus();
+  });
+  take('tools').addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      take('tools').hidden = true;
+      updateTake(state);
+      setZoom();
+      take('edit').focus();
+    }
+  });
+  for (const field of ['start', 'end']) take(field).addEventListener('input', readSelection);
+  take('step').addEventListener('change', () => {
+    take('start').step = take('end').step = take('step').value;
+    readSelection();
+  });
+  take('apply').addEventListener('click', () => {
+    const range = readSelection();
+    if (range) commitLoopRegion(selectedSlot(), range[0], range[1], true);
+  });
+  take('full').addEventListener('click', () => {
+    editorRevision = '';
+    commitLoopRegion(selectedSlot(), 0, 100, false);
+  });
+  take('zoom').addEventListener('change', setZoom);
+  take('pan').addEventListener('focus', () => {
+    panDraft = {slot: selectedSlot(), key: takeKey(selectedTake())};
+  });
+  take('pan').addEventListener('change', () => {
+    if (!panDraft || panDraft.slot !== selectedSlot() || panDraft.key !== takeKey(selectedTake())) return;
+    const value = Math.max(-1, Math.min(1, Number(take('pan').value)));
+    if (Number.isFinite(value)) sendFader(panDraft.slot, 'pan', value, true);
+    take('pan').value = value.toFixed(2);
+  });
+  take('pan').addEventListener('blur', () => { panDraft = null; });
+  take('center').addEventListener('click', () => sendFader(selectedSlot(), 'pan', 0, true));
+  take('unity').addEventListener('click', () => sendFader(selectedSlot(), 'volume', 1, true));
+
   async function startRecording() {
-    if (state.recording) return;
+    if (state.recording || take('toggle').disabled || state.input_available === false) return;
     state.recording = true;
     btnRecord?.classList.add('active');
-    const res = await apiPost('/api/record', { duration: null });
+    updateTake(state);
+    const res = await apiPost('/api/record', { target: selectedSlot(), duration: null });
     if (res && res.status === 'ok' && res.recording) {
       addLog(res.message || 'recording started', 'record', '●');
       return;
     }
     state.recording = false;
     btnRecord?.classList.remove('active');
+    updateTake(state);
     addLog('record failed: ' + (res?.message || 'unknown'), 'error', '✕');
   }
 
   async function stopRecording() {
     const res = await apiPost('/api/stop');
-    state.recording = false;
-    btnRecord?.classList.remove('active');
     if (res && res.status === 'ok') {
+      state.recording = false;
+      btnRecord?.classList.remove('active');
+      updateTake(state);
       addLog(res.message || 'recording stopped', 'system', '⏹');
     } else {
       addLog('stop failed: ' + (res?.message || 'unknown'), 'error', '✕');
@@ -2174,6 +2341,8 @@
     btn.classList.toggle('active', !!isRecording);
     btn.classList.toggle('recording', !!isRecording);
     btn.disabled = finishing;
+    btn.setAttribute('aria-label', finishing ? 'Saving master output' :
+      isRecording ? 'Stop master recording' : 'Record master output');
     btn.setAttribute('aria-busy', String(finishing));
     btn.setAttribute('aria-pressed', String(!!isRecording));
     btn.setAttribute(
@@ -2253,14 +2422,7 @@
   }
 
   // other transport — DSP effects moved to fx-palette popover
-  const transportCommands = {
-    'btn-overdub': 'overdub',
-  };
-
-  Object.entries(transportCommands).forEach(([id, cmd]) => {
-    const btn = document.getElementById(id);
-    if (btn) btn.addEventListener('click', () => sendCommand(cmd));
-  });
+  document.getElementById('btn-overdub').addEventListener('click', overdubSelected);
 
   const fxPalette = document.getElementById('fx-palette');
   const btnFx = document.getElementById('btn-fx');
@@ -2821,7 +2983,7 @@
 
     // single-key shortcuts must never fire while typing in a field/select
     // (settings inputs, SA3 fields, engine selectors, …)
-    if (isTextEditing) return;
+    if (isTextEditing || e.repeat) return;
 
     switch (e.key) {
       case 'r':
@@ -2829,21 +2991,21 @@
         else startRecording();
         break;
       case 'R': sendCommand('reverse'); break; // shift-R = reverse
-      case 'o': sendCommand('overdub'); break;
-      case '1': sendCommand('select layer 1'); break;
-      case '2': sendCommand('select layer 2'); break;
-      case '3': sendCommand('select layer 3'); break;
-      case '4': sendCommand('select layer 4'); break;
+      case 'o': overdubSelected(); break;
+      case '1': selectSlot(1); break;
+      case '2': selectSlot(2); break;
+      case '3': selectSlot(3); break;
+      case '4': selectSlot(4); break;
       case '[': {
         const cur = state.selected_layer || 0;
         const prev = Math.max(0, cur - 1) + 1;
-        sendCommand('select layer ' + prev);
+        selectSlot(prev);
         break;
       }
       case ']': {
         const cur = state.selected_layer || 0;
         const next = Math.min((state.layers?.length || 4) - 1, cur + 1) + 1;
-        sendCommand('select layer ' + next);
+        selectSlot(next);
         break;
       }
       case 'm': sendCommand('mute'); break;
@@ -3033,14 +3195,14 @@
     { group: 'transport', label: 'Undo', icon: '↶', shortcut: '⌘Z', action: () => performUndo() },
     { group: 'transport', label: 'Redo', icon: '↷', shortcut: '⇧⌘Z', action: () => performRedo() },
     { group: 'transport', label: 'Master Record Start/Stop', icon: '●', action: () => { if (state.master_recording) stopMasterRecording(); else startMasterRecording(); } },
-    { group: 'transport', label: 'Overdub', icon: '⊕', shortcut: 'o', action: () => sendCommand('overdub') },
+    { group: 'transport', label: 'Overdub', icon: '⊕', shortcut: 'o', action: () => overdubSelected() },
     { group: 'transport', label: 'Silence audio', icon: '⊘', shortcut: 'k', action: () => sendCommand('kill audio') },
     { group: 'transport', label: 'Reset session…', icon: '↺', action: resetSession },
     // layers
-    { group: 'layers', label: 'Select Layer 1', icon: 'L1', shortcut: '1', action: () => sendCommand('select layer 1') },
-    { group: 'layers', label: 'Select Layer 2', icon: 'L2', shortcut: '2', action: () => sendCommand('select layer 2') },
-    { group: 'layers', label: 'Select Layer 3', icon: 'L3', shortcut: '3', action: () => sendCommand('select layer 3') },
-    { group: 'layers', label: 'Select Layer 4', icon: 'L4', shortcut: '4', action: () => sendCommand('select layer 4') },
+    { group: 'layers', label: 'Select Layer 1', icon: 'L1', shortcut: '1', action: () => selectSlot(1) },
+    { group: 'layers', label: 'Select Layer 2', icon: 'L2', shortcut: '2', action: () => selectSlot(2) },
+    { group: 'layers', label: 'Select Layer 3', icon: 'L3', shortcut: '3', action: () => selectSlot(3) },
+    { group: 'layers', label: 'Select Layer 4', icon: 'L4', shortcut: '4', action: () => selectSlot(4) },
     { group: 'layers', label: 'Mute Selected', icon: 'M', shortcut: 'm', action: () => sendCommand('mute') },
     { group: 'layers', label: 'Clear Selected', icon: '⌫', action: () => { const t = (state.selected_layer || 0) + 1; clearLayer(t); } },
     // dsp
