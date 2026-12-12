@@ -356,13 +356,14 @@ def resolve_session_folder(session_dir: Path, name: str) -> Path:
 def load_session_folder(folder: Path, manager: LayerManager, *, resample: bool = False) -> dict:
     """Validate and convert the entire archive before publishing any of it."""
     staged, meta = read_archive(folder, manager.sample_rate, manager.channels, resample=resample)
+    staged.prepare_fast_playback()
     from oram.service.history import restore_layer, snapshot_layer
 
     with manager.edit_lock:
         if manager._capture is not None or manager.sample_rate != staged.sample_rate:
             raise ValueError("destination changed during load")
         for live, loaded in zip(manager.layers, staged.layers, strict=True):
-            restore_layer(live, snapshot_layer(loaded))
+            restore_layer(live, snapshot_layer(loaded), prepared=loaded._aa_cache)
         manager.selected = staged.selected
     return meta
 

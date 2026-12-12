@@ -14,6 +14,7 @@ import numpy as np
 import soundfile as sf
 
 from oram.audio.layer import LayerManager
+from oram.audio.mixer import Mixer, MixerWorkspace
 from oram.audio.realtime import RealAudioEngine
 from oram.service.runtime import waveform_peaks
 from oram.types import LayerMode, OramSession
@@ -155,7 +156,7 @@ def alias():
             if label == "warm":
                 manager.refresh_antialias_caches()
             layer.playhead, layer._phase = 0, 0.0
-            out = engine.mixer.mix_block_and_advance(manager.layers, 512, workspace=engine._workspace)
+            out = Mixer(RATE).mix_block_and_advance(manager.layers, 512, workspace=engine._workspace)
             emit("alias", state=label, hz=hz, speed=speed,
                  rms_dbfs=round(float(20 * np.log10(np.sqrt(np.mean(out**2)))), 2))
 
@@ -175,6 +176,45 @@ def cold():
         emit("cold", rate=RATE, speed=7.92, block=block, blocks=len(times), first_us=round(times[0], 2),
              p50_p99_p999_max_us=np.percentile(times, [50, 99, 99.9, 100]).round(2).tolist(),
              over_half=int((times > budget / 2).sum()), over=int((times > budget).sum()))
+
+
+def sampler(ratio):
+    # Separate process per case. Compare against an offline render that
+    # uses no prepared cache, so muting a late voice cannot pass.
+    rate = 44100
+    block, voices, transpose, cents = (64, 4, 72, 0) if ratio == 64 else (512, 1, 120, 1200)
+    layers = LayerManager(rate)
+    t = np.arange(4093) / rate
+    for i, layer in enumerate(layers.layers[:voices]):
+        low = 0.13 * np.sin(2 * np.pi * 73 * t + i)
+        high = 0.05 * np.sin(2 * np.pi * 2011 * t + i)
+        layers.assign_buffer(layer, np.column_stack((low + high, low - high)))
+        layer.layer_mode = LayerMode.SAMPLER
+        layer.sampler.transpose, layer.sampler.fine_tune = transpose, cents
+    offline = layers.snapshot()
+    session = OramSession(id="sampler", scene="sampler", sample_rate=rate, layers=layers.layers)
+    started = time.perf_counter()
+    engine = RealAudioEngine(session, layers, sample_rate=rate, block_size=block)
+    setup = time.perf_counter() - started
+    x = np.zeros((block, 2), np.float32)
+    output = np.empty((16, block, 2), np.float32)
+    times = np.empty(len(output))
+    for i, out in enumerate(output):
+        started = time.perf_counter_ns()
+        engine._audio_callback(x, out, block, None, None)
+        times[i] = (time.perf_counter_ns() - started) / 1000
+    reader, workspace = Mixer(rate), MixerWorkspace.create(block)
+    delta = 0.0
+    for out in output:
+        reference = reader.mix_block_and_advance(offline.layers, block, workspace=workspace)
+        delta = max(delta, float(np.max(np.abs(reference - out))))
+    emit("sampler", rate=rate, block=block, speed=ratio, voices=voices, blocks=len(times),
+         setup_ms=round(1000 * setup, 2), first_us=round(times[0], 2),
+         p50_p99_p999_max_us=np.percentile(times, [50, 99, 99.9, 100]).round(2).tolist(),
+         over_half=int((times > block * 0.5e6 / rate).sum()), over=engine.callback_overruns,
+         errors=engine._callback_error_count, max_delta=delta, peak=float(np.max(np.abs(output))))
+    if delta > 2e-7 or not np.any(output) or engine._callback_error_count:
+        raise RuntimeError("sampler playback did not match its reference")
 
 
 def memory():
@@ -212,6 +252,7 @@ if __name__ == "__main__":
     parser.add_argument("run", type=int)
     parser.add_argument("--long", action="store_true")
     parser.add_argument("--clients", action="store_true")
+    parser.add_argument("--sampler", type=int, choices=(64, 2048))
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--alias", action="store_true")
     parser.add_argument("--writer", action="store_true")
@@ -222,6 +263,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         if args.alias:
             alias()
+        elif args.sampler:
+            sampler(args.sampler)
         elif args.cold:
             cold()
         elif args.clients:

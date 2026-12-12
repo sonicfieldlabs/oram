@@ -12,6 +12,9 @@ from oram.types import Layer, LayerMode
 # A decimal speed can put a mathematically exact wrap a few ulps *before*
 # the seam. At a one-sided fade that can turn a full sample into silence.
 PHASE_EPSILON = 1e-8
+# Above the maximum looper ratio, the source window per output block
+# grows too quickly for on-demand filtering on the device thread.
+LIVE_FILTER_LIMIT = 8.0
 
 
 def snap_frame(value: float) -> float:
@@ -123,3 +126,9 @@ class FilteredRegion(NamedTuple):
             self.source is layer.buffer and self.start == playback.start
             and self.end == playback.end and self.key == antialias_key(playback.speed)
         )
+
+
+def waiting_for_filter(layer: Layer, playback: Playback) -> bool:
+    """Live voices above the looper range require an exact, ready source."""
+    cache = layer._aa_cache
+    return playback.speed > LIVE_FILTER_LIMIT and (cache is None or not cache.matches(layer, playback))

@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from oram.audio.transport import absolute_position
+from oram.audio.transport import FilteredRegion, absolute_position
 from oram.types import Layer, LayerState, OramSession
 
 DEFAULT_HISTORY_LIMIT = 48
@@ -62,7 +62,9 @@ def snapshot_layer(layer: Layer) -> dict[str, Any]:
     return values
 
 
-def restore_layer(layer: Layer, snapshot: dict[str, Any], *, invalidate_effects: bool = True) -> None:
+def restore_layer(
+    layer: Layer, snapshot: dict[str, Any], *, invalidate_effects: bool = True, prepared: FilteredRegion | None = None,
+) -> None:
     """Apply a full take or just the controls written by one edit."""
     audio = "buffer" in snapshot
     with layer._buf_lock:
@@ -80,7 +82,8 @@ def restore_layer(layer: Layer, snapshot: dict[str, Any], *, invalidate_effects:
             layer.buffer.setflags(write=False)
             layer.take_version += 1
             layer.waveform_revision += 1
-            layer._aa_cache = layer._swap_fade = None
+            layer._aa_cache = prepared
+            layer._swap_fade = None
             if not 0 <= layer.playhead < layer.length_samples:
                 layer.playhead, layer._phase = 0, 0.0
         if invalidate_effects and (audio or "speed" in snapshot):

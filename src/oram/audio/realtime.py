@@ -4,10 +4,9 @@ captures input from the system microphone and plays back
 mixed layers through the system output. uses a callback-based
 approach for low-latency I/O.
 
-SAFETY RULES:
-- audio callback must not allocate, spawn threads, or do I/O.
-- recording uses pre-allocated RingBuffer instead of list.append.
-- buffer swaps are atomic reference swaps between callback blocks.
+The callback uses pre-allocated rings and mixer workspaces. Master capture
+queues a private copy of each block. NumPy can also use internal scratch.
+File I/O, take publication and full-region filtering run on other threads.
 """
 
 from __future__ import annotations
@@ -49,7 +48,8 @@ class RealAudioEngine:
     ):
         self.session = session
         self.layers = layer_manager
-        self.mixer = Mixer(sample_rate=sample_rate, channels=2)
+        self.layers.prepare_fast_playback()
+        self.mixer = Mixer(sample_rate=sample_rate, channels=2, realtime=True)
         self.sample_rate = sample_rate
         self.block_size = block_size
         self.input_device = input_device
@@ -414,8 +414,7 @@ class RealAudioEngine:
     def _audio_callback(self, indata, outdata, frames, time_info, status):
         """duplex audio callback — captures input and plays output.
 
-        SAFETY: no allocations, no thread spawns, no I/O.
-        Uses pre-allocated ring buffers and mixer workspace.
+        Reuse the recording and mixing buffers. No file I/O or thread creation.
         """
         started = time.perf_counter_ns()
         try:

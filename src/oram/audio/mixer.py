@@ -35,7 +35,7 @@ import numpy as np
 # Resolve NumPy's lazy FFT import before any audio callback is possible.
 from numpy.fft import irfft, rfft
 
-from oram.audio.transport import PHASE_EPSILON, Playback, antialias_key, playback_transport
+from oram.audio.transport import PHASE_EPSILON, Playback, antialias_key, playback_transport, waiting_for_filter
 from oram.types import LayerMode, LoopLayer
 
 # limiter release time constant (seconds): the gain recovers ~63% of the way
@@ -121,7 +121,8 @@ class MixerWorkspace:
 class Mixer:
     """mixes active layers into a stereo output block."""
 
-    def __init__(self, sample_rate: int = 44100, channels: int = 2):
+    def __init__(self, sample_rate: int = 44100, channels: int = 2, *, realtime: bool = False):
+        self.realtime = realtime
         self.sample_rate = sample_rate
         self.channels = channels
         self._fast_unity = os.environ.get("ORAM_FAST_UNITY", "1") != "0"
@@ -203,8 +204,7 @@ class Mixer:
         self._apply_limiter_inplace(master, workspace)
         return master
 
-    @staticmethod
-    def _has_active_solo(layers: list[LoopLayer]) -> bool:
+    def _has_active_solo(self, layers: list[LoopLayer]) -> bool:
         for layer in layers:
             lock = getattr(layer, "_buf_lock", None)
             if lock is None:
@@ -213,6 +213,8 @@ class Mixer:
                 continue
             with lock:
                 if layer.solo and not layer.is_empty:
+                    if self.realtime and waiting_for_filter(layer, playback_transport(layer)):
+                        continue
                     return True
         return False
 
@@ -230,6 +232,9 @@ class Mixer:
                 layer.playhead, layer._phase, layer._clock = 0, 0.0, None
                 return None
             playback = playback_transport(layer)
+            if self.realtime and waiting_for_filter(layer, playback):
+                # Keep the first transient in place while the worker rebuilds.
+                return None
             playback.advance(layer, block_size)
             if (any_solo and not layer.solo) or (not any_solo and layer.muted):
                 layer._swap_fade = None
@@ -275,6 +280,13 @@ class Mixer:
         if workspace is None:
             workspace = MixerWorkspace.create(block_size, channels=buf.shape[1])
         if filtered:
+            # A long, strongly transposed sampler may use a smaller
+            # periodic grid. Map the reverse origin (last source sample)
+            # as well as the forward phase to that grid.
+            if len(buf) != length:
+                scale = len(buf) / length
+                phase = (phase + int(reverse)) * scale - int(reverse)
+                speed *= scale
             start, end = 0, len(buf)
         elif speed > 1.001:
             # The same zero-phase low pass runs over a periodic window until

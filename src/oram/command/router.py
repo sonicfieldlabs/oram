@@ -467,6 +467,10 @@ class ActionRouter:
         rendered = [] if speed else [
             self._render_effect(buf, rate, action, layer.slot) for layer, _, buf, rate in sources
         ]
+        prepared = [
+            self.layers.prepare_effect_sampler(sources[i][0], audio)
+            for i, (audio, _) in enumerate(rendered)
+        ]
         with self.layers.edit_lock:
             if any(layer.state == LayerState.RECORDING or layer.take_version != version or layer._effect_epoch != epoch
                    for (layer, version, _, _), (_, epoch) in zip(sources, jobs, strict=True)):
@@ -479,7 +483,7 @@ class ActionRouter:
                     else:
                         audio, updates = rendered[i]
                         self.layers.swap_buffer(
-                            layer, audio, source_length=len(source), crossfade_ms=8.0,
+                            layer, audio, source_length=len(source), crossfade_ms=8.0, prepared=prepared[i],
                             metadata_update=lambda target, changes=updates: self._commit_dsp_metadata(
                                 target, action.effect, changes
                             ),
@@ -1238,6 +1242,7 @@ class ActionRouter:
         try:
             folder = resolve_session_folder(self.session_dir, action.name)
             staged, meta = read_archive(folder, rate, self.layers.channels, resample=True)
+            staged.prepare_fast_playback()
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             return ActionResult.reject(f"cannot open session: {exc}")
         with self.layers.edit_lock:
@@ -1248,7 +1253,7 @@ class ActionRouter:
                 self.kill_all_audio()
                 self._pending_clear_target = None
                 for live, loaded in zip(self.layers.layers, staged.layers, strict=True):
-                    restore_layer(live, snapshot_layer(loaded))
+                    restore_layer(live, snapshot_layer(loaded), prepared=loaded._aa_cache)
                 self.layers.selected = self.session.selected_layer = staged.selected
                 self.session.layers = self.layers.layers
                 self.session.id = meta["session"]

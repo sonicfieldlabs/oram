@@ -688,7 +688,7 @@ static void checkConcurrentCapture (int block, int blocks)
     }
 }
 
-static void checkSaveSize()
+static void checkSaveSize (bool editLoad)
 {
     OramAudioCore core;
     core.prepare (48000, 512, 2);
@@ -697,14 +697,31 @@ static void checkSaveSize()
         require (core.loadAudioToFirstEmpty (source, 48000) == slot, "four 30 s layers");
     core.selectLayer (2);
     require (core.startRecordingSelected (true), "overdub before host snapshot");
-    runBlocks (core, 64, 512, 0.01f);
-    juce::MemoryOutputStream state;
-    core.writeStateToStream (state);
-    auto* bytes = static_cast<const uint8_t*> (state.getData());
+    const int saves = editLoad ? 8 : 1;
     uint64_t digest = 14695981039346656037ULL;
-    for (size_t i = 0; i < state.getDataSize(); ++i)
-        digest = (digest ^ bytes[i]) * 1099511628211ULL;
-    std::cout << "bytes=" << state.getDataSize() << " fnv1a=" << digest << std::endl;
+    size_t total = 0;
+    double cpu = 0.0;
+    for (int run = 0; run < saves; ++run)
+    {
+        // Fix work and payload on both revisions. This is a cost control,
+        // separate from the unconstrained concurrent editor in --stress.
+        const auto started = std::clock();
+        juce::MemoryOutputStream state;
+        if (editLoad)
+            for (int i = 0; i < 64; ++i)
+            {
+                core.setSelectedPan (i % 2 ? -0.25f : 0.25f);
+                core.snapshot();
+            }
+        runBlocks (core, 64, 512, 0.01f);
+        core.writeStateToStream (state);
+        cpu += (double) (std::clock() - started) / CLOCKS_PER_SEC;
+        total += state.getDataSize();
+        auto* bytes = static_cast<const uint8_t*> (state.getData());
+        for (size_t i = 0; i < state.getDataSize(); ++i)
+            digest = (digest ^ bytes[i]) * 1099511628211ULL;
+    }
+    std::cout << "bytes=" << total << " fnv1a=" << digest << " saves=" << saves << " cpu=" << cpu << std::endl;
 }
 
 static void checkLongPlayback()
@@ -892,9 +909,9 @@ int main (int argc, char** argv)
             return checkTakeOrigin (false);
         if (argc == 2 && std::string (argv[1]) == "--timed-origin")
             return checkTakeOrigin (true);
-        if (argc == 2 && std::string (argv[1]) == "--save-size")
+        if (argc == 2 && (std::string (argv[1]) == "--save-size" || std::string (argv[1]) == "--save-edits"))
         {
-            checkSaveSize();
+            checkSaveSize (std::string (argv[1]) == "--save-edits");
             return 0;
         }
         if (argc == 2 && std::string (argv[1]) == "--long")

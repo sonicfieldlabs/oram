@@ -16,7 +16,15 @@ from dataclasses import fields, replace
 import numpy as np
 
 from oram.audio.mixer import Mixer
-from oram.audio.transport import FilteredRegion, absolute_position, antialias_key, playback_transport, snap_frame
+from oram.audio.transport import (
+    LIVE_FILTER_LIMIT,
+    FilteredRegion,
+    absolute_position,
+    antialias_key,
+    playback_transport,
+    snap_frame,
+    waiting_for_filter,
+)
 from oram.constants import MAX_LAYERS
 from oram.dsp.safety import coerce_audio_buffer, smoothstep
 from oram.types import GenerationEngine, Layer, LayerMode, LayerState, ListeningRoute, SourceType
@@ -150,6 +158,9 @@ class LayerManager:
             # the source stable while other slots and Silence remain usable.
             if overdub:
                 self.overdub(staged, buffer, transport=transport)
+                if playback_transport(staged).speed > LIVE_FILTER_LIMIT:
+                    # A preparation failure must never discard a recorded take.
+                    self._try_prepare(staged)
             else:
                 self.assign_recording(staged, buffer)
             with self.edit_lock:
@@ -169,6 +180,7 @@ class LayerManager:
                     layer.duration_seconds = staged.duration_seconds
                     layer.waveform_data = staged.waveform_data
                     self._new_audio(layer, new_take=not overdub)
+                    layer._aa_cache = staged._aa_cache
                 self.release_capture(capture_id, True)
         finally:
             self.release_capture(capture_id)
@@ -222,6 +234,18 @@ class LayerManager:
             self._new_audio(layer, new_take=True)
         layer.compute_waveform()
 
+    def prepare_effect_sampler(self, layer: Layer, audio: np.ndarray) -> FilteredRegion | None:
+        """Stage a transposed effect result on its DSP worker, before publication."""
+        if playback_transport(layer).speed <= LIVE_FILTER_LIMIT:
+            return None
+        staged = copy_layer(layer)
+        staged.buffer = coerce_audio_buffer(audio)
+        staged.buffer.setflags(write=False)
+        self._clamp_loop_region(staged)
+        staged._aa_cache = None
+        self.refresh_antialias_cache(staged)
+        return staged._aa_cache
+
     def swap_buffer(
         self,
         layer: Layer,
@@ -232,6 +256,7 @@ class LayerManager:
         source_length: int | None = None,
         metadata_update=None,
         expected_revision: int | None = None,
+        prepared: FilteredRegion | None = None,
         crossfade_ms: float = 0.0,
     ) -> None:
         """atomically swap a layer's buffer + metadata under its lock.
@@ -244,7 +269,7 @@ class LayerManager:
         is hearing into the new buffer over that time, so the swap does not
         click. the fade is played once; the new buffer itself is unchanged.
         """
-        new_buf = coerce_audio_buffer(new_buf)
+        new_buf = prepared.source if prepared is not None else coerce_audio_buffer(new_buf)
         if new_buf.shape[0] == 0:
             raise ValueError("audio buffer must contain at least one sample")
 
@@ -258,6 +283,8 @@ class LayerManager:
             if crossfade_ms > 0.0 and old_buf.shape[0] > 0 and layer.sample_rate > 0:
                 fade = int(layer.sample_rate * crossfade_ms / 1000.0)
                 fade = min(fade, old_buf.shape[0], new_buf.shape[0])
+            if fade >= 2 and waiting_for_filter(layer, playback_transport(layer)):
+                fade = 0  # the pending sampler has no outgoing audio
             swap_fade = self._capture_swap_fade(layer, fade) if fade >= 2 else None
             layer.buffer = new_buf
             if layer.sample_rate > 0:
@@ -277,6 +304,7 @@ class LayerManager:
             layer._swap_fade = swap_fade
             new_buf.setflags(write=False)
             self._new_audio(layer, new_take=False)
+            layer._aa_cache = prepared
         layer.compute_waveform()
 
     @staticmethod
@@ -288,6 +316,12 @@ class LayerManager:
         return SwapFade(faded_tail=faded_tail, ramp=ramp[:, np.newaxis].astype(np.float32))
 
     # --- band-limited playback for speeds above unity ---
+
+    def prepare_fast_playback(self) -> None:
+        """Build expensive sampler regions before a stream or session goes live."""
+        for layer in self.layers:
+            if not layer.is_empty and playback_transport(layer).speed > LIVE_FILTER_LIMIT:
+                self._try_prepare(layer)
 
     def start_filter_worker(self, stop: threading.Event) -> threading.Thread:
         def prepare():
@@ -302,18 +336,21 @@ class LayerManager:
     def refresh_antialias_caches(self) -> None:
         """Prepare sped-up playback outside the audio callback."""
         for layer in self.layers:
-            if not layer._aa_build.acquire(blocking=False):
-                continue
-            try:
-                self.refresh_antialias_cache(layer)
-                self._filter_errors.pop(layer.slot, None)
-            except Exception as exc:
-                message = f"{type(exc).__name__}: {exc}"
-                if self._filter_errors.get(layer.slot) != message:
-                    log.exception("speed preparation failed for layer %d", layer.slot + 1)
-                    self._filter_errors[layer.slot] = message
-            finally:
-                layer._aa_build.release()
+            self._try_prepare(layer)
+
+    def _try_prepare(self, layer: Layer) -> None:
+        if not layer._aa_build.acquire(blocking=False):
+            return
+        try:
+            self.refresh_antialias_cache(layer)
+            self._filter_errors.pop(layer.slot, None)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            if self._filter_errors.get(layer.slot) != message:
+                log.exception("speed preparation failed for layer %d", layer.slot + 1)
+                self._filter_errors[layer.slot] = message
+        finally:
+            layer._aa_build.release()
 
     @staticmethod
     def refresh_antialias_cache(layer: Layer) -> None:
@@ -333,7 +370,7 @@ class LayerManager:
         # Only the audible region is periodic. The immutable source identity
         # also distinguishes revisions that have identical loop boundaries.
         start, end = playback.start, playback.end
-        if buf[start:end].nbytes > MAX_FILTER_BYTES:
+        if key <= LIVE_FILTER_LIMIT and buf[start:end].nbytes > MAX_FILTER_BYTES:
             with layer._buf_lock:
                 if layer.buffer is buf:
                     layer._aa_cache = None
@@ -739,12 +776,21 @@ class LayerManager:
 
     def set_layer_mode(self, layer: Layer, mode: LayerMode) -> None:
         """set the behavior mode for a layer."""
+        prepared = None
+        if mode == LayerMode.SAMPLER and not layer.is_empty:
+            staged = copy_layer(layer)
+            staged.layer_mode = mode
+            if playback_transport(staged).speed > LIVE_FILTER_LIMIT:
+                self._try_prepare(staged)
+                prepared = staged._aa_cache
         with layer._buf_lock:
             layer.layer_mode = mode
             if mode == LayerMode.LOOPER:
                 layer.looper.enabled = True
             elif mode == LayerMode.SAMPLER:
                 layer.looper.enabled = False
+                if prepared is not None and prepared.matches(layer, playback_transport(layer)):
+                    layer._aa_cache = prepared
             elif mode == LayerMode.RECORDER:
                 layer.looper.enabled = False
 
@@ -800,15 +846,34 @@ def _band_limit_for_speed(
     zero-phase (forward-backward) and filtered circularly, so the loop seam
     stays continuous.
     """
+    length = buf.shape[0]
+    # Large transpositions only need a fraction of the source bandwidth.
+    # For oversized regions keep one uniformly spaced, periodic grid. Cap
+    # the cutoff at its own Nyquist as well as the target playback Nyquist.
+    capacity = max(1, MAX_FILTER_BYTES // (4 * buf.shape[1]))
+    size = min(length, capacity) if speed > LIVE_FILTER_LIMIT else length
+    if speed > LIVE_FILTER_LIMIT and size == length and length <= 65536:
+        # One short sampler cycle fits in a single transform. Use its own
+        # period (including odd lengths) and avoid a large filter import.
+        freq = np.fft.rfftfreq(length)
+        gain = 1 / (1 + (np.tan(np.pi * freq) / math.tan(math.pi * 0.45 / speed)) ** 12)
+        spectrum = np.fft.rfft(buf.astype(np.float64), axis=0)
+        out = np.ascontiguousarray(np.fft.irfft(spectrum * gain[:, None], n=length, axis=0), dtype=np.float32)
+        out.setflags(write=False)
+        return out
+
     from scipy.signal import butter, sosfiltfilt
 
-    length = buf.shape[0]
+    if size < length:
+        from scipy.ndimage import map_coordinates
+
+        speed = max(speed, length / size)
     sos = butter(6, min(0.95, 0.9 / speed), btype="low", output="sos")
     # Keep the original circular boundary conditions. Interior tiles overlap
     # by more than the settling time of the slowest pole in either direction.
     margin = max(256, min(131072, math.ceil(64 * speed)))
     pad = max(margin, min(length, 4096))
-    out = np.empty_like(buf, dtype=np.float32, order="C")
+    out = np.empty((size, buf.shape[1]), dtype=np.float32)
     tile = 131072
     for start in range(0, length, tile):
         if cancelled is not None and cancelled():
@@ -824,7 +889,14 @@ def _band_limit_for_speed(
         else:
             chunk = buf[lo:hi]
         filtered = sosfiltfilt(sos, chunk, axis=0)
-        out[start:end] = filtered[start - lo:end - lo]
+        if size == length:
+            out[start:end] = filtered[start - lo:end - lo]
+        else:
+            first = (start * size + length - 1) // length
+            last = (end * size + length - 1) // length
+            positions = np.arange(first, last, dtype=np.float64) * (length / size) - lo
+            for channel in range(buf.shape[1]):
+                map_coordinates(filtered[:, channel], [positions], output=out[first:last, channel])
     out.setflags(write=False)
     return out
 

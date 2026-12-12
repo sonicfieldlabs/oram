@@ -258,3 +258,136 @@ def test_sampler_cold_filter_after_large_transposition(speed, fast, monkeypatch)
     np.testing.assert_allclose(cold, warm, atol=2e-7)
     if speed >= 16:
         assert np.sqrt(np.mean(cold**2)) < 0.002
+
+
+@pytest.mark.parametrize("semitones,cents,voices,n", [(72, 0, 4, 64), (120, 1200, 1, 512)])
+def test_live_sampler_first_block_is_prepared_and_audible(semitones, cents, voices, n, monkeypatch):
+    from oram.types import LayerMode
+
+    manager = LayerManager()
+    for i, layer in enumerate(manager.layers[:voices]):
+        samples = np.arange(4093) * (2 * np.pi / 4093)
+        manager.assign_buffer(layer, 0.05 + 0.1 * np.cos(samples + i))
+        layer.layer_mode = LayerMode.SAMPLER
+        layer.sampler.transpose, layer.sampler.fine_tune = semitones, cents
+    expected = Mixer().mix_block_and_advance(manager.snapshot().layers, n)
+    assert np.max(np.abs(expected)) > 0.01
+    device = RealAudioEngine(OramSession(id="test", scene="test"), manager, block_size=n)
+    monkeypatch.setattr(device.mixer, "_cold_block", lambda *args: pytest.fail("live sampler filtered on callback"))
+    out = np.empty((n, 2), "f")
+    device._audio_callback(np.zeros_like(out), out, n, None, None)
+    assert device._callback_error_count == 0
+    np.testing.assert_allclose(out, expected, atol=2e-7)
+
+
+def test_pending_sampler_holds_onset_without_silencing_backing():
+    from oram.types import LayerMode
+
+    device = engine()
+    manager = device.layers
+    a, b = manager.layers[:2]
+    manager.assign_buffer(a, np.full((93, 2), 0.125, "f"))
+    manager.assign_buffer(b, np.full((103, 2), 0.25, "f"))
+    b.solo = True
+    b.layer_mode = LayerMode.SAMPLER
+    b.sampler.transpose = 72
+    out = np.empty((64, 2), "f")
+    device._audio_callback(np.zeros_like(out), out, 64, None, None)
+    assert b.playhead == 0 and a.playhead == 64
+    np.testing.assert_allclose(out, 0.125 / np.sqrt(2), atol=2e-7)
+    manager.refresh_antialias_caches()
+    device._audio_callback(np.zeros_like(out), out, 64, None, None)
+    assert b.playhead == 64 * 64 % 103 and a.playhead == 128 % 93
+    np.testing.assert_allclose(out, 0.25 / np.sqrt(2), atol=2e-7)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_oversized_sampler_cache_retains_period_and_origin(reverse, monkeypatch):
+    from oram.types import LayerMode
+
+    manager = LayerManager()
+    layer = manager.layers[0]
+    length = 133003  # second tile and non-integral grid ratio
+    t = np.arange(length) * 2 * np.pi * 73 / length
+    manager.assign_buffer(layer, np.column_stack((np.sin(t), np.cos(t))) * 0.25)
+    layer.layer_mode = LayerMode.SAMPLER
+    layer.sampler.transpose, layer.sampler.fine_tune = 72, -12.5
+    layer.sampler.reverse = reverse
+    layer.playhead, layer._phase = length - 2, length - 1.75
+    manager.prepare_fast_playback()
+    reference = Mixer()._pull_block(layer, 3021)
+    layer._aa_cache = None
+    monkeypatch.setattr(layers, "MAX_FILTER_BYTES", 65536 * 8)
+    manager.prepare_fast_playback()
+    assert layer._aa_cache.audio.nbytes == layers.MAX_FILTER_BYTES
+    out = Mixer(realtime=True).mix_block_and_advance(manager.layers, 3021)
+    np.testing.assert_allclose(out, reference / np.sqrt(2), atol=2e-7)
+
+
+def test_archived_sampler_is_ready_on_publication_and_after_overdub(tmp_path):
+    from oram.archive.session import create_session_folder, load_session_folder
+    from oram.types import LayerMode
+
+    manager = LayerManager()
+    layer = manager.layers[0]
+    manager.assign_buffer(layer, np.full((4093, 2), 0.125, "f"))
+    layer.layer_mode = LayerMode.SAMPLER
+    layer.sampler.transpose = 72
+    session = OramSession(id="test", scene="test", layers=manager.layers)
+    folder = create_session_folder(session, manager, tmp_path, "fast")
+    live = LayerManager()
+    load_session_folder(folder, live)
+    restored = live.layers[0]
+    assert restored._aa_cache.source is restored.buffer
+    capture = live.reserve_capture(restored)
+    live.finish_recording(restored, np.zeros((4, 2), "f"), capture_id=capture, overdub=True)
+    assert restored._aa_cache.source is restored.buffer
+    out = Mixer(realtime=True).mix_block_and_advance(live.layers, 64)
+    np.testing.assert_allclose(out, 0.125 / np.sqrt(2), atol=2e-7)
+
+
+def test_failed_sampler_preparation_preserves_full_overdub_and_can_retry(monkeypatch):
+    from oram.service.runtime import layer_state
+    from oram.types import LayerMode
+
+    manager = LayerManager()
+    layer = manager.layers[0]
+    manager.assign_buffer(layer, np.full((512, 2), 0.125, "f"))
+    layer.sampler.transpose = 72
+    manager.set_layer_mode(layer, LayerMode.SAMPLER)
+    assert layer._aa_cache.source is layer.buffer
+    capture = manager.reserve_capture(layer)
+
+    def fail(*args, **kwargs):
+        raise ValueError("filter unavailable")
+
+    take = np.arange(1, 17, dtype="f").reshape(8, 2) / 64
+    with monkeypatch.context() as patch:
+        patch.setattr(layers, "_band_limit_for_speed", fail)
+        manager.finish_recording(layer, take, capture_id=capture, overdub=True)
+    assert layer_state(layer)["preparing_playback"] and layer._aa_cache is None
+    # Eight input samples at 64x occupy source frames 0, 64, …, 448.
+    np.testing.assert_allclose(layer.buffer[::64], 0.125 + 0.7 * take, atol=1e-7)
+    np.testing.assert_array_equal(layer.buffer[449:], 0.125)
+    manager.refresh_antialias_caches()
+    assert not layer_state(layer).get("preparing_playback")
+    assert layer._aa_cache.source is layer.buffer
+    assert not manager._filter_errors
+
+
+def test_effect_sampler_activates_prepared_trim_with_current_bounds():
+    from oram.types import LayerMode
+
+    manager = LayerManager()
+    layer = manager.layers[0]
+    manager.assign_buffer(layer, np.full((1000, 2), 0.125, "f"))
+    layer.sampler.transpose, layer.sampler.start_point, layer.sampler.end_point = 72, 40, 950
+    manager.set_layer_mode(layer, LayerMode.SAMPLER)
+    new = np.full((400, 2), 0.25, "f")
+    prepared = manager.prepare_effect_sampler(layer, new)
+    assert prepared.source is not layer.buffer
+    assert layer._aa_cache.source is layer.buffer
+    manager.swap_buffer(layer, new, prepared=prepared)
+    assert prepared.start == 40 and prepared.end == 400 and prepared.source is layer.buffer
+    out = Mixer(realtime=True).mix_block_and_advance(manager.layers, 64)
+    np.testing.assert_allclose(out, 0.25 / np.sqrt(2), atol=2e-7)

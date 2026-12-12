@@ -31,7 +31,7 @@ from oram.agent.controller import AgentController
 from oram.audio.engine import MockAudioEngine, UnavailableAudioEngine
 from oram.audio.importer import assign_imported_audio, decode_audio_bytes
 from oram.audio.layer import LayerManager, copy_layer
-from oram.audio.transport import marker_frame
+from oram.audio.transport import marker_frame, playback_transport, waiting_for_filter
 from oram.command.parser import CommandParser
 from oram.command.result import ActionResult, Outcome
 from oram.command.router import ActionRouter
@@ -54,7 +54,7 @@ from oram.gateway.usage import UsageTracker
 from oram.service import stable_audio
 from oram.service.history import HistoryBusy, SessionHistory, fresh_layer_snapshot, restore_layer
 from oram.summon.mock import MockSoundGenerator
-from oram.types import LayerState, Mode, OramSession
+from oram.types import LayerMode, LayerState, Mode, OramSession
 from oram_security import redact_mapping, redact_text
 
 logger = logging.getLogger(__name__)
@@ -187,6 +187,8 @@ def layer_state(layer, layers=None) -> dict[str, Any]:
         "state": layer.state.value,
         "source_type": layer.source_type.value,
         "layer_mode": layer.layer_mode.value,
+        **({"preparing_playback": True} if not empty and layer.layer_mode == LayerMode.SAMPLER
+           and waiting_for_filter(layer, playback_transport(layer)) else {}),
         "duration": round(layer.duration_seconds, 3),
         "muted": layer.muted,
         "solo": layer.solo,

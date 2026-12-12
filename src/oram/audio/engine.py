@@ -151,7 +151,8 @@ class MockAudioEngine:
     ):
         self.session = session
         self.layers = layer_manager
-        self.mixer = Mixer(sample_rate=sample_rate, channels=2)
+        self.layers.prepare_fast_playback()
+        self.mixer = Mixer(sample_rate=sample_rate, channels=2, realtime=True)
         self.sample_rate = sample_rate
         self.block_size = block_size
         self.command_queue: queue.Queue = queue.Queue()
