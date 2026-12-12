@@ -2,7 +2,7 @@
 
 **12 December 2026 · main at `5dd0db12e53b83bdd24ded1769287f41646c0a48` · source version 0.4.3**
 
-The findings below describe the original revision. See [Phase 4 generation and clients](PHASE4.md), [Phase 3 edits and archive recovery](PHASE3.md), [Phase 2 transport](PHASE2.md) and [Phase 1 safeguards](PHASE1.md) for the current status.
+The findings below describe the original revision. See [Phase 5 performance and continuity](PHASE5.md), [Phase 4 generation and clients](PHASE4.md), [Phase 3 edits and archive recovery](PHASE3.md), [Phase 2 transport](PHASE2.md) and [Phase 1 safeguards](PHASE1.md) for the current status.
 
 **Recommendation — hold the next release for take integrity, local routing, transport and export fixes.** The fastest route to a better instrument is to make Record, Stop, Undo, Save and Local predictable across every surface. The existing mixer has useful steady-state headroom on this Mac. A wholesale rewrite would leave the most serious failures intact.
 

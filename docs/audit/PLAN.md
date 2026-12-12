@@ -4,7 +4,7 @@
 
 **Start with Astra at `high` to turn the reproductions into tests. Use `max` for the recording, undo and provider boundaries. Bring Sol in at `high` for an independent review of those fixes before release.** Keep one implementation owner for each subsystem. Ask the reviewer to work from the failing fixture and proposed behavior first, then inspect the changes for missed cases.
 
-Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. The original audit used Astra. Sol later reviewed the implementations of phases 1, 2 and 3 at High effort. Phase 4 used local Astra verification only, per the project owner’s choice. The table preserves the original recommendations.
+Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. The original audit used Astra. Sol later reviewed the implementations of phases 1, 2 and 3 at High effort. Phase 4 used local Astra verification only, per the project owner’s choice. Sol reviewed Phase 5 native concurrency and measurements at XHigh. Astra verified the resulting sampler fixes locally. The table preserves the original recommendations.
 
 | Phase | Deliverable | Astra effort | Use Sol? | Days |
 |---|---|---|---|---:|
@@ -60,7 +60,9 @@ Scope covers G1–G4 and U5–U7. Reuse the existing job endpoint where supporte
 
 **Exit when** two simultaneous jobs get distinct free targets or an explicit busy result, outstanding work cannot repopulate reset/recall, command and API paths share limits, provider timeout cannot trigger an unintended retry and clients recover after a daemon restart. Compare cold and warm local jobs separately when weights are available.
 
-**Phase 5 — remove stalls before chasing throughput.** Work through F1–F3, R6, A4, O1 and the slow paths in U6. First move full-buffer work outside shared locks and separate automatic stop from speed-cache maintenance. Then measure writer pools, shared state frames and the unity-speed mixer shortcut individually. Keep a rollback switch for meaningful backend changes.
+**Phase 5 — implemented and reviewed locally, hardware qualification open.** [Performance, stress results and remaining qualification](PHASE5.md)
+
+Work through F1–F3, R6, A4, O1 and the slow paths in U6. First move full-buffer work outside shared locks and separate automatic stop from speed-cache maintenance. Then measure writer pools, shared state frames and the unity-speed mixer shortcut individually. Keep a rollback switch for meaningful backend changes.
 
 **Exit when** the matched stress test improves across at least three runs without new sample differences or memory regressions. On a nominated reference device, aim for callback p99.9 below half the block interval and zero recorded missing frames, writer drops and native lock misses in a 30-minute four-layer run at the supported default. Test 64 and 128 separately as low-latency profiles. Report every miss, maximum duration, CPU, memory and actual round-trip latency. Treat the timing target as a proposed acceptance threshold to calibrate on supported machines.
 
