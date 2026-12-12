@@ -49,9 +49,11 @@ cmake --build plugins/oram-plugin/build --target ORAMCoreTests ORAMProcessorTest
 ctest --test-dir plugins/oram-plugin/build --output-on-failure
 ```
 
-The core tests are built with `ORAM_LOCK_AUDIT`, which fails them if anything
-allocates, frees or holds the audio lock for more than a few milliseconds. Pull
-requests that touch the plugin run the core and processor tests in CI.
+The core tests enable `ORAM_LOCK_AUDIT` by default. They check heap activity
+and hold time during control publication, verify numbered input under editor
+contention and save a live stereo overdub. The separate
+[Phase 5 stress protocol](../../docs/audit/PHASE5.md) runs without allocator
+instrumentation. Pull requests run the core and processor tests in CI.
 
 To create release zips and checksums:
 
@@ -81,11 +83,15 @@ notarytool keychain profile when making distributable builds.
 
 ## Runtime Boundary
 
-- The audio callback records host input, advances layer playheads, and mixes
-  native layer buffers only. It only ever try-locks the layer state; every
-  other thread holds that lock just long enough to swap buffer pointers, and
-  never allocates or frees memory while holding it. Recording buffers, edits,
-  imports, rate conversion, undo steps and host saves are prepared off the lock.
+- The processor owns the live playback and capture cursors. Each block
+  consumes a complete set of controls and publishes progress without taking
+  an editor lock. A control thread waits for any reader of the old sample
+  storage to finish before releasing it. Audio preparation, history changes
+  and host state serialization run outside the callback.
+- A fresh recording exposes only its completed prefix. Saving a live overdub
+  preserves the original stereo samples of each group before its first
+  write during Save. All groups belong to one block boundary. The host
+  state format stays compatible with earlier versions.
 - Undo/redo keep per-layer steps (the touched layer's previous buffer), not
   copies of the whole session, and swapping a step back in is O(1).
 - Restored host state is range-checked (volume, pan, loop points, selection)

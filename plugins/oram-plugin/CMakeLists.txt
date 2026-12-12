@@ -66,9 +66,11 @@ if (ORAM_BUILD_TESTS)
     enable_testing()
     add_executable(ORAMCoreTests Tests/CoreTests.cpp Source/OramAudioCore.cpp)
     target_compile_features(ORAMCoreTests PRIVATE cxx_std_17)
-    # ORAM_LOCK_AUDIT instruments every audio-lock critical section (hold time and
-    # heap activity) so the tests can prove nothing allocates under that lock.
-    target_compile_definitions(ORAMCoreTests PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0 ORAM_LOCK_AUDIT=1)
+    # The allocator hooks perturb timing. Leave them enabled for regression
+    # tests and disable them only for the separate release stress run.
+    option(ORAM_LOCK_AUDIT "Audit control publication for heap activity and hold times" ON)
+    target_compile_definitions(ORAMCoreTests PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_USE_CURL=0
+        ORAM_LOCK_AUDIT=$<BOOL:${ORAM_LOCK_AUDIT}>)
     target_link_libraries(ORAMCoreTests PRIVATE juce::juce_audio_basics)
     add_test(NAME native_audio_core COMMAND ORAMCoreTests)
     foreach(stop IN ITEMS manual timed)

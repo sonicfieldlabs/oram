@@ -818,3 +818,28 @@ def test_slow_stop_preserves_reservation_without_blocking_silence(runtime, devic
     layer = runtime.layers.layers[0]
     np.testing.assert_array_equal(layer.buffer, block)
     assert layer.muted and not device.is_recording
+
+
+def test_silence_does_not_join_stalled_master_disk(runtime, device, monkeypatch, tmp_path):
+    recorder = device._master_recorder
+    release = Event()
+    original = recorder._write_file
+
+    def delayed():
+        assert release.wait(5)
+        original()
+
+    monkeypatch.setattr(recorder, "_write_file", delayed)
+    device._running = True
+    device.start_master_recording(tmp_path / "master.wav")
+    fill(runtime)
+    feed(device, np.zeros((128, 2), "f"))
+    with ThreadPoolExecutor(1) as worker:
+        try:
+            assert worker.submit(runtime.command, "silence").result(timeout=2)["status"] == "ok"
+            assert runtime.layers.layers[0].muted and recorder.status()["finishing"]
+            assert runtime.record_start(2)["status"] == "ok"
+            runtime.record_stop()
+        finally:
+            release.set()
+    assert runtime.master_record("stop")["samples"] == 128

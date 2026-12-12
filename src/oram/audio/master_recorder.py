@@ -107,14 +107,20 @@ class MasterBusRecorder:
                 self._dropped_blocks += 1
                 self._dropped_frames += len(block)
 
+    def request_stop(self) -> bool:
+        """Close the producer immediately. The writer retains the final receipt."""
+        with self._write_lock:
+            if not self._active and not self._stop_pending:
+                return False
+            self._stop_pending = True
+            self._active = False
+            self._finished.set()
+            return True
+
     def stop(self) -> dict[str, Any]:
         with self._lock:
-            with self._write_lock:
-                if not self._active and not self._stop_pending:
-                    raise RuntimeError("master recording is not active")
-                self._stop_pending = True
-                self._active = False
-                self._finished.set()
+            if not self.request_stop():
+                raise RuntimeError("master recording is not active")
             if self._thread is not None:
                 self._thread.join(timeout=self.STOP_TIMEOUT)
                 if self._thread.is_alive():
@@ -138,7 +144,7 @@ class MasterBusRecorder:
             return result
 
     def abort(self) -> None:
-        if not self._active:
+        if not self._active and not self._stop_pending:
             return
         try:
             self.stop()

@@ -19,7 +19,11 @@ class FrameBatch:
         self.state = state
         self.structure = dict(state)
         self.meters = {"type": "meters"}
-        for key in ("input_level", "output_level", "master_recording_seconds", "audio_callbacks", "audio_callback_max_ns"):
+        # Diagnostic counters are available on every full snapshot and
+        # heartbeat. A running device alone must not wake an idle client.
+        self.structure.pop("audio_callbacks", None)
+        self.structure.pop("audio_callback_max_ns", None)
+        for key in ("input_level", "output_level", "master_recording_seconds"):
             if key in state:
                 self.meters[key] = self.structure.pop(key)
         layers = self.structure["layers"] = [dict(layer) for layer in state.get("layers", ())]

@@ -806,8 +806,8 @@ def _band_limit_for_speed(
     sos = butter(6, min(0.95, 0.9 / speed), btype="low", output="sos")
     # Keep the original circular boundary conditions. Interior tiles overlap
     # by more than the settling time of the slowest pole in either direction.
-    pad = max(64, min(length, 4096))
-    margin = max(128, min(131072, math.ceil(64 * speed)))
+    margin = max(256, min(131072, math.ceil(64 * speed)))
+    pad = max(margin, min(length, 4096))
     out = np.empty_like(buf, dtype=np.float32, order="C")
     tile = 131072
     for start in range(0, length, tile):

@@ -40,30 +40,16 @@ from oram.types import LayerMode, LoopLayer
 LIMITER_RELEASE_SECONDS = 0.15
 
 
-# The zero-phase response of the sixth-order Butterworth used by the
-# background builder is |H|². Sample its symmetric impulse once at startup.
-# The callback needs only a short periodic window and three cubic neighbours.
-_MAX_RATE = 8
-
-
-def _kernels():
-    omega = np.tan(np.pi * np.fft.rfftfreq(2048))
-    table = {}
-    for step in range(21, _MAX_RATE * 20 + 1):
-        speed = step / 20
-        # Truncate below -190 dB even near Nyquist, where settling is
-        # slower than a rule based only on the playback ratio suggests.
-        decay = math.atanh(math.sin(math.pi * 0.9 / speed) * math.sin(math.pi / 12))
-        radius = math.ceil(23 / decay)
-        response = 1 / (1 + (omega / math.tan(math.pi * 0.45 / speed)) ** 12)
-        impulse = np.fft.irfft(response)
-        taps = np.concatenate((impulse[-radius:], impulse[:radius + 1]))
-        table[speed] = taps / taps.sum()
-    return table
-
-
-_COLD_TAPS = _kernels()
-_MAX_TAPS = max(map(len, _COLD_TAPS.values()))
+# Source frames per tile, independent of take length. The archive schema
+# permits up to 2048x (+120 semitones and +1200 cents). Two settling
+# margins surround each periodic tile, plus four interpolation neighbours.
+_TILE = 65536
+_MAX_SPEED = 2048
+_FFT_MAX = 1 << (_TILE + 3 + 2 * 32 * _MAX_SPEED).bit_length()
+# Sample the bilinear frequency mapping once. Every smaller transform
+# takes an integer stride through this same table, including Nyquist.
+_WARP = np.tan(np.linspace(0, math.pi / 2, _FFT_MAX // 2 + 1)) ** 12
+_FFT_OUT = np.lib.NumpyVersion(np.__version__) >= "2.0.0" and os.getenv("ORAM_FAST_FILTER", "1") != "0"
 
 
 @dataclass
@@ -88,7 +74,8 @@ class MixerWorkspace:
     gains: np.ndarray  # (max_block,), float32
     over: np.ndarray
     window: np.ndarray
-    filtered: np.ndarray
+    spectrum: np.ndarray
+    response: np.ndarray
     cold: np.ndarray
     indices: np.ndarray  # (max_block,), intp
     prev_indices: np.ndarray   # (max_block,), intp
@@ -117,9 +104,10 @@ class MixerWorkspace:
             interp=np.zeros(max_block, dtype=np.float32),
             gains=np.zeros(max_block, dtype=np.float32),
             over=np.zeros(max_block, dtype=bool),
-            cold=np.empty((_MAX_RATE * max_block + 4, channels), np.float32),
-            window=np.empty((max(2048, _MAX_RATE * max_block + _MAX_TAPS + 3), channels), np.float64, order="F"),
-            filtered=np.empty((_MAX_RATE * max_block + 4, channels), np.float64, order="F"),
+            cold=np.empty((_TILE + 4, channels), np.float32),
+            window=np.empty(_FFT_MAX, np.float64),
+            spectrum=np.empty(_FFT_MAX // 2 + 1, np.complex128),
+            response=np.empty(_FFT_MAX // 2 + 1, np.float64),
             indices=_idx(),
             prev_indices=_idx(),
             next_indices=_idx(),
@@ -285,36 +273,21 @@ class Mixer:
             workspace = MixerWorkspace.create(block_size, channels=buf.shape[1])
         if filtered:
             start, end = 0, len(buf)
-        elif speed > _MAX_RATE:
-            # Extreme sampler transpositions can exceed the 8x looper
-            # limit. Integrate over the input footprint in bounded tiles.
+        elif speed > 1.001:
+            # The same zero-phase low pass runs over a periodic window until
+            # the full cache is ready. The source never falls back to raw PCM.
             region = buf[start:end]
-            block = self._integrate(region[::-1] if reverse else region, playback, block_size, workspace)
+            block = self._cold_block(region[::-1] if reverse else region, playback, block_size, workspace)
             if fades:
+                np.multiply(workspace.frame_offsets[:block_size], speed, out=workspace.positions[:block_size])
+                workspace.positions[:block_size] += phase
                 self._apply_loop_fades_inplace(block, length, *fades, workspace)
             return block
-        elif speed > 1.001:
-            # Filter in playback order, periodically extending only this
-            # region. Translate the cubic reader back to a local origin.
-            region = buf[start:end]
-            buf = self._cold_window(region[::-1] if reverse else region, playback, block_size, workspace)
-            if int(speed) == speed and int(phase) == phase:
-                block = workspace.scratch[:block_size]
-                block[:] = buf
-                if fades:
-                    np.multiply(workspace.frame_offsets[:block_size], speed, out=workspace.positions[:block_size])
-                    workspace.positions[:block_size] += phase
-                    self._apply_loop_fades_inplace(block, length, *fades, workspace)
-                return block
-            start, end, reverse = 0, len(buf), False
-            phase = 1.0 + (phase - math.floor(phase))
         block = self._resample_region_into(
             buf, start=start, end=end, phase=phase, speed=speed, block_size=block_size,
             reverse=reverse, workspace=workspace, out=workspace.scratch[:block_size],
         )
         if fades:
-            if phase != playback.phase:
-                workspace.positions[:block_size] += math.floor(playback.phase) - 1
             self._apply_loop_fades_inplace(block, length, *fades, workspace)
         return block
 
@@ -332,54 +305,44 @@ class Mixer:
                 dest[done:done + size] = dest[:size]
                 done += size
 
-    @staticmethod
-    def _integrate(region, playback, n, workspace):
-        positions = workspace.positions[:n]
-        out = workspace.scratch[:n]
+    def _cold_block(self, region, playback, n, workspace):
         speed = playback.speed
-        np.multiply(workspace.frame_offsets[:n], speed, out=positions)
-        positions += playback.phase
-        width = math.ceil(speed)
-        # The archive schema permits up to 2048x (+120 semitones + 1200 cents).
-        rows = max(1, len(workspace.window) // width)
-        for i in range(0, n, rows):
-            count = min(rows, n - i)
-            offsets = workspace.indices[:count]
-            offsets[:] = positions[i:i + count]
-            base = offsets[0]
-            offsets -= base
-            size = math.floor(playback.phase + (i + count) * speed) - base
-            window = workspace.window[:size]
-            Mixer._periodic(region, base % len(region), window)
-            dest = out[i:i + count]
-            np.add.reduceat(window, offsets, axis=0, out=dest)
-            divisor = workspace.gains[:count]
-            np.subtract(offsets[1:], offsets[:-1], out=divisor[:-1])
-            divisor[-1] = size - offsets[-1]
-            dest /= divisor[:, None]
+        key = antialias_key(speed)
+        pad = max(256, math.ceil(32 * key))
+        # A forward/backward sixth-order Butterworth has zero phase and
+        # magnitude 1 / (1 + (tan(pi*f) / tan(pi*cutoff))**12). Apply
+        # that response directly, discarding both circular edge margins.
+        scale = math.tan(math.pi * 0.45 / key) ** -12
+        out = workspace.scratch[:n]
+        channels = region.shape[1]
+        rows = max(1, int(_TILE / speed))
+        for offset in range(0, n, rows):
+            count = min(n - offset, rows)
+            phase = playback.phase + offset * speed
+            size = math.ceil(count * speed) + 4
+            width = 1 << (size + 2 * pad - 1).bit_length()
+            window = workspace.window[:width]
+            spectrum = workspace.spectrum[:width // 2 + 1]
+            response = workspace.response[:len(spectrum)]
+            np.multiply(_WARP[::_FFT_MAX // width], scale, out=response)
+            response += 1
+            np.reciprocal(response, out=response)
+            base = (math.floor(phase) - pad - 1) % len(region)
+            filtered = workspace.cold[:size]
+            for channel in range(channels):
+                self._periodic(region[:, channel], base, window)
+                if _FFT_OUT:
+                    np.fft.rfft(window, out=spectrum)
+                    spectrum *= response
+                    np.fft.irfft(spectrum, out=window)
+                else:  # NumPy 1.x lacks the out argument.
+                    window[:] = np.fft.irfft(np.fft.rfft(window) * response)
+                filtered[:, channel] = window[pad:pad + size]
+            self._resample_region_into(
+                filtered, start=0, end=size, phase=1 + (phase - math.floor(phase)), speed=speed,
+                block_size=count, reverse=False, workspace=workspace, out=out[offset:offset + count],
+            )
         return out
-
-    @staticmethod
-    def _cold_window(region, playback, n, workspace):
-        key = antialias_key(playback.speed)
-        taps = _COLD_TAPS[key]
-        size = math.ceil(n * playback.speed) + 4
-        window = workspace.window[:size + len(taps) - 1]
-        base = (math.floor(playback.phase) - 1 - len(taps) // 2) % len(region)
-        Mixer._periodic(region, base, window)
-        # Two bounded dot products per source frame. No filter design,
-        # whole-take padding or cache mutation on the callback thread.
-        windows = np.lib.stride_tricks.sliding_window_view(window, len(taps), axis=0)
-        if int(playback.speed) == playback.speed and int(playback.phase) == playback.phase:
-            # Every requested point is a source frame. Skip the unused FIR
-            # outputs rather than filtering up to seven intervening frames.
-            windows = windows[1:1 + n * int(playback.speed):int(playback.speed)]
-            size = n
-        filtered = workspace.filtered[:size]
-        for channel in range(region.shape[1]):
-            np.einsum("ij,j->i", windows[:, channel], taps, out=filtered[:, channel])
-        workspace.cold[:size] = filtered
-        return workspace.cold[:size]
 
     def _resample_region_into(
         self,

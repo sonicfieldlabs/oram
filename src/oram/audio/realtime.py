@@ -77,8 +77,8 @@ class RealAudioEngine:
 
         # --- recording state (§1.3) ---
         # pre-allocate ring buffers once; start_recording/start_command_capture
-        # just reset them and flip a boolean flag. the callback only reads the
-        # flag + the (always-valid) buffer reference — no lock needed.
+        # reset them under short gates. Callback admissions never wait
+        # for Stop to read either buffer.
         self._recording = False
         self._capture_id: str | None = None
         self._finishing = False
@@ -112,6 +112,8 @@ class RealAudioEngine:
         # lock protects control-plane state transitions (not callback reads)
         self._control_lock = threading.Lock()
         self._capture_gate = threading.Lock()
+        self._command_gate = threading.Lock()
+        self._command_id = 0
         self._device_lost = False
         self.capture_error = ""
         self._maintenance_thread: threading.Thread | None = None
@@ -242,6 +244,7 @@ class RealAudioEngine:
         self._has_input = False
         self._input_channels = 0
         self.stop_all_audio()
+        self._master_recorder.abort()
         self._running = False
         self._filter_stop.set()
         self._maintenance_wake.set()
@@ -267,9 +270,10 @@ class RealAudioEngine:
             else:
                 self._record_ring.reset()
             self._overdub_mode = False
-            self._command_capture = False
-            self._command_ring.reset()
-            self._master_recorder.abort()
+            with self._command_gate:
+                self._command_capture = False
+                self._command_ring.reset()
+            self._master_recorder.request_stop()
             self._auto_stop_pending = False
             self._input_level = 0.0
             self._output_level = 0.0
@@ -334,22 +338,22 @@ class RealAudioEngine:
 
     def start_command_capture(self, max_duration_seconds: float = 10.0) -> None:
         """capture microphone audio for push-to-talk command transcription."""
-        with self._control_lock:
+        with self._control_lock, self._command_gate:
             if not self._has_input:
                 raise RuntimeError(
                     "audio input is unavailable; choose an input device in settings"
                 )
             self._command_limit = max(1, int(min(_MAX_COMMAND_SECONDS, max_duration_seconds) * self.sample_rate))
             self._command_ring.reset()
+            self._command_id += 1
             # flip flag last
             self._command_capture = True
 
     def stop_command_capture(self) -> np.ndarray:
         """stop command capture and return mono command audio."""
-        with self._control_lock:
+        with self._control_lock, self._command_gate:
             self._command_capture = False
-            buffer = self._command_ring.read()
-        return buffer.astype(np.float32)
+            return self._command_ring.read()
 
     def start_master_recording(self, output_path: Path) -> None:
         """begin recording the mixed master output to a WAV file."""
@@ -457,16 +461,21 @@ class RealAudioEngine:
                     self.capture_missed_frames += min(frames, self._record_max_samples - self._record_ring.samples_written)
 
             # Keep the captured command owned until the user releases push-to-talk.
+            command_id = self._command_id
             if self._command_capture and self._command_ring.samples_written < self._command_limit:
-                if frames <= self._command_mono_scratch.shape[0] and indata.shape[1] >= 2:
-                    mono = self._command_mono_scratch[:frames]
-                    np.add(indata[:, 0:1], indata[:, 1:2], out=mono)
-                    mono *= 0.5
-                else:
-                    mono = self._command_mono_scratch[:frames]
-                    mono[:] = indata[:, 0:1]
-                remaining = self._command_limit - self._command_ring.samples_written
-                self._command_ring.write(mono[:remaining])
+                if self._command_gate.acquire(blocking=False):
+                    try:
+                        if self._command_capture and command_id == self._command_id:
+                            mono = self._command_mono_scratch[:frames]
+                            if indata.shape[1] >= 2:
+                                np.add(indata[:, 0:1], indata[:, 1:2], out=mono)
+                                mono *= 0.5
+                            else:
+                                mono[:] = indata[:, 0:1]
+                            remaining = self._command_limit - self._command_ring.samples_written
+                            self._command_ring.write(mono[:remaining])
+                    finally:
+                        self._command_gate.release()
         else:
             self._input_level *= 0.95
 

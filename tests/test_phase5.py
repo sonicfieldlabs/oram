@@ -214,9 +214,47 @@ def test_slow_socket_gets_full_state_and_heartbeat():
     for gate in [fast, slow, legacy]:
         assert json.loads(gate.select(batch(0), 0))["scene"] == "a"
         assert gate.select(batch(0), 0.1) is None
+    idle = FrameBatch({**batch(0).state, "audio_callbacks": 125, "audio_callback_max_ns": 80000})
+    assert fast.select(idle, 0.2) is None and legacy.select(idle, 0.2) is None
     assert json.loads(fast.select(batch(1), 1))["type"] == "meters"
     assert json.loads(legacy.select(batch(1), 1))["scene"] == "a"
     assert json.loads(fast.select(batch(2, "b"), 2))["scene"] == "b"
     assert json.loads(fast.select(batch(3, "b"), 3))["type"] == "meters"
     assert json.loads(slow.select(batch(3, "b"), 3))["scene"] == "b"
     assert json.loads(fast.select(batch(4, "b"), 12))["scene"] == "b"
+
+
+@pytest.mark.parametrize("speed", [1.05, 4, 8])
+def test_short_noisy_loops_do_not_jump_on_filter_handoff(speed):
+    manager = LayerManager()
+    layer = manager.layers[0]
+    mixer = Mixer()
+    rng = np.random.default_rng(47)
+    for length in range(1, 65):
+        manager.assign_buffer(layer, rng.uniform(-0.4, 0.4, (length, 2)).astype("f"))
+        layer.speed = speed
+        cold = mixer._pull_block(layer, 256)
+        manager.refresh_antialias_caches()
+        np.testing.assert_allclose(cold, mixer._pull_block(layer, 256), atol=2e-7)
+
+
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("speed", [1.05, 7.92, 16, 33, 128, 2048])
+def test_sampler_cold_filter_after_large_transposition(speed, fast, monkeypatch):
+    from oram.audio import mixer
+    from oram.types import LayerMode
+    if not fast:
+        monkeypatch.setattr(mixer, "_FFT_OUT", False)
+    manager = LayerManager(48000)
+    layer = manager.layers[0]
+    manager.assign_buffer(layer, 0.25 * np.sin(2 * np.pi * 2000 * np.arange(38400) / 48000))
+    layer.layer_mode = LayerMode.SAMPLER
+    layer.sampler.transpose = 12 * np.log2(speed)
+    reader = Mixer(48000)
+    frames = 67 if speed == 2048 else 1027
+    cold = reader._pull_block(layer, frames)
+    manager.refresh_antialias_caches()
+    warm = reader._pull_block(layer, frames)
+    np.testing.assert_allclose(cold, warm, atol=2e-7)
+    if speed >= 16:
+        assert np.sqrt(np.mean(cold**2)) < 0.002

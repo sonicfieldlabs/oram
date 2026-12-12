@@ -70,8 +70,8 @@ private:
     struct VoiceState : Parameters
     {
         uint64_t revision = 0;
-        float* left = nullptr;
-        float* right = nullptr;
+        const float* left = nullptr;
+        const float* right = nullptr;
         float peak = 0;
     };
 
@@ -82,6 +82,8 @@ private:
         double rate = 44100;
         int recording = -1, remaining = 0;
         bool dub = false;
+        float* recordLeft = nullptr;
+        float* recordRight = nullptr;
     };
 
 public:
@@ -163,7 +165,8 @@ private:
     void receive() const noexcept;
     void adopt (const BlockState&) noexcept;
     void sendProgress() noexcept;
-    void copyOverdub (int slot, juce::AudioBuffer<float>& dest, int length) const;
+    class FrozenOverdub;
+    void retireReader() const noexcept;
     template <typename Voices> static void prime (Voices&, int) noexcept;
 
     // grab / restore a copy of the selected layer's audio so the expensive
@@ -205,7 +208,9 @@ private:
     mutable int reading = 0;
     int writing = 2;
     static constexpr int dirty = 4;
-    std::array<std::atomic<uint64_t>, 256> sampleVersions {};
+    mutable std::atomic<FrozenOverdub*> frozen { nullptr };
+    float* recordLeft = nullptr;
+    float* recordRight = nullptr;
 
     mutable juce::CriticalSection stateLock;
     mutable juce::CriticalSection editLock;

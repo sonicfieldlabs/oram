@@ -16,7 +16,7 @@ import soundfile as sf
 from oram.audio.layer import LayerManager
 from oram.audio.realtime import RealAudioEngine
 from oram.service.runtime import waveform_peaks
-from oram.types import OramSession
+from oram.types import LayerMode, OramSession
 
 RATE = 48000
 
@@ -116,6 +116,7 @@ def clients(folder):
                 elapsed = []
                 cpu = time.process_time()
                 for tick in range(240):
+                    rt.engine.callback_count = tick * 8
                     if moving:
                         for layer in rt.layers.layers:
                             layer.playhead = (tick * 4000) % RATE
@@ -134,6 +135,46 @@ def clients(folder):
                 emit("clients", clients=count, moving=moving, frames=len(sizes), bytes=sum(sizes),
                      cpu_ms=round((time.process_time() - cpu) * 1000, 2),
                      max_us=round(max(elapsed), 2), over_16ms=sum(x > 16000 for x in elapsed))
+
+
+def alias():
+    engine = fixture(512)
+    manager = engine.layers
+    for layer in manager.layers[1:]:
+        manager.clear(layer)
+    layer = manager.layers[0]
+    for hz, speed in [(17000, 2), (2000, 16)]:
+        tone = 0.25 * np.sin(2 * np.pi * hz * np.arange(RATE) / RATE)
+        manager.assign_buffer(layer, tone)
+        if speed == 16:
+            layer.layer_mode = LayerMode.SAMPLER
+            layer.sampler.transpose = 48
+        else:
+            layer.speed = speed
+        for label in ("cold", "warm"):
+            if label == "warm":
+                manager.refresh_antialias_caches()
+            layer.playhead, layer._phase = 0, 0.0
+            out = engine.mixer.mix_block_and_advance(manager.layers, 512, workspace=engine._workspace)
+            emit("alias", state=label, hz=hz, speed=speed,
+                 rms_dbfs=round(float(20 * np.log10(np.sqrt(np.mean(out**2)))), 2))
+
+
+def cold():
+    # Keep caches empty for every pull to time the fallback in isolation.
+    for block in (64, 128, 512):
+        engine = fixture(block)
+        for layer in engine.layers.layers[:4]:
+            layer.speed = 7.92
+        times = np.empty(1000)
+        for i in range(len(times)):
+            t = time.perf_counter_ns()
+            engine.mixer.mix_block_and_advance(engine.layers.layers, block, workspace=engine._workspace)
+            times[i] = (time.perf_counter_ns() - t) / 1000
+        budget = block * 1e6 / RATE
+        emit("cold", rate=RATE, speed=7.92, block=block, blocks=len(times),
+             p50_p99_p999_max_us=np.percentile(times, [50, 99, 99.9, 100]).round(2).tolist(),
+             over_half=int((times > budget / 2).sum()), over=int((times > budget).sum()))
 
 
 def memory():
@@ -171,13 +212,19 @@ if __name__ == "__main__":
     parser.add_argument("run", type=int)
     parser.add_argument("--long", action="store_true")
     parser.add_argument("--clients", action="store_true")
+    parser.add_argument("--cold", action="store_true")
+    parser.add_argument("--alias", action="store_true")
     parser.add_argument("--writer", action="store_true")
     parser.add_argument("--unity", action="store_true")
     parser.add_argument("--rate", type=int, default=RATE)
     args = parser.parse_args()
     RATE = args.rate
     with tempfile.TemporaryDirectory() as tmp:
-        if args.clients:
+        if args.alias:
+            alias()
+        elif args.cold:
+            cold()
+        elif args.clients:
             clients(Path(tmp))
         elif args.unity:
             for size in (64, 128, 512):

@@ -160,6 +160,8 @@ class MockAudioEngine:
 
         self._running = False
         self._thread: threading.Thread | None = None
+        self._filter_stop = threading.Event()
+        self._finish_silently = False
         self._input_level: float = 0.0
         self._output_level: float = 0.0
 
@@ -194,8 +196,8 @@ class MockAudioEngine:
         """stop the mock audio engine."""
         self.stop_all_audio()
         self._running = False
-        if hasattr(self, "_filter_stop"):
-            self._filter_stop.set()
+        self._filter_stop.set()
+        self._master_recorder.abort()
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
@@ -204,6 +206,7 @@ class MockAudioEngine:
         """stop recording/capture and force callback-visible levels to silence."""
         with self.layers.edit_lock, self._record_lock:
             self._recording = False
+            self._finish_silently = True
             self.layers.release_capture(self._capture_id)
             self._capture_id = None
             self._record_target = None
@@ -216,7 +219,7 @@ class MockAudioEngine:
         self._command_buffer = []
         self._command_max_samples = None
         self._command_samples = 0
-        self._master_recorder.abort()
+        self._master_recorder.request_stop()
         self._input_level = 0.0
         self._output_level = 0.0
 
@@ -295,8 +298,9 @@ class MockAudioEngine:
         """stop recording and return the captured buffer."""
         with self.layers.edit_lock:
             with self._record_lock:
-                if not self._recording:
+                if not self._recording or (automatic and self._record_samples < self._record_max_samples):
                     return None
+                self._finish_silently = silent
                 self._finishing = True
                 self._recording = False
                 capture_id, self._capture_id = self._capture_id, None
@@ -305,17 +309,19 @@ class MockAudioEngine:
                 overdub = self._overdub_mode
                 transport = self._overdub_transport
                 blocks, self._record_buffer = self._record_buffer, []
-            try:
-                buffer = np.concatenate(blocks, axis=0) if blocks else None
-                self.layers.finish_recording(
-                    layer, buffer, capture_id=capture_id, overdub=overdub, transport=transport, silent=silent,
-                )
-            finally:
+        try:
+            buffer = np.concatenate(blocks, axis=0) if blocks else None
+            self.layers.finish_recording(
+                layer, buffer, capture_id=capture_id, overdub=overdub, transport=transport, silent=silent,
+            )
+            with self.layers.edit_lock:
+                if automatic and buffer is not None and self._on_record_complete and not overdub and not self._finish_silently:
+                    self._on_record_complete(copy_layer(layer))
+            return buffer
+        finally:
+            with self.layers.edit_lock:
                 self.layers.release_capture(capture_id)
                 self._finishing = False
-            if automatic and buffer is not None and self._on_record_complete and not overdub:
-                self._on_record_complete(copy_layer(layer))
-            return buffer
 
     def _run_loop(self) -> None:
         """main mock engine loop — simulates audio callback timing."""
@@ -352,9 +358,7 @@ class MockAudioEngine:
                             and self._record_samples >= self._record_max_samples
                         )
                 if should_stop:
-                    with self.layers.edit_lock:
-                        if self._recording and self._record_samples >= self._record_max_samples:
-                            self.stop_recording(automatic=True)
+                    self.stop_recording(automatic=True)
 
             if block is not None and self._command_capture and self._command_samples < self._command_max_samples:
                 remaining = self._command_max_samples - self._command_samples
