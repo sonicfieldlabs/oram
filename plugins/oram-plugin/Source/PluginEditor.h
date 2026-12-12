@@ -27,6 +27,7 @@ private:
 
     OramAudioProcessor& audioProcessor;
 
+    uint64_t displayedRevision = 0;
     juce::ComboBox layerSelector;
     juce::TextButton undoButton { "Undo" };
     juce::TextButton redoButton { "Redo" };

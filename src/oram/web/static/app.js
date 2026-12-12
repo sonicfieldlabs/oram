@@ -524,6 +524,9 @@
     ].filter(Boolean).join(' · ');
     if (warning && warning !== lastCaptureWarning) addLog(warning, 'error', '!');
     lastCaptureWarning = warning;
+    const path = document.getElementById('master-path');
+    path.textContent = warning || writer?.path || '';
+    path.hidden = !path.textContent;
 
     // prompt module
     const promptFrame = document.getElementById('prompt-frame');
@@ -1750,15 +1753,22 @@
     const shell = document.querySelector(`.waveform-shell[data-target="${target}"]`);
     if (shell) {
       shell._optimisticFades = {
-        fadeInPct,
-        fadeOutPct,
+        fadeInPct: fadeInPct ?? shell._optimisticFades?.fadeInPct,
+        fadeOutPct: fadeOutPct ?? shell._optimisticFades?.fadeOutPct,
+        revision: takeKey(state.layers?.[Number(target) - 1]),
         timestamp: Date.now(),
       };
     }
     const body = { target: parseInt(target) };
     if (fadeInPct != null) body.fade_in_pct = fadeInPct;
     if (fadeOutPct != null) body.fade_out_pct = fadeOutPct;
-    const res = await apiPost('/api/loop-fades', body);
+    // Preserve the order of quick keyboard changes while the state feed catches up.
+    const send = () => apiPost('/api/loop-fades', body);
+    const pending = shell?._fadeWrite;
+    const request = pending ? pending.then(send, send) : send();
+    if (shell) shell._fadeWrite = request;
+    const res = await request;
+    if (shell?._fadeWrite === request) delete shell._fadeWrite;
     if (res && res.status === 'error') {
       addLog(res.message || 'loop fade rejected', 'error', '✕');
       if (shell) delete shell._optimisticFades;
@@ -2052,7 +2062,11 @@
         e.preventDefault();
         e.stopPropagation();
         const left = handle.dataset.fade === 'in';
-        const value = (left ? layer.loop_fade_in_pct : layer.loop_fade_out_pct) || 0;
+        const revision = takeKey(layer);
+        const pending = shell._optimisticFades;
+        const base = left ? layer.loop_fade_in_pct : layer.loop_fade_out_pct;
+        const value = pending?.revision === revision && Date.now() - pending.timestamp < 1200
+          ? (left ? pending.fadeInPct : pending.fadeOutPct) ?? base ?? 0 : base || 0;
         const delta = (e.key === 'ArrowRight') === left ? 1 : -1;
         const next = e.key === 'Home' ? 0 : Math.max(0, Math.min(100, value + delta * (e.shiftKey ? 1 : 0.1)));
         commitLoopFades(target, left ? next : null, left ? null : next);
@@ -2121,6 +2135,8 @@
   const selectedSlot = () => (state.selected_layer ?? 0) + 1;
   const selectedTake = () => state.layers?.[selectedSlot() - 1];
   let editorRevision = '';
+  let panDraft = null;
+  const takeKey = layer => [layer?.take_id, layer?.audio_id, layer?.waveform_revision].join('|');
   function updateTakeClock(s) {
     take('clock').textContent = formatElapsed(s.recording ? s.recording_seconds : 0);
   }
@@ -2171,9 +2187,6 @@
     take('retrigger').disabled = !editable;
     take('status').textContent = (ws?.readyState === WebSocket.OPEN ? 'Connected' : 'Offline')
       + (ready ? ' · input ready · ' : ' · input unavailable · ') + generationChoice().provider;
-    const path = document.getElementById('master-path');
-    path.textContent = s.master_writer?.error || s.master_writer?.path || '';
-    path.hidden = !path.textContent;
     take('edit').disabled = !editable;
     if (!editable) take('tools').hidden = true;
     take('edit').textContent = take('tools').hidden ? 'Edit L' + slot : 'Close edit';
@@ -2189,8 +2202,16 @@
       }
       setZoom();
     }
-    if (document.activeElement !== take('pan')) take('pan').value = (layer?.pan || 0).toFixed(2);
+    if (panDraft && (panDraft.slot !== slot || panDraft.key !== takeKey(layer))) {
+      panDraft = null;
+      take('pan').blur();
+    }
+    if (!panDraft) take('pan').value = (layer?.pan || 0).toFixed(2);
     take('unity').textContent = 'Gain ' + (layer?.volume ?? 1).toFixed(2) + ' · Unity';
+  }
+  function selectSlot(slot) {
+    _optimisticSelectLayer(slot - 1);
+    sendCommand('select layer ' + slot);
   }
   function overdubSelected() {
     if (!take('overdub').disabled) sendCommand('overdub layer ' + selectedSlot());
@@ -2227,16 +2248,21 @@
     commitLoopRegion(selectedSlot(), 0, 100, false);
   });
   take('zoom').addEventListener('change', setZoom);
+  take('pan').addEventListener('focus', () => {
+    panDraft = {slot: selectedSlot(), key: takeKey(selectedTake())};
+  });
   take('pan').addEventListener('change', () => {
+    if (!panDraft || panDraft.slot !== selectedSlot() || panDraft.key !== takeKey(selectedTake())) return;
     const value = Math.max(-1, Math.min(1, Number(take('pan').value)));
-    if (Number.isFinite(value)) sendFader(selectedSlot(), 'pan', value, true);
+    if (Number.isFinite(value)) sendFader(panDraft.slot, 'pan', value, true);
     take('pan').value = value.toFixed(2);
   });
+  take('pan').addEventListener('blur', () => { panDraft = null; });
   take('center').addEventListener('click', () => sendFader(selectedSlot(), 'pan', 0, true));
   take('unity').addEventListener('click', () => sendFader(selectedSlot(), 'volume', 1, true));
 
   async function startRecording() {
-    if (state.recording) return;
+    if (state.recording || take('toggle').disabled || state.input_available === false) return;
     state.recording = true;
     btnRecord?.classList.add('active');
     updateTake(state);
@@ -2315,6 +2341,8 @@
     btn.classList.toggle('active', !!isRecording);
     btn.classList.toggle('recording', !!isRecording);
     btn.disabled = finishing;
+    btn.setAttribute('aria-label', finishing ? 'Saving master output' :
+      isRecording ? 'Stop master recording' : 'Record master output');
     btn.setAttribute('aria-busy', String(finishing));
     btn.setAttribute('aria-pressed', String(!!isRecording));
     btn.setAttribute(
@@ -2955,7 +2983,7 @@
 
     // single-key shortcuts must never fire while typing in a field/select
     // (settings inputs, SA3 fields, engine selectors, …)
-    if (isTextEditing) return;
+    if (isTextEditing || e.repeat) return;
 
     switch (e.key) {
       case 'r':
@@ -2964,20 +2992,20 @@
         break;
       case 'R': sendCommand('reverse'); break; // shift-R = reverse
       case 'o': overdubSelected(); break;
-      case '1': sendCommand('select layer 1'); break;
-      case '2': sendCommand('select layer 2'); break;
-      case '3': sendCommand('select layer 3'); break;
-      case '4': sendCommand('select layer 4'); break;
+      case '1': selectSlot(1); break;
+      case '2': selectSlot(2); break;
+      case '3': selectSlot(3); break;
+      case '4': selectSlot(4); break;
       case '[': {
         const cur = state.selected_layer || 0;
         const prev = Math.max(0, cur - 1) + 1;
-        sendCommand('select layer ' + prev);
+        selectSlot(prev);
         break;
       }
       case ']': {
         const cur = state.selected_layer || 0;
         const next = Math.min((state.layers?.length || 4) - 1, cur + 1) + 1;
-        sendCommand('select layer ' + next);
+        selectSlot(next);
         break;
       }
       case 'm': sendCommand('mute'); break;
@@ -3171,10 +3199,10 @@
     { group: 'transport', label: 'Silence audio', icon: '⊘', shortcut: 'k', action: () => sendCommand('kill audio') },
     { group: 'transport', label: 'Reset session…', icon: '↺', action: resetSession },
     // layers
-    { group: 'layers', label: 'Select Layer 1', icon: 'L1', shortcut: '1', action: () => sendCommand('select layer 1') },
-    { group: 'layers', label: 'Select Layer 2', icon: 'L2', shortcut: '2', action: () => sendCommand('select layer 2') },
-    { group: 'layers', label: 'Select Layer 3', icon: 'L3', shortcut: '3', action: () => sendCommand('select layer 3') },
-    { group: 'layers', label: 'Select Layer 4', icon: 'L4', shortcut: '4', action: () => sendCommand('select layer 4') },
+    { group: 'layers', label: 'Select Layer 1', icon: 'L1', shortcut: '1', action: () => selectSlot(1) },
+    { group: 'layers', label: 'Select Layer 2', icon: 'L2', shortcut: '2', action: () => selectSlot(2) },
+    { group: 'layers', label: 'Select Layer 3', icon: 'L3', shortcut: '3', action: () => selectSlot(3) },
+    { group: 'layers', label: 'Select Layer 4', icon: 'L4', shortcut: '4', action: () => selectSlot(4) },
     { group: 'layers', label: 'Mute Selected', icon: 'M', shortcut: 'm', action: () => sendCommand('mute') },
     { group: 'layers', label: 'Clear Selected', icon: '⌫', action: () => { const t = (state.selected_layer || 0) + 1; clearLayer(t); } },
     // dsp

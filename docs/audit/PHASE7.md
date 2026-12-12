@@ -22,3 +22,9 @@ Search advances by creation time and ID. Older daemons can still use offsets. Ne
 - [Chromium fixture](../../tests/dashboard-browser.cjs) at widths 1040, 760 and 390 exercised keyboard edits, zoom, both themes, reduced motion, pending generation, separate Stop, selection, cancellation and offline input. The setting uses simulated replies.
 - The Swift debug build and local fake-daemon reconnect, reversed search, replacement waveform and meter fixture passed. All six native tests passed including editor bounds at 700×520, 760×560 and 1400×1040, plus processor undo and redo.
 - VoiceOver, actual Finder behavior in a packaged installation, hardware response and in-host resizing remain manual. For rollback keep Trash and a database copy together. The additive fields and offset fallback allow older readers to open the same assets.
+
+## Independent review
+
+Sol at High identified keyboard selection and repeated Record races, a pan draft that could move to another slot, a stale native start marker, a delayed deletion that invalidated search, and two recovery checks that could miss conflicts. The follow-up guards transport shortcuts, binds pan to the original take, reads the other loop marker from the selected layer, refreshes the active query on delete and checks both the audio and creation timestamp before reconciling. Keyboard fade nudges accumulate pending changes. The master control announces Stop and the adjacent status includes missing frames and partial paths.
+
+The Chromium fixture covers these target changes and keyboard interactions at all three widths. The Swift daemon fixture exercises delayed deletion. The JUCE editor test switches slots and changes just the end before the next timer tick. Python exercises conflicting metadata and unreadable indexed audio.

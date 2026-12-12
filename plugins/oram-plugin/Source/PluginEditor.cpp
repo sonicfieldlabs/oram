@@ -42,6 +42,7 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     layerSelector.onChange = [this]
     {
         audioProcessor.selectLayer (layerSelector.getSelectedId());
+        refreshLayerLabels();
     };
     addAndMakeVisible (layerSelector);
 
@@ -88,10 +89,17 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
         slider->setRange (0.0, 100.0, 0.01);
         slider->setTextValueSuffix ("%");
         slider->setTitle (slider == &loopStart ? "Loop start" : "Loop end");
-        const auto commit = [this]
+        const auto commit = [this, slider]
         {
-            if (layerSelector.getSelectedId() == audioProcessor.audioCore().selectedLayer())
-                audioProcessor.setLoopRegion (loopStart.getValue(), loopEnd.getValue(), true);
+            const auto slot = layerSelector.getSelectedId();
+            if (slot < 1 || slot != audioProcessor.audioCore().selectedLayer())
+                return;
+            const auto layer = audioProcessor.audioCore().snapshot()[(size_t) slot - 1];
+            if (layer.revision != displayedRevision || layer.empty || layer.recording)
+                return;
+            const auto start = slider == &loopStart ? loopStart.getValue() : layer.loopEnabled ? layer.loopStartPct : 0;
+            const auto end = slider == &loopEnd ? loopEnd.getValue() : layer.loopEnabled ? layer.loopEndPct : 100;
+            audioProcessor.setLoopRegion (start, end, true);
         };
         slider->onDragEnd = commit;
         slider->onValueChange = [slider, commit] { if (! slider->isMouseButtonDown()) commit(); };
@@ -317,6 +325,7 @@ void OramAudioProcessorEditor::refreshLayerLabels()
     if (! fadeInSlider.isMouseButtonDown() && ! fadeOutSlider.isMouseButtonDown()
         && ! loopStart.isMouseButtonDown() && ! loopEnd.isMouseButtonDown())
     {
+        displayedRevision = current.revision;
         layerSelector.setSelectedId (selected, juce::dontSendNotification);
         loopStart.setValue (current.loopEnabled ? current.loopStartPct : 0, juce::dontSendNotification);
         loopEnd.setValue (current.loopEnabled ? current.loopEndPct : 100, juce::dontSendNotification);

@@ -40,8 +40,27 @@ static void checkEditor()
     processor.undo();
     require (! processor.audioCore().snapshot()[0].loopEnabled, "editor range undo");
     processor.redo();
-    require (processor.audioCore().snapshot()[0].loopStartPct == 25, "editor range redo");
+    require (std::abs (processor.audioCore().snapshot()[0].loopStartPct - 25) < 0.1, "editor range redo");
+    processor.selectLayer (2);
+    processor.startRecordingSelected (false);
+    runBlocks (processor, 8, 128, 0.125f);
+    processor.stopRecording();
+    require (processor.setLoopRegion (60, 80, true), "second loop");
+    processor.selectLayer (1);
     std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
+    juce::ComboBox* selector = nullptr;
+    juce::Slider* end = nullptr;
+    for (auto* child : editor->getChildren())
+    {
+        if (auto* combo = dynamic_cast<juce::ComboBox*> (child)) selector = combo;
+        if (child->getTitle() == "Loop end") end = dynamic_cast<juce::Slider*> (child);
+    }
+    require (selector && end, "marker controls");
+    selector->setSelectedId (2, juce::sendNotificationSync);
+    end->setValue (90.0, juce::sendNotificationSync);
+    const auto edited = processor.audioCore().snapshot()[1];
+    require (std::abs (edited.loopStartPct - 60) < 0.1 && std::abs (edited.loopEndPct - 90) < 0.1,
+             "end edit retained new layer start");
     for (const int width : { 700, 760, 1400 })
     {
         editor->setSize (width, width == 700 ? 520 : width == 760 ? 560 : 1040);

@@ -178,3 +178,22 @@ def test_library_keyset_pagination_and_duplicates(tmp_path):
     shutil.copytree(original.parent, lib.sounds_dir / "2001/01/a")
     assert any("duplicate" in issue for issue in lib.reconcile()["issues"])
     assert lib.get_sound("a")["path"] == str(original)
+
+
+def test_reconcile_preserves_conflicts_and_reports_damaged_indexed_files(tmp_path):
+    import json
+
+    library = OramLibrary(tmp_path)
+    item = _store(library, "original")
+    path = Path(item.path)
+    metadata = path.with_name("metadata.json")
+    old = json.loads(metadata.read_text())
+    old.update(created_at="2021-03-04T00:00:00", prompt="older")
+    metadata.write_text(json.dumps(old))
+    assert "conflicting revisions" in library.reconcile()["issues"][0]
+    assert json.loads(metadata.read_text()) == old
+    assert library.get_sound(item.id)["prompt"] == "original"
+    path.write_bytes(b"broken")
+    issues = library.reconcile()["issues"]
+    assert issues and "conflicting revisions" not in issues[0]
+    assert json.loads(metadata.read_text()) == old

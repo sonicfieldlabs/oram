@@ -10,6 +10,9 @@ async function testDashboard(browser, width) {
   const page = await browser.newPage({viewport: {width, height: 680}, reducedMotion: 'reduce'});
   page.setDefaultTimeout(3500);
   const calls = [], errors = [];
+  page.on('request', request => {
+    if (request.method() === 'POST') calls.push([new URL(request.url()).pathname, request.postDataJSON()]);
+  });
   page.on('pageerror', e => errors.push(e.stack));
   await page.route('**/*', async route => {
     const request = route.request();
@@ -18,7 +21,6 @@ async function testDashboard(browser, width) {
     const file = url.pathname === '/' ? 'index.html' : url.pathname.split('/').pop();
     if (['index.html', 'style.css', 'app.js', 'logo-oram.png'].includes(file))
       return route.fulfill({path: path.join(root, file)});
-    if (request.method() === 'POST') calls.push([url.pathname, request.postDataJSON()]);
     return route.fulfill({json: {status: 'ok', message: 'ok', devices: [], engines: [], job_id: 'j1',
       recording: url.pathname === '/api/record'}});
   });
@@ -52,10 +54,26 @@ async function testDashboard(browser, width) {
     await page.locator('#take-zoom').selectOption('4');
     const wave = page.locator('#layer-0 .waveform-shell');
     assert(await wave.evaluate(el => el.offsetWidth >= el.parentElement.offsetWidth * 3.9));
-    await Promise.all([page.waitForRequest('**/api/loop-region'), button('Apply loop').press('Enter')]);
-    assert.deepEqual(calls.at(-1), ['/api/loop-region', {target: 1, enabled: true, start_pct: 12.5, end_pct: 75}]);
+    const [loop] = await Promise.all([page.waitForRequest('**/api/loop-region'), button('Apply loop').press('Enter')]);
+    assert.deepEqual(loop.postDataJSON(), {target: 1, enabled: true, start_pct: 12.5, end_pct: 75});
     await start.press('Escape');
     assert(await start.isHidden());
+    await button('Edit L1').click();
+    const pan = page.locator('#take-pan');
+    await pan.fill('0.42');
+    await send({...data, selected_layer: 1});
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => window.commands.some(msg => msg.param === 'pan')), false);
+    await send({...data, layers: [{...layers[0], loop_enabled: true, loop_fade_in_pct: 10}, ...layers.slice(1)]});
+    const fade = page.locator('#layer-0 .fade-in-handle');
+    const twoNudges = page.waitForResponse(response => response.url().endsWith('/api/loop-fades')
+      && response.request().postDataJSON().fade_in_pct > 10.15);
+    await fade.press('ArrowRight');
+    await fade.press('ArrowRight');
+    await twoNudges;
+    const writes = calls.filter(([path]) => path === '/api/loop-fades');
+    assert.equal(writes.length, 2);
+    assert.ok(Math.abs(writes[1][1].fade_in_pct - 10.2) < 0.001);
     await button('Overdub L1').click();
     assert.equal(await page.evaluate(() => window.commands.at(-1).text), 'overdub layer 1');
     await send({...data, recording: true, selected_layer: 3, recording_seconds: 7.2,
@@ -64,12 +82,26 @@ async function testDashboard(browser, width) {
     assert.equal(await page.locator('#take-clock').textContent(), '0:07');
     await Promise.all([page.waitForRequest('**/api/stop'), button('Stop L1').click()]);
     await send({...data, selected_layer: 3});
-    await Promise.all([page.waitForRequest('**/api/record'), button('Record L4').click()]);
-    assert.equal(calls.at(-1)[1].target, 4);
+    const [fourth] = await Promise.all([page.waitForRequest('**/api/record'), button('Record L4').click()]);
+    assert.equal(fourth.postDataJSON().target, 4);
     await Promise.all([page.waitForRequest('**/api/jobs/j1/cancel'), page.locator('#generation-jobs button').click()]);
     await page.locator('#btn-theme-toggle').click();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+    await send({...data, master_recording: true, master_writer: {partial_path: 'lost.wav', dropped_frames: 24}});
+    assert(await button('Stop master recording').isVisible());
+    assert.match(await page.locator('#master-path').textContent(), /lost.wav.*24 missing/);
+    await page.evaluate(() => document.activeElement.blur());
+    await page.keyboard.press('2');
+    assert.equal(await page.locator('#take-toggle').textContent(), 'Record L2');
+    const [record] = await Promise.all([page.waitForRequest('**/api/record'), page.keyboard.down('r')]);
+    assert.equal(record.postDataJSON().target, 2);
+    const transportCalls = () => calls.filter(([url]) => ['/api/record', '/api/stop'].includes(url));
+    const requests = transportCalls();
+    await page.keyboard.down('r');
+    await page.keyboard.up('r');
     await send({...data, input_available: false});
+    await page.keyboard.press('r');
+    assert.deepEqual(transportCalls(), requests);
     assert(await button('Record L1').isDisabled());
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'page overflow');
     await page.evaluate(() => window.socket.onclose({code: 1006}));

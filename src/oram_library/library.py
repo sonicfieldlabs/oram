@@ -397,24 +397,28 @@ class OramLibrary:
                     record = SoundRecord(**data)
                     if record.id != folder.name:
                         raise ValueError("ID mismatch")
+                    info = sf.info(path)
+                    if (info.frames <= 0 or info.samplerate != record.sample_rate or info.channels != 2
+                            or abs(info.frames / info.samplerate - record.duration_seconds) > 0.0001):
+                        raise ValueError("audio does not match metadata")
                     if record.id in rows:
                         if self._absolute_path(rows[record.id]) != path:
                             raise ValueError("duplicate sound ID")
                         # SQLite is authoritative for indexed favorites and tags.
                         row = conn.execute(f"SELECT {_COLUMNS} FROM sounds WHERE id=?", (record.id,)).fetchone()
-                        record = self._row_to_record(row)
+                        indexed = self._row_to_record(row)
+                        if indexed.created_at != record.created_at:
+                            raise ValueError("conflicting revisions, kept both metadata sources")
+                        record = indexed
                         expected = {**record.as_dict(), "path": self._relative_path(record.path)}
                         if data != expected:
                             self._write_metadata(folder, expected)
                         continue
-                    info = sf.info(path)
-                    if info.frames <= 0 or info.samplerate != record.sample_rate:
-                        raise ValueError("audio does not match metadata")
                     record.path = str(path)
                     self._insert(conn, record)
                     rows[record.id] = record.path
                     restored.append(record.id)
-                except (OSError, ValueError, TypeError, RuntimeError, sqlite3.IntegrityError) as error:
+                except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as error:
                     issues.append(f"{folder.name}: {error}")
         return {"restored": restored, "issues": issues, "trash": str(self.trash)}
 

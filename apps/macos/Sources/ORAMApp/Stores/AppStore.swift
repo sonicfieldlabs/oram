@@ -269,6 +269,11 @@ final class AppStore: ObservableObject {
     }
 
     func searchSounds(_ query: String) async {
+        if query != soundsQuery {
+            sounds = []
+            soundsTotal = 0
+            selectedSoundID = nil
+        }
         soundsQuery = query
         await refreshLibrary()
     }
@@ -615,13 +620,9 @@ final class AppStore: ObservableObject {
     func deleteSound(soundID: String) async {
         do {
             try await client.deleteSound(soundID: soundID)
-            libraryRevision &+= 1
-            loadingLibrary = false
-            sounds.removeAll { $0.id == soundID }
-            soundsTotal = max(0, soundsTotal - 1)
-            if selectedSoundID == soundID {
-                selectedSoundID = nil
-            }
+            if selectedSoundID == soundID { selectedSoundID = nil }
+            // The active search may have changed while the delete was in flight.
+            await refreshLibrary()
         } catch {
             errorMessage = error.localizedDescription
         }
