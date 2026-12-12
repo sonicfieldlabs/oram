@@ -782,12 +782,46 @@ static void checkImmediateOverdub()
     require (dest.getNumSamples() == 4 && dest.getSample (0, 0) == 0.125f, "copy during pan");
 }
 
-static void checkConcurrentSaves()
+// Run a second callback during the host's first write. The saved PCM
+// must stop exactly at the playhead in the header, even for a later slot.
+static void checkSaveBoundary()
 {
     OramAudioCore core;
-    core.prepare (48000, 64, 2);
-    // Each callback writes one complete cycle. All groups in a saved take
-    // must come from the same lap and both channels must be from one instant.
+    core.prepare (48000, 16, 2);
+    auto source = makeSignal (64, [] (int, int) { return 0.125f; });
+    for (int slot = 1; slot <= 2; ++slot)
+        require (core.loadAudioToFirstEmpty (source, 48000) == slot, "save fixture layer");
+    core.selectLayer (2);
+    require (core.startRecordingSelected (true), "save fixture overdub");
+    runBlocks (core, 1, 16, 0.25f);
+    struct DelayedStream final : juce::MemoryOutputStream
+    {
+        explicit DelayedStream (OramAudioCore& engine) : owner (engine) {}
+        bool write (const void* data, size_t bytes) override
+        {
+            if (getPosition() == 0)
+                runBlocks (owner, 1, 16, 0.25f);
+            return MemoryOutputStream::write (data, bytes);
+        }
+        OramAudioCore& owner;
+    } out (core);
+    core.writeStateToStream (out);
+    OramAudioCore copy;
+    juce::MemoryInputStream input (out.getData(), out.getDataSize(), false);
+    require (copy.readStateFromStream (input), "delayed host save");
+    const auto take = layerAudio (copy, 2);
+    require (copy.snapshot()[1].playheadPct == 25.0 && core.snapshot()[1].playheadPct == 50.0,
+             "saved and live cursors");
+    require (take.getSample (0, 15) > 0.29f && take.getSample (0, 16) == 0.125f,
+             "saved overdub crosses the stored cursor");
+}
+
+static void checkConcurrentSaves (int block)
+{
+    OramAudioCore core;
+    core.prepare (48000, block, 2);
+    // A callback writes a complete or partial cycle. Only the frames
+    // before the saved cursor should be one lap ahead of the rest.
     auto source = makeSignal (64, [] (int ch, int) { return ch ? -0.125f : 0.125f; });
     require (core.loadAudioToFirstEmpty (source, 48000) == 1, "load stereo");
     runBlocks (core, 64, 64);
@@ -795,10 +829,10 @@ static void checkConcurrentSaves()
     std::atomic<bool> running { true };
     std::atomic<int> blocks { 0 }, gaps { 0 };
     std::thread audio ([&] {
-        juce::AudioBuffer<float> input (2, 64);
+        juce::AudioBuffer<float> input (2, block);
         while (running.load())
         {
-            for (int i = 0; i < 64; ++i)
+            for (int i = 0; i < block; ++i)
             {
                 input.setSample (0, i, 0.00001f);
                 input.setSample (1, i, -0.00001f);
@@ -821,9 +855,19 @@ static void checkConcurrentSaves()
         ok &= copy.readStateFromStream (input);
         juce::AudioBuffer<float> data;
         ok &= copy.copyLayerAudio (1, data);
+        if (data.getNumSamples() != 64)
+        {
+            ok = false;
+            break;
+        }
+        const int cursor = juce::roundToInt (copy.snapshot()[0].playheadPct * 64.0 / 100.0);
+        const float last = data.getSample (0, 63);
         for (int i = 0; i < data.getNumSamples(); ++i)
+        {
+            const float expected = i < cursor ? last + 0.7f * 0.00001f : last;
             ok &= data.getSample (0, i) == -data.getSample (1, i)
-               && data.getSample (0, i) == data.getSample (0, 0);
+               && std::abs (data.getSample (0, i) - expected) < 1e-7f;
+        }
     }
     core.stopRecording();
     for (int i = 0; i < 16; ++i)
@@ -893,7 +937,9 @@ int main (int argc, char** argv)
         checkAudioLockStaysShort();
        #endif
         checkImmediateOverdub();
-        checkConcurrentSaves();
+        checkSaveBoundary();
+        checkConcurrentSaves (64);
+        checkConcurrentSaves (16);
         checkConcurrentCapture (64, 2000);
     }
     catch (const std::exception& error)

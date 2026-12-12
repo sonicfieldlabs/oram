@@ -5,8 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <vector>
+#include <optional>
 #include <thread>
+#include <vector>
 
 #if ORAM_LOCK_AUDIT && JUCE_MAC
  #include <malloc/malloc.h>
@@ -568,14 +569,46 @@ public:
           copied (new std::atomic<bool>[(frames + group - 1) / group] {})
     {
         static_assert (std::atomic<bool>::is_always_lock_free && std::atomic<FrozenOverdub*>::is_always_lock_free);
+    }
+
+    void arm() noexcept
+    {
         core.frozen.store (this);
         core.retireReader();
     }
 
     ~FrozenOverdub()
     {
-        core.frozen.store (nullptr);
-        core.retireReader();
+        if (core.frozen.load() == this)
+        {
+            core.frozen.store (nullptr);
+            core.retireReader();
+        }
+    }
+
+    // The first block that preserves any samples also owns the boundary
+    // between the saved take and the live one. Keep every voice in sync.
+    void beginBlock (const BlockState& state) noexcept
+    {
+        if (anchored.load (std::memory_order_relaxed))
+            return;
+        for (size_t i = 0; i < cursors.size(); ++i)
+            cursors[i] = state.voices[i].playhead;
+        active = state.recording;
+        anchored.store (true, std::memory_order_release);
+    }
+
+    void align (std::array<Layer, maxLayers>& meta, int& recording) const noexcept
+    {
+        // If no new block has begun, receive() already returned the last
+        // completed boundary. Otherwise a later progress update may have
+        // overtaken us, so use the positions before the first frozen block.
+        if (anchored.load (std::memory_order_acquire))
+        {
+            for (size_t i = 0; i < cursors.size(); ++i)
+                meta[i].playhead = cursors[i];
+            recording = active;
+        }
     }
 
     // Audio side only. The pages in saved are touched on demand. No
@@ -618,6 +651,9 @@ public:
 
 private:
     static constexpr int group = 32;
+    std::atomic<bool> anchored { false };
+    std::array<int, maxLayers> cursors {};
+    int active = -1;
     const OramAudioCore& core;
     const int length;
     const float *left, *right;
@@ -637,6 +673,8 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
     adopt (commands[(size_t) published.load()]);
     auto& voicesForBlock = render.voices;
     auto* snapshot = frozen.load();
+    if (snapshot != nullptr)
+        snapshot->beginBlock (render);
     auto* left = buffer.getWritePointer (0);
     auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : left;
 
@@ -1485,7 +1523,11 @@ bool OramAudioCore::copyLayerAudio (int oneBasedLayer, juce::AudioBuffer<float>&
     }
     dest.setSize (2, length, false, false, true);
     if (recording)
-        FrozenOverdub (*this, (int) slot, length).copy (dest, 0, length);
+    {
+        FrozenOverdub snapshot (*this, (int) slot, length);
+        snapshot.arm();
+        snapshot.copy (dest, 0, length);
+    }
     else if (length > 0)
         for (int ch = 0; ch < 2; ++ch)
             dest.copyFrom (ch, 0, layers[slot].audio, ch, 0, length);
@@ -1501,15 +1543,36 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
     std::array<Layer, maxLayers> meta;
     double rate = 0.0;
     int selected = 0, recording = -1;
-    bool copyingDub = false;
+    int dubSlot = -1, dubLength = 0;
     {
         const ScopedState lock (*this);
+        if (recordingLayerIndex >= 0 && overdub)
+        {
+            dubSlot = recordingLayerIndex;
+            dubLength = layers[(size_t) dubSlot].lengthSamples;
+        }
+    }
+    // editLock pins the sample storage. Reserve snapshot space outside
+    // stateLock. Stop may still finish a take during this allocation.
+    std::optional<FrozenOverdub> snapshot;
+    if (dubSlot >= 0)
+        snapshot.emplace (*this, dubSlot, dubLength);
+    {
+        const ScopedState lock (*this);
+        if (snapshot && recordingLayerIndex == dubSlot)
+        {
+            snapshot->arm();
+            receive();
+        }
+        else
+            dubSlot = -1;
         rate = sampleRate;
         selected = selectedLayerIndex;
         recording = recordingLayerIndex;
-        copyingDub = overdub;
         for (size_t i = 0; i < layers.size(); ++i)
             copyScalars (meta[i], layers[i]);
+        if (dubSlot >= 0)
+            snapshot->align (meta, recording);
     }
 
     // Reserve the host payload once. In particular, growing a stream for
@@ -1522,7 +1585,7 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
             reserve += 2 * sizeof (float) * (size_t) layer.lengthSamples;
         // During capture the payload grows on every block. Geometric
         // capacities let the allocator reuse pages across repeated saves.
-        if (recording >= 0 && ! copyingDub && reserve <= 64 * 1024 * 1024)
+        if (recording >= 0 && dubSlot < 0 && reserve <= 64 * 1024 * 1024)
             reserve = (size_t) juce::nextPowerOfTwo ((int) reserve);
         memory->preallocate (reserve);
     }
@@ -1552,7 +1615,7 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
             continue;
 
         const auto bytes = (size_t) layer.lengthSamples * sizeof (float);
-        if (! copyingDub || (int) i != recording)
+        if ((int) i != dubSlot)
         {
             for (int ch = 0; ch < 2; ++ch)
                 stream.write (layers[i].audio.getReadPointer (ch), bytes);
@@ -1562,7 +1625,6 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
         // The on-disk layout is planar. Reserve both planes in the host
         // stream, then write each coherent stereo tile to its two offsets.
         // A non-seekable destination must buffer the take before writing.
-        FrozenOverdub snapshot (*this, recording, layer.lengthSamples);
         const auto start = stream.getPosition();
         const int tile = memory != nullptr ? 2048 : layer.lengthSamples;
         if (memory != nullptr && ! memory->writeRepeatedByte (0, bytes * 2))
@@ -1571,7 +1633,7 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
         for (int offset = 0; offset < layer.lengthSamples; offset += tile)
         {
             const int count = std::min (tile, layer.lengthSamples - offset);
-            snapshot.copy (scratch, offset, count);
+            snapshot->copy (scratch, offset, count);
             for (int ch = 0; ch < 2; ++ch)
             {
                 if (memory != nullptr)
