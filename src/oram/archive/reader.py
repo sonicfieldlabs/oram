@@ -186,6 +186,7 @@ def _load_layer(layer: Layer, meta: dict, stem: Path, *, resample: bool, version
     layer.generation_depth = _integer(meta.get("generation_depth", 0))
     layer.parent_layer_id = _text(meta.get("parent_layer_id") or "") or None
     layer.parent_take_id = _text(meta.get("parent_take_id") or "") or None
+    layer.unresolved_parent_layer_id = _text(meta.get("unresolved_parent_layer_id") or "") or None
     layer.generation_prompt = redact_text(_text(meta.get("generation_prompt") or "")) or None
     layer.listening_route = ListeningRoute(meta.get("listening_route", "hybrid"))
     layer.generation_engine = GenerationEngine(meta.get("generation_engine", "auto"))
@@ -220,7 +221,7 @@ def _commands(folder, raw_commands, created):
     return [CommandLogEntry(created, redact_text(_text(cmd)), {}, "archived") for cmd in raw_commands]
 
 
-def read_archive(folder: Path, sample_rate: int, channels: int, *, resample=False) -> tuple[LayerManager, dict]:
+def read_archive(folder: Path, sample_rate: int | None, channels: int, *, resample=False) -> tuple[LayerManager, dict]:
     folder = Path(folder)
     manifest = folder / "session.json"
     if folder.is_symlink() or manifest.is_symlink():
@@ -231,8 +232,8 @@ def read_archive(folder: Path, sample_rate: int, channels: int, *, resample=Fals
     version = int(str(data.get("schema_version", "1")).split(".")[0])
     if version not in (1, 2, 3):
         raise ValueError("unsupported session schema")
-    staged = LayerManager(sample_rate, channels)
     archive_rate = _integer(data.get("sample_rate", sample_rate), 1)
+    staged = LayerManager(archive_rate if sample_rate is None else sample_rate, channels)
     slots, take_ids, stems = set(), set(), set()
     ids = {}
     for meta in data["layers"]:
@@ -252,7 +253,8 @@ def read_archive(folder: Path, sample_rate: int, channels: int, *, resample=Fals
         stems.add(stem)
         take_ids.add(layer.take_id)
     for layer in staged.layers:
-        parent = ids.get(layer.parent_layer_id)
+        reference = layer.parent_layer_id
+        parent = ids.get(reference)
         # Pre-3.0 manifests reference the source slot. Bind it once, before
         # another recording can occupy the same slot.
         layer.parent_layer_id = None
@@ -261,6 +263,11 @@ def read_archive(folder: Path, sample_rate: int, channels: int, *, resample=Fals
                 layer.parent_take_id = parent.take_id
             if layer.parent_take_id == parent.take_id:
                 layer.parent_layer_id = parent.id
+                layer.unresolved_parent_layer_id = None
+        elif reference and layer.parent_take_id is None:
+            # Missing and self-referencing slots cannot establish a source
+            # take. Preserve the historical reference without following it.
+            layer.unresolved_parent_layer_id = reference
     staged.selected = _integer(data.get("selected_layer", 1), 1, len(staged.layers)) - 1
     bed = data.get("generated_bed_id")
     if bed is not None:

@@ -93,6 +93,7 @@
   // flushed on release. The server applies them directly and folds one drag
   // into a single undo step.
   let lastCaptureWarning = '';
+  let lastMasterPath = '';
   const _faders = {};
   let gestureNumber = 0;
   const faderSession = Math.random().toString(36).slice(2);
@@ -388,8 +389,9 @@
       btnRedo.classList.toggle('available', !!s.can_redo);
       btnRedo.setAttribute('data-hint', s.can_redo ? `redo ${s.redo_label || 'last undone edit'} (⇧⌘Z)` : 'nothing to redo');
     }
-    updateMasterRecordButton(!!s.master_recording, s.master_recording_seconds || 0);
     const writer = s.master_writer;
+    updateMasterRecordButton(!!s.master_recording, s.master_recording_seconds || 0, writer?.finishing);
+    if (writer?.path) showMasterExport(writer.path);
     const warning = [s.capture_error, writer?.error,
       writer?.partial_path && ('Partial recording → ' + writer.partial_path),
       writer?.dropped_frames && (writer.dropped_frames + ' missing master frames')
@@ -2077,19 +2079,28 @@
   document.getElementById('btn-kill').addEventListener('click', () => sendCommand('kill audio'));
   document.getElementById('btn-reset-session').addEventListener('click', resetSession);
 
-  function updateMasterRecordButton(isRecording, seconds = 0) {
+  function showMasterExport(path) {
+    if (!path || path === lastMasterPath) return;
+    lastMasterPath = path;
+    addLog('master recording exported → ' + path, 'export', '↓');
+  }
+
+  function updateMasterRecordButton(isRecording, seconds = 0, finishing = false) {
     const btn = document.getElementById('btn-master-rec');
     if (!btn) return;
     const icon = btn.querySelector('.master-rec-icon');
     const timer = btn.querySelector('.master-rec-timer');
     btn.classList.toggle('active', !!isRecording);
     btn.classList.toggle('recording', !!isRecording);
+    btn.disabled = finishing;
+    btn.setAttribute('aria-busy', String(finishing));
     btn.setAttribute('aria-pressed', String(!!isRecording));
     btn.setAttribute(
       'data-hint',
-      isRecording ? 'stop master recording and export WAV' : 'record master bus — click to start/stop a timed WAV capture'
+      finishing ? 'saving master recording…' :
+        isRecording ? 'stop master recording and export WAV' : 'record master bus — click to start/stop a timed WAV capture'
     );
-    if (icon) icon.textContent = isRecording ? '■' : '●';
+    if (icon) icon.textContent = finishing ? '…' : isRecording ? '■' : '●';
     if (timer) {
       timer.textContent = formatElapsed(seconds);
       timer.classList.toggle('visible', !!isRecording);
@@ -2097,7 +2108,7 @@
   }
 
   async function startMasterRecording() {
-    if (state.master_recording) return;
+    if (state.master_recording || state.master_writer?.finishing) return;
     state.master_recording = true;
     updateMasterRecordButton(true, 0);
     addLog('master recording started…', 'record', '●');
@@ -2115,9 +2126,11 @@
     addLog('stopping master recording…', 'record', '■');
     const res = await apiPost('/api/master-record', { action: 'stop' });
     state.master_recording = false;
-    updateMasterRecordButton(false, 0);
-    if (res && res.status === 'ok') {
-      addLog('master recording exported → ' + (res.path || 'recording.wav'), 'export', '↓');
+    updateMasterRecordButton(false, 0, res?.finishing);
+    if (res?.finishing) {
+      addLog('saving master recording…', 'system');
+    } else if (res?.status === 'ok' && res.path) {
+      showMasterExport(res.path);
     } else {
       addLog('master stop failed: ' + (res?.message || 'unknown'), 'error', '✕');
     }

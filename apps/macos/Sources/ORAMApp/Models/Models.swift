@@ -51,12 +51,14 @@ struct Health: Decodable {
 }
 
 struct MasterWriterState: Decodable {
+    let finishing: Bool?
+    let path: String?
     let error: String
     let droppedFrames: Int
     let partialPath: String
 
     enum CodingKeys: String, CodingKey {
-        case error
+        case finishing, path, error
         case droppedFrames = "dropped_frames"
         case partialPath = "partial_path"
     }
@@ -83,6 +85,7 @@ struct EngineState: Decodable {
             if !writer.error.isEmpty {
                 return writer.partialPath.isEmpty ? writer.error : writer.error + " · " + writer.partialPath
             }
+            if writer.finishing == true { return "saving master recording…" }
             if writer.droppedFrames > 0 {
                 return String(writer.droppedFrames) + " missing master frames"
             }

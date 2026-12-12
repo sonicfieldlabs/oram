@@ -16,7 +16,7 @@ from oram.archive.reader import read_archive, stem_hash
 from oram.archive.safety import safe_segment
 from oram.archive.waveform_text import session_waveform_text
 from oram.audio.export import export_mix, export_stem
-from oram.audio.layer import LayerManager, copy_layer
+from oram.audio.layer import LayerManager
 from oram.ears.analyzer import analyze_session
 from oram.ears.report import save_report
 from oram.types import OramSession
@@ -41,9 +41,7 @@ def create_session_folder(
 ) -> Path:
     """Freeze the musical state first. File IO never holds the live edit lock."""
     with layer_manager.edit_lock:
-        manager = LayerManager(layer_manager.sample_rate, layer_manager.channels)
-        manager.selected = layer_manager.selected
-        manager.layers = [copy_layer(layer) for layer in layer_manager.layers]
+        manager = layer_manager.snapshot()
         frozen = replace(session, layers=manager.layers, selected_layer=manager.selected,
                          commands=list(session.commands))
         if save_current and frozen.archive_folder is not None:
@@ -70,6 +68,29 @@ def _recover_previous(folder: Path) -> Path:
         elif folder.is_dir():
             shutil.rmtree(previous)
     return previous
+
+
+def _recover_interrupted(session_dir: Path, name: str | None = None) -> None:
+    """Recover a complete archive stranded between the two publication renames."""
+    candidates = [session_dir / f".{name}.previous"] if name else session_dir.glob(".*.previous")
+    for previous in candidates:
+        target = previous.name.removeprefix(".").removesuffix(".previous")
+        if not target or target.startswith(".") or target != safe_segment(target, fallback=""):
+            continue
+        folder = session_dir / target
+        try:
+            if folder.exists() or not previous.is_dir():
+                continue
+            with FileLock(str(session_dir / ".oram-save.lock")):
+                if folder.exists() or folder.is_symlink() or not previous.is_dir():
+                    continue
+                # Validate the original stems at their native rate. Never replace
+                # a current archive or delete an unreadable backup during lookup.
+                meta = read_archive(previous, None, 2)[1]
+                if meta["session"] == target:
+                    previous.rename(folder)
+        except (OSError, TypeError, ValueError, RuntimeError, OverflowError):
+            continue
 
 
 def _publish_folder(stage: Path, folder: Path, previous: Path) -> None:
@@ -162,6 +183,7 @@ def _save_session(
                     "take_id": layer.take_id,
                     "audio_id": layer.audio_id,
                     "parent_take_id": layer.parent_take_id,
+                    "unresolved_parent_layer_id": layer.unresolved_parent_layer_id,
                     "frames": layer.length_samples,
                     "sha256": stem_hash(stems_dir / stem_names[layer.slot]),
                     "inpaint_regions": layer.inpaint_regions,
@@ -268,6 +290,7 @@ def list_sessions(session_dir: Path, limit: int = MAX_LISTED_SESSIONS) -> list[d
     session_dir = Path(session_dir)
     if limit <= 0 or not session_dir.is_dir():
         return []
+    _recover_interrupted(session_dir)
     manifests = []
     for folder in session_dir.iterdir():
         try:
@@ -323,6 +346,8 @@ def resolve_session_folder(session_dir: Path, name: str) -> Path:
     folder = session_dir / name
     if folder.is_symlink() or not folder.resolve().parent == session_dir.resolve():
         raise ValueError("invalid session name")
+    if not folder.exists():
+        _recover_interrupted(session_dir, name)
     if not (folder / "session.json").is_file():
         raise FileNotFoundError(f"no saved session named {name}")
     return folder

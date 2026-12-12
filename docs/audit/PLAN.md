@@ -4,7 +4,7 @@
 
 **Start with Astra at `high` to turn the reproductions into tests. Use `max` for the recording, undo and provider boundaries. Bring Sol in at `high` for an independent review of those fixes before release.** Keep one implementation owner for each subsystem. Ask the reviewer to work from the failing fixture and proposed behavior first, then inspect the changes for missed cases.
 
-Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. No Sol review was run as part of this audit.
+Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. The original audit used Astra. Sol later reviewed the implementations of phases 1, 2 and 3 at High effort.
 
 | Phase | Deliverable | Astra effort | Use Sol? | Days |
 |---|---|---|---|---:|
@@ -48,7 +48,7 @@ Fix A1 and A2 independently in Python and C++. Agree on the audible layer, fade 
 
 ## Structural work
 
-**Phase 3 — implemented and verified locally.** [Edit ordering, archive migration and remaining qualification](PHASE3.md)
+**Phase 3 — implemented and reviewed locally.** [Edit ordering, archive migration, Sol findings and remaining qualification](PHASE3.md)
 
 Scope covers R2–R6 and S1–S4. Establish one typed action result and a single publish point for changes. Separate take identity, numeric slot, immutable audio revision, selection and transport. Commit history only on success. Migrate sample positions and snapshot a consistent archive. Keep a reader for current sessions and preserve originals during migration.
 

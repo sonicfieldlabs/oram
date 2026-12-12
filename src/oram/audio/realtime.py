@@ -152,8 +152,14 @@ class RealAudioEngine:
                     finished_callback=self._stream_finished,
                 )
                 self._stream.start()
-                self._has_input = True
+                # A device can disconnect inside PortAudio's start call.
                 self._input_channels = input_channels
+                self._has_input = self._running
+                if not self._running:
+                    self._has_input = False
+                    self._input_channels = 0
+                    self._recover_device_loss()
+                    return
                 self.input_device = input_device
                 self._roundtrip_latency_frames = self._stream_latency_frames()
                 log.info("audio: duplex (%d input ch + output)", input_channels)
@@ -225,6 +231,8 @@ class RealAudioEngine:
 
     def stop(self) -> None:
         """stop the audio stream."""
+        self._has_input = False
+        self._input_channels = 0
         self.stop_all_audio()
         self._running = False
         if self._stream is not None:
@@ -500,6 +508,9 @@ class RealAudioEngine:
         if self._running:
             self._device_lost = True
             self._running = False
+            self._has_input = False
+            self._input_channels = 0
+            self._input_level = 0.0
             self._maintenance_wake.set()
 
     def _recover_device_loss(self) -> None:

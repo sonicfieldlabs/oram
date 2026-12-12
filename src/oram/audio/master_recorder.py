@@ -18,6 +18,8 @@ from oram.audio.publication import publish_audio
 class MasterBusRecorder:
     """stream copied master-output blocks to a WAV file on a worker thread."""
 
+    STOP_TIMEOUT = 10.0
+
     def __init__(
         self,
         sample_rate: int = 44100,
@@ -34,6 +36,7 @@ class MasterBusRecorder:
         self._thread: threading.Thread | None = None
         self._path: Path | None = None
         self._active = False
+        self._stop_pending = False
         self._samples_written = 0
         self._dropped_blocks = 0
         self._dropped_frames = 0
@@ -47,8 +50,16 @@ class MasterBusRecorder:
         return self._active and self._writer_error is None
 
     def status(self) -> dict[str, Any]:
+        # Polling must stay responsive while stop() waits for disk IO.
+        pending = self._stop_pending
+        thread = self._thread
+        finishing = pending and thread is not None and thread.is_alive()
+        ready = pending and not finishing and self._writer_error is None
         return {
             "active": self.active,
+            "finishing": finishing,
+            "pending": pending,
+            "path": str(self._path) if ready and self._path else "",
             "elapsed": round(self.elapsed_seconds, 3),
             "samples": self._samples_written,
             "dropped_blocks": self._dropped_blocks,
@@ -68,8 +79,9 @@ class MasterBusRecorder:
             if self.active or (self._thread and self._thread.is_alive()):
                 raise RuntimeError("master recording is already active")
 
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._stop_pending = False
             self._path = path
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             self._queue = queue.Queue(maxsize=self._queue_blocks)
             self._received = 0
             self._finished.clear()
@@ -98,14 +110,18 @@ class MasterBusRecorder:
     def stop(self) -> dict[str, Any]:
         with self._lock:
             with self._write_lock:
-                if not self._active:
+                if not self._active and not self._stop_pending:
                     raise RuntimeError("master recording is not active")
+                self._stop_pending = True
                 self._active = False
                 self._finished.set()
             if self._thread is not None:
-                self._thread.join(timeout=10)
+                self._thread.join(timeout=self.STOP_TIMEOUT)
                 if self._thread.is_alive():
-                    raise RuntimeError("master writer has not finished")
+                    # Keep the worker, counters and destination for polling
+                    # or a second Stop after the file has been published.
+                    raise TimeoutError("master recording is still being saved")
+            self._stop_pending = False
             self._queue = None
             self._thread = None
             if self._writer_error is not None:

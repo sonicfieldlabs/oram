@@ -25,6 +25,7 @@ def build_lineage(layers: list[Layer]) -> list[dict]:
             "take_id": layer.take_id,
             "audio_id": layer.audio_id,
             "parent_take_id": layer.parent_take_id,
+            "unresolved_parent_layer_id": layer.unresolved_parent_layer_id,
             "provider": layer.engine_provider,
             "model": layer.generation_model,
             "slot": layer.slot + 1,
@@ -105,7 +106,9 @@ def format_lineage_text(layers: list[Layer]) -> str:
         if root.id in visited:
             continue
         visited.add(root.id)
-        lines.append(f"L{root.slot + 1} [{root.source_type.value}] {root.name}")
+        has_source = root.parent_take_id or root.parent_layer_id or root.unresolved_parent_layer_id
+        note = " (source unavailable)" if has_source and not root.live_parent_id(layers) else ""
+        lines.append(f"L{root.slot + 1} [{root.source_type.value}] {root.name}{note}")
         _format_children(root, children_map, lines, 1, visited)
 
     return "\n".join(lines) if lines else "no layers"

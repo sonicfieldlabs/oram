@@ -176,6 +176,7 @@ class Layer:
     # derivation / lineage
     generation_prompt: str | None = None
     parent_layer_id: str | None = None
+    unresolved_parent_layer_id: str | None = None  # historical only, never a live link
     generation_depth: int = 0
 
     # legacy compat

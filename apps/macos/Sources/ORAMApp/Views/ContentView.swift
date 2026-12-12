@@ -207,6 +207,7 @@ struct ContentView: View {
                 HeaderGlyph(store.state?.masterRecording == true ? "■" : "●", active: store.state?.masterRecording == true, role: .record, theme: lightTheme) {
                     Task { await store.toggleMasterRecording() }
                 }
+                .disabled(store.state?.masterWriter?.finishing == true)
                 .onHoverHint(masterRecordHint, $hint)
 
                 HeaderGlyph("⊕", theme: lightTheme) {
@@ -316,6 +317,10 @@ struct ContentView: View {
     }
 
     private var masterRecordHint: String {
+        if store.state?.masterWriter?.finishing == true { return "saving master recording…" }
+        if let path = store.state?.masterWriter?.path, !path.isEmpty {
+            return "master recording exported → " + path
+        }
         if store.state?.masterRecording == true {
             return String(format: "stop master recording — %.1fs captured", store.meters.masterRecordingSeconds)
         }

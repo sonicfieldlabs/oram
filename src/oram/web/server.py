@@ -496,9 +496,13 @@ async def upload_layer(request: Request, target: int = 1, filename: str = "uploa
             {"status": "error", "error": "file_too_large", "message": "audio upload is larger than 100 MB"},
             status_code=413,
         )
+    runtime = _runtime
+    expected = await asyncio.to_thread(runtime.upload_target, target)
     data = await request.body()
     try:
-        return await asyncio.to_thread(_runtime.upload_layer, target=target, filename=filename, data=data)
+        payload = await asyncio.to_thread(runtime.upload_layer, target=target, filename=filename,
+                                          data=data, expected=expected)
+        return _respond(payload)
     except ValueError:
         logger.warning("dashboard audio upload could not be decoded", exc_info=True)
         return JSONResponse(
@@ -750,7 +754,7 @@ async def master_record(req: MasterRecordRequest):
     """start/stop recording the master output."""
     if _runtime is None:
         return _not_ready()
-    return _respond(_runtime.master_record(req.action))
+    return _respond(await asyncio.to_thread(_runtime.master_record, req.action))
 
 
 @app.post("/api/export-master")

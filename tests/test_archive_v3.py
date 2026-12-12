@@ -362,3 +362,82 @@ def test_legacy_parent_survives_migration_but_never_points_to_replacement(tmp_pa
     assert saved["parent_layer_id"] is None and saved["parent_take_id"] == original_take
     assert json.loads((migrated / "lineage.json").read_text())["nodes"][1]["parent"] is None
     assert before == contents(folder)
+
+
+@pytest.mark.parametrize("lookup", ["list", "named", "latest"])
+def test_interrupted_save_is_recovered_on_first_access(tmp_path, lookup):
+    session, manager = recording()
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    original = contents(folder)
+    previous = folder.with_name(f".{folder.name}.previous")
+    folder.rename(previous)
+    if lookup == "list":
+        assert [item["name"] for item in archive.list_sessions(tmp_path)] == [folder.name]
+    else:
+        name = folder.name if lookup == "named" else "latest"
+        assert archive.resolve_session_folder(tmp_path, name) == folder
+    assert not previous.exists() and contents(folder) == original
+    assert archive.load_session_folder(folder, LayerManager(48000))["layers"] == 2
+
+
+def test_recovery_leaves_invalid_or_superseded_backups_alone(tmp_path):
+    session, manager = recording()
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    original = contents(folder)
+    bad = tmp_path / ".oram_0002.previous"
+    bad.mkdir()
+    (bad / "session.json").write_bytes(original[Path("session.json")])
+    existing = folder.with_name(f".{folder.name}.previous")
+    existing.mkdir()
+    (existing / "notes").write_text("do not replace")
+    assert [s["name"] for s in archive.list_sessions(tmp_path)] == [folder.name]
+    with pytest.raises(FileNotFoundError):
+        archive.resolve_session_folder(tmp_path, "oram_0002")
+    assert contents(folder) == original and not (tmp_path / "oram_0002").exists()
+    assert bad.is_dir() and (existing / "notes").read_text() == "do not replace"
+
+
+@pytest.mark.parametrize("old_parent", ["layer-001", "layer-003"], ids=["missing", "self"])
+def test_unresolved_legacy_source_stays_historical_after_slot_reuse(tmp_path, old_parent):
+    from oram.archive.lineage import format_lineage_text, get_chain
+
+    folder = tmp_path / "legacy"
+    (folder / "stems").mkdir(parents=True)
+    sf.write(folder / "stems" / "layer_3.wav", np.full((96, 2), 0.125), 48000)
+    (folder / "session.json").write_text(json.dumps({
+        "schema_version": "2.2", "sample_rate": 48000,
+        "layers": [{"id": 3, "name": "wind", "source_type": "generated", "parent_layer_id": old_parent}],
+    }))
+    manager = LayerManager(48000)
+    archive.load_session_folder(folder, manager)
+    manager.assign_buffer(manager.layers[0], np.full((96, 2), -0.25, dtype=np.float32))
+    session = OramSession(id="new", scene="wind", sample_rate=48000, layers=manager.layers)
+    migrated = archive.create_session_folder(session, manager, tmp_path)
+    saved = json.loads((migrated / "session.json").read_text())["layers"][1]
+    assert saved["parent_layer_id"] is None and saved["parent_take_id"] is None
+    assert saved["unresolved_parent_layer_id"] == old_parent
+    assert json.loads((migrated / "lineage.json").read_text())["nodes"][1]["unresolved_parent_layer_id"] == old_parent
+    reopened = LayerManager(48000)
+    archive.load_session_folder(migrated, reopened)
+    child = reopened.layers[2]
+    assert child.unresolved_parent_layer_id == old_parent
+    assert len(get_chain(child.id, reopened.layers)) == 1
+    assert "source unavailable" in format_lineage_text(reopened.layers)
+    reopened.assign_recording(child, np.full((96, 2), 0.25, dtype=np.float32))
+    assert child.unresolved_parent_layer_id is None
+
+
+def test_recovery_keeps_corrupt_previous_stems_for_manual_repair(tmp_path):
+    session, manager = recording()
+    folder = archive.create_session_folder(session, manager, tmp_path)
+    previous = folder.with_name(f".{folder.name}.previous")
+    folder.rename(previous)
+    damaged = previous / "stems" / "layer_2.wav"
+    with damaged.open("r+b") as stem:
+        stem.seek(-1, 2)
+        stem.write(b"\x42")
+    original = contents(previous)
+    assert not archive.list_sessions(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        archive.resolve_session_folder(tmp_path, folder.name)
+    assert not folder.exists() and contents(previous) == original

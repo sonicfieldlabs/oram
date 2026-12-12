@@ -767,3 +767,26 @@ def test_stop_publishes_only_the_recorded_slot_if_selection_moves(runtime, captu
     np.testing.assert_array_equal(second.buffer, -ramp())
     assert runtime.layers.selected_layer is second
     selected_waveform.assert_not_called()
+
+
+def test_upload_body_cannot_replace_a_later_take(http_client, runtime, monkeypatch):
+    import io
+
+    from starlette.requests import Request
+
+    client, prefix = http_client
+    path = "/api/upload-layer" if prefix else "/layer/upload"
+    data = io.BytesIO()
+    sf.write(data, -ramp(1024), RATE, format="WAV")
+    original = Request.body
+    layer = runtime.layers.layers[0]
+
+    async def slow_upload(request):
+        runtime.layers.assign_recording(layer, ramp(256))
+        return await original(request)
+
+    monkeypatch.setattr(Request, "body", slow_upload)
+    response = client.post(path, content=data.getvalue())
+    assert response.status_code == 409
+    assert response.json()["error"] == "busy"
+    np.testing.assert_array_equal(layer.buffer, ramp(256))

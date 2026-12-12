@@ -515,3 +515,277 @@ def test_displayed_parent_slot_tracks_the_correct_take_through_undo(runtime):
     runtime.redo()
     fill(runtime)
     assert child.parent_take_id != source.take_id and displayed_parent() is None
+
+
+def test_decode_started_before_reset_cannot_overwrite_a_new_recording(runtime, device, monkeypatch):
+    import io
+
+    from oram.audio.importer import decode_audio_bytes
+
+    encoded = io.BytesIO()
+    sf.write(encoded, np.full((1024, 2), -0.25), 48000, format="WAV")
+    started, release = Event(), Event()
+
+    def delayed_decode(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return decode_audio_bytes(*args, **kwargs)
+
+    monkeypatch.setattr("oram.service.runtime.decode_audio_bytes", delayed_decode)
+    with ThreadPoolExecutor() as workers:
+        pending = workers.submit(runtime.upload_layer, target=1, filename="old.wav", data=encoded.getvalue())
+        assert started.wait(5)
+        try:
+            assert runtime.reset()["status"] == "ok"
+            assert runtime.record_start(1)["status"] == "ok"
+            new = np.full((256, 2), 0.25, dtype=np.float32)
+            feed(device, new)
+            runtime.record_stop()
+            revision, entries = runtime.session.edit_revision, len(runtime.history)
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+    assert result["status"] == "error" and result["error"] == "busy"
+    np.testing.assert_array_equal(runtime.layers.layers[0].buffer, new)
+    assert (runtime.session.edit_revision, len(runtime.history)) == (revision, entries)
+
+
+def test_manual_mix_freezes_voices_and_rate_before_rendering(runtime, monkeypatch):
+    from oram.audio import export
+
+    render = export.export_mix
+    started, release = Event(), Event()
+
+    def paused(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(export, "export_mix", paused)
+    with ThreadPoolExecutor() as workers:
+        pending = workers.submit(runtime.export_mix)
+        assert started.wait(5)
+        try:
+            assert runtime.update_settings(sample_rate=44100)["status"] == "ok"
+            fill(runtime, frames=4410)
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+    assert result["status"] == "ok"
+    audio, rate = sf.read(result["path"])
+    assert rate == 48000 and len(audio) == rate and not audio.any()
+    after, rate = sf.read(runtime.export_mix()["path"])
+    assert rate == 44100 and len(after) == 4410 and after.any()
+
+
+def test_undo_effect_refuses_to_overwrite_a_newer_loop_end(runtime):
+    layer = runtime.layers.layers[0]
+    audio = np.zeros((1000, 2), dtype=np.float32)
+    audio[:400] = 0.25
+    runtime.layers.assign_recording(layer, audio)
+    runtime.set_loop_region(1)
+    runtime.route(ApplyEffectAction(target=1, effect="trim_end"))
+    assert wait_effect(runtime).outcome == Outcome.COMMITTED
+    assert layer.length_samples == layer.looper.end_offset == 499
+    assert runtime.set_loop_region(1, start_seconds=100 / 48000, end_seconds=200 / 48000)["status"] == "ok"
+    revision = runtime.session.edit_revision
+    assert runtime.route(RemoveEffectAction()).outcome == Outcome.REJECTED
+    assert layer.length_samples == 499 and (layer.looper.start_offset, layer.looper.end_offset) == (100, 200)
+    assert runtime.session.edit_revision == revision
+    runtime.undo()
+    assert runtime.route(RemoveEffectAction()).outcome == Outcome.COMMITTED
+    assert layer.length_samples == layer.looper.end_offset == 1000
+
+
+def test_failed_group_does_not_cancel_the_next_admitted_effect(runtime, monkeypatch):
+    first, second = fill(runtime), fill(runtime, 1)
+    originals = first.buffer, second.buffer
+    publish, render = runtime.layers.swap_buffer, runtime.router._render_effect
+    started, release = Event(), Event()
+
+    def paused(*args):
+        started.set()
+        assert release.wait(5)
+        return render(*args)
+
+    def fail_second(layer, *args, **kwargs):
+        if layer is second:
+            raise ValueError("failed second write")
+        return publish(layer, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.router, "_render_effect", paused)
+    monkeypatch.setattr(runtime.layers, "swap_buffer", fail_second)
+    runtime.route(ApplyEffectAction(target="all", effect="reverse"))
+    assert started.wait(5)
+    try:
+        assert runtime.route(ApplyEffectAction(target=1, effect="reverse")).outcome == Outcome.QUEUED
+    finally:
+        release.set()
+    assert wait_effect(runtime, 1).outcome == Outcome.REJECTED
+    assert wait_effect(runtime).outcome == Outcome.COMMITTED
+    assert first.effects_applied == ["reverse"] and second.buffer is originals[1]
+    assert len(runtime.history) == 1
+    runtime.undo()
+    assert first.buffer is originals[0] and not first.effects_applied
+
+
+@pytest.mark.parametrize("frames", [0, 256])
+def test_live_controls_keep_their_history_separate_from_a_take(runtime, device, frames):
+    layer = fill(runtime)
+    original = layer.buffer
+    runtime.set_volume(1, 0.8, gesture="a")
+    runtime.set_volume(1, 0.6, gesture="b")
+    runtime.undo()
+    assert runtime.history.can_redo
+    revision = runtime.session.edit_revision
+    runtime.record_start(1)
+    assert runtime.set_volume(1, 0.2, gesture="c")["outcome"] == "committed"
+    assert not runtime.history.can_redo and runtime.session.edit_revision == revision + 1
+    assert runtime.set_pan(1, -0.5)["outcome"] == "committed"
+    assert runtime.command("mute layer 1")["outcome"] == "committed"
+    assert layer.state == LayerState.RECORDING
+    if frames:
+        feed(device, np.full((frames, 2), 0.25, dtype=np.float32))
+    runtime.record_stop()
+    if frames:
+        assert layer.length_samples == frames and layer.muted
+        runtime.undo()
+    assert layer.buffer is original and (layer.volume, layer.pan, layer.muted) == (0.2, -0.5, True)
+    runtime.undo()
+    assert not layer.muted
+    runtime.undo()
+    assert layer.pan == 0
+    runtime.undo()
+    assert layer.volume == 0.8
+    for _ in range(3 + bool(frames)):
+        runtime.redo()
+    assert (layer.volume, layer.pan, layer.muted) == (0.2, -0.5, True)
+    assert layer.length_samples == (frames or len(original))
+
+
+def test_disconnect_blocks_timed_record_and_push_to_talk_until_input_reopens(runtime, device, monkeypatch):
+    device._running = True
+    block = np.full((256, 2), 0.25, dtype=np.float32)
+    assert runtime.record_start(1)["status"] == "ok"
+    feed(device, block)
+    device._stream_finished()
+    assert not device.has_input() and not runtime.state()["input_available"]
+    device._recover_device_loss()
+    assert runtime.record_start(1, duration=0.05)["status"] == "error"
+    with pytest.raises(RuntimeError, match="unavailable"):
+        device.start_command_capture()
+    np.testing.assert_array_equal(runtime.layers.layers[0].buffer, block)
+    assert not device.is_recording and runtime.reset()["status"] == "ok"
+
+    device.input_device = 1
+    monkeypatch.setattr("oram.audio.realtime.sd.query_devices", lambda _: {"max_input_channels": 2})
+    monkeypatch.setattr("oram.audio.realtime.sd.Stream", Mock(return_value=Mock(latency=(0, 0))))
+    monkeypatch.setattr(device, "_start_auto_stop_poller", lambda: None)
+    device.start()
+    assert device.has_input() and runtime.record_start(1, duration=0.05)["status"] == "ok"
+    runtime.record_stop()
+    device.stop()
+    assert not device.has_input()
+
+
+def test_disconnect_while_stream_is_opening_leaves_input_unavailable(runtime, device, monkeypatch):
+    device.input_device = 1
+    stream = Mock(latency=(0, 0))
+    stream.start.side_effect = device._stream_finished
+    monkeypatch.setattr("oram.audio.realtime.sd.query_devices", lambda _: {"max_input_channels": 2})
+    monkeypatch.setattr("oram.audio.realtime.sd.Stream", Mock(return_value=stream))
+    monkeypatch.setattr(device, "_start_auto_stop_poller", lambda: None)
+    device.start()
+    assert not device.has_input() and not device.is_running()
+    assert runtime.record_start(1, duration=0.05)["status"] == "error"
+
+
+def test_slow_master_stop_keeps_its_completion_for_poll_and_retry(runtime, device, monkeypatch, tmp_path):
+    recorder = device._master_recorder
+    write = recorder._write_file
+    release = Event()
+
+    def slow():
+        assert release.wait(5)
+        write()
+
+    monkeypatch.setattr(recorder, "STOP_TIMEOUT", 0.01)
+    monkeypatch.setattr(recorder, "_write_file", slow)
+    path = tmp_path / "slow.wav"
+    recorder.start(path)
+    writer = recorder._thread
+    block = np.full((128, 2), 0.25, dtype=np.float32)
+    recorder.write(block)
+    try:
+        result = runtime.master_record("stop")
+        assert result["outcome"] == "queued" and result["finishing"]
+        assert not recorder.active and runtime.state()["master_writer"]["finishing"]
+        assert runtime.master_record("start")["error"] == "busy"
+        assert runtime.update_settings(block_size=256)["error"] == "busy"
+        recorder.write(-block)
+    finally:
+        release.set()
+        writer.join(timeout=5)
+    status = runtime.state()["master_writer"]
+    assert not status["finishing"] and status["path"] == str(path)
+    result = runtime.master_record("stop")
+    assert result["status"] == "ok" and result["samples"] == len(block)
+    assert result["path"] == str(path) and not result["recording"]
+    np.testing.assert_array_equal(sf.read(path)[0], block)
+    assert runtime.master_record("stop")["status"] == "error"
+    assert runtime.reset()["status"] == "ok"
+
+
+def test_wait_for_master_disk_does_not_block_layer_stop(runtime, device, monkeypatch, tmp_path):
+    recorder = device._master_recorder
+    release = Event()
+    write = recorder._write_file
+
+    def slow():
+        assert release.wait(5)
+        write()
+
+    monkeypatch.setattr(recorder, "_write_file", slow)
+    recorder.start(tmp_path / "master.wav")
+    runtime.record_start(1)
+    feed(device, np.full((64, 2), 0.125, dtype=np.float32))
+    with ThreadPoolExecutor() as workers:
+        master = workers.submit(runtime.master_record, "stop")
+        assert recorder._finished.wait(2)
+        try:
+            assert runtime.master_record("start")["error"] == "busy"
+            take = workers.submit(runtime.record_stop)
+            assert take.result(timeout=2)["status"] == "ok"
+            assert not master.done()
+        finally:
+            release.set()
+        assert master.result(timeout=5)["samples"] == 64
+    assert runtime.layers.layers[0].length_samples == 64
+
+
+def test_late_writer_failure_reports_only_the_recovery_path(runtime, device, monkeypatch, tmp_path):
+    recorder = device._master_recorder
+    release = Event()
+    block = np.full((64, 2), 0.25, dtype=np.float32)
+
+    def fail_late(stage, q):
+        assert release.wait(5)
+        sf.write(stage, block, 48000, subtype="FLOAT")
+        raise OSError(28, "disk full")
+
+    monkeypatch.setattr(recorder, "STOP_TIMEOUT", 0.01)
+    monkeypatch.setattr(recorder, "_stream_blocks", fail_late)
+    path = tmp_path / "late-error.wav"
+    recorder.start(path)
+    writer = recorder._thread
+    try:
+        assert runtime.master_record("stop")["finishing"]
+    finally:
+        release.set()
+        writer.join(timeout=5)
+    status = runtime.state()["master_writer"]
+    assert not status["finishing"] and not status["path"] and "disk full" in status["error"]
+    receipt = runtime.master_record("stop")
+    assert receipt["status"] == "error" and not path.exists()
+    assert receipt["partial_path"] == status["partial_path"]
+    np.testing.assert_array_equal(sf.read(receipt["partial_path"])[0], block)

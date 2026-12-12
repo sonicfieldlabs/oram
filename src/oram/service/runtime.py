@@ -17,6 +17,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -178,6 +179,7 @@ def layer_state(layer, layers=None) -> dict[str, Any]:
         "take_id": layer.take_id,
         "audio_id": layer.audio_id,
         "parent_take_id": layer.parent_take_id,
+        "unresolved_parent_layer_id": layer.unresolved_parent_layer_id,
         "generation_model": layer.generation_model,
         "slot": layer.slot + 1,
         "name": layer.name,
@@ -242,6 +244,15 @@ def waveform_peaks(layer, points: int) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class _UploadTarget:
+    slot: int
+    epoch: int
+    version: int
+    sample_rate: int
+    recording: bool
+
+
 def _control_change(method):
     """Serialize control transitions with automatic stops and history restores."""
     @wraps(method)
@@ -292,6 +303,7 @@ class OramRuntime:
         self.layers = LayerManager(sample_rate=config.sample_rate, channels=config.channels_out)
         self.session.layers = self.layers.layers
         self.mutate_lock = self.layers.edit_lock
+        self._master_lock = threading.Lock()
 
         self.gateway = build_gateway(config)
         self.engine_registry = EngineRegistry.from_config(config)
@@ -442,7 +454,8 @@ class OramRuntime:
         return None
 
     def _capture_active(self) -> bool:
-        return self.engine.is_recording or self.engine.is_master_recording() or self.engine.is_command_capturing
+        return (self.engine.is_recording or self.engine.is_master_recording() or self.engine.is_command_capturing
+                or self._master_status().get("finishing", False))
 
     @_control_change
     def rescan_devices(self) -> dict[str, Any]:
@@ -655,11 +668,7 @@ class OramRuntime:
             if self.engine.is_recording:
                 if layer is None:
                     return ActionResult.reject("busy: finish recording before a multi-layer edit", "busy")
-                if layer.state == LayerState.RECORDING:
-                    if name in {"mute_layer", "set_volume", "set_pan"}:
-                        # These controls belong to the take. A snapshot here
-                        # would bring back the previous audio on the next undo.
-                        return self.router.route(action, raw_text=raw_text)
+                if layer.state == LayerState.RECORDING and name not in {"mute_layer", "set_volume", "set_pan"}:
                     return ActionResult.reject("busy: this layer is recording", "busy")
             label = (raw_text or "")[:60]
             if not label or label.startswith(("key:", "api:", "ws:", "auto-listen")):
@@ -800,34 +809,52 @@ class OramRuntime:
         message = self.route(StopRecordingAction(), raw_text="api:stop")
         return {**message.payload(), "recording": self.engine.is_recording}
 
-    @_control_change
     def master_record(self, action: str) -> dict[str, Any]:
-        recording = bool(getattr(self.engine, "is_master_recording", lambda: False)())
-        if action == "start":
-            if recording:
-                return {
-                    "status": "ok",
-                    "recording": True,
-                    "elapsed": round(float(self.engine.get_master_recording_seconds()), 2),
-                }
-            filename = f"master_recording_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.wav"
-            path = self.export_dir / filename
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self.engine.start_master_recording(path)
-            except Exception:
-                logger.exception("master recording failed to start")
-                return {"status": "error", "message": "master recording failed to start", "recording": False}
-            self.append_log(f"master recording started → {path}")
-            return {"status": "ok", "recording": True, "path": str(path), "filename": path.name}
-        if action != "stop":
-            return {"status": "error", "message": "invalid master recording action"}
-        if not recording:
-            info = self._master_status()
-            return {"status": "error", "message": info.get("error") or "master recording is not active",
-                    "recording": False, **info}
+        # Serialize master requests without holding the shared edit lock
+        # through the writer join. Layer Stop and Silence must remain available.
+        if not self._master_lock.acquire(blocking=False):
+            return ActionResult.reject("master recording request in progress", "busy").payload()
         try:
-            result = self.engine.stop_master_recording()
+            if action == "start":
+                return self._start_master()
+            if action == "stop":
+                return self._stop_master()
+            return {"status": "error", "message": "invalid master recording action"}
+        finally:
+            self._master_lock.release()
+
+    @_control_change
+    def _start_master(self) -> dict[str, Any]:
+        if self._master_status().get("finishing"):
+            return ActionResult.reject("master recording is still being saved", "busy").payload()
+        if self.engine.is_master_recording():
+            return {
+                "status": "ok",
+                "recording": True,
+                "elapsed": round(float(self.engine.get_master_recording_seconds()), 2),
+            }
+        filename = f"master_recording_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.wav"
+        path = self.export_dir / filename
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.engine.start_master_recording(path)
+        except Exception:
+            logger.exception("master recording failed to start")
+            return {"status": "error", "message": "master recording failed to start", "recording": False}
+        self.append_log(f"master recording started → {path}")
+        return {"status": "ok", "recording": True, "path": str(path), "filename": path.name}
+
+    def _stop_master(self) -> dict[str, Any]:
+        with self.mutate_lock:
+            engine = self.engine
+            info = self._master_status()
+            if not engine.is_master_recording() and not info.get("pending"):
+                return {"status": "error", "message": info.get("error") or "master recording is not active",
+                        "recording": False, **info}
+        try:
+            result = engine.stop_master_recording()
+        except TimeoutError as exc:
+            return {**ActionResult(str(exc), Outcome.QUEUED).payload(), "recording": False, **self._master_status()}
         except Exception:
             logger.exception("master recording failed to stop")
             info = self._master_status()
@@ -879,27 +906,34 @@ class OramRuntime:
         slot = int(layer.slot)
         changed = float(getattr(layer, name)) != value
         if changed:
-            if layer.state == LayerState.RECORDING:
+            key = f"{name}:{slot}"
+            if isinstance(gesture, str) and gesture:
+                key = f"gesture:{key}:{gesture[:80]}"
+            with self.history.step(f"{name} layer {slot + 1}", layer, coalesce=key):
                 setattr(layer, name, value)
-            else:
-                key = f"{name}:{slot}"
-                if isinstance(gesture, str) and gesture:
-                    key = f"gesture:{key}:{gesture[:80]}"
-                with self.history.step(f"{name} layer {slot + 1}", layer, coalesce=key):
-                    setattr(layer, name, value)
         result = ActionResult(
             f"layer {slot + 1} {name}: {value:.2f}", Outcome.COMMITTED if changed else Outcome.UNCHANGED,
             changed=(f"layers.{slot + 1}.{name}",) if changed else (),
         )
         return {**result.payload(), "layer": slot + 1, name: value}
 
-    def upload_layer(self, *, target: int, filename: str, data: bytes) -> dict[str, Any]:
-        """Decode and import audio into a layer. Raises ValueError for bad audio."""
+    @_control_change
+    def upload_target(self, target: int) -> _UploadTarget:
         layer = self.layers.get_layer(target)
-        audio, sample_rate = decode_audio_bytes(data, target_sample_rate=self.session.sample_rate)
+        return _UploadTarget(layer.slot, self.session.archive_epoch, layer.take_version,
+                             self.session.sample_rate, layer.state == LayerState.RECORDING)
+
+    def upload_layer(self, *, target: int, filename: str, data: bytes,
+                     expected: _UploadTarget | None = None) -> dict[str, Any]:
+        """Decode off-lock and publish only to the take that accepted this upload."""
+        expected = expected or self.upload_target(target)
+        if expected.recording:
+            return ActionResult.reject("layer is recording", "busy").payload()
+        audio, sample_rate = decode_audio_bytes(data, target_sample_rate=expected.sample_rate)
         with self.mutate_lock:
-            if layer.state == LayerState.RECORDING or sample_rate != self.session.sample_rate:
-                raise ValueError("layer is recording or its sample rate changed")
+            if self.upload_target(target) != expected or sample_rate != expected.sample_rate:
+                return ActionResult.reject("destination changed during import", "busy").payload()
+            layer = self.layers.layers[expected.slot]
             with self.history.step(f"upload layer {target}", layer) as step:
                 assign_imported_audio(self.layers, layer, audio, filename=filename, sample_rate=sample_rate)
         self.append_log(f"uploaded {filename} → layer {target}")
@@ -940,10 +974,11 @@ class OramRuntime:
         from oram.audio.export import export_mix
 
         with self.mutate_lock:
-            fmt, depth, rate = self.config.rec_format, self.config.bit_depth, self.config.sample_rate
+            fmt, depth = self.config.rec_format, self.config.bit_depth
+            manager = self.layers.snapshot()
         path = self.export_dir / f"master_mix_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.{fmt}"
         try:
-            path = export_mix(self.layers, path, rate, bit_depth=depth)
+            path = export_mix(manager, path, manager.sample_rate, bit_depth=depth)
         except Exception:
             logger.exception("master mix export failed")
             self.append_log("master mix export failed; see the server log for details")

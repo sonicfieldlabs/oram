@@ -4,7 +4,7 @@
 
 [Delivery plan](PLAN.md) · [Original findings](README.md) · [Phase 2](PHASE2.md) · [Probe output](phase3.jsonl)
 
-The local regression suite passed for R2–R6 and S1–S4. The independent ordering and migration review is still open. The device-loss and disk-error checks use controlled faults.
+Sol reviewed edit ordering and migration at High effort on `13fd8eb`. All six P1 and three P2 findings have fixes and locally passing regression tests. The review found no P0 issue. Device loss and disk errors were simulated.
 
 ## What changed for musicians
 
@@ -19,6 +19,22 @@ The local regression suite passed for R2–R6 and S1–S4. The independent order
 | Open, undo and save | Undo restores the previous scene, selection, identity, audio and Save folder together. Opening an archive makes the next Save create a new folder. Reopening or converting a session leaves its original files intact. |
 | Save during an edit | Mix, stems, manifest, lineage and report use one frozen revision. A delayed Save could finish after Reset without redirecting the new session's next Save. |
 
+## Independent review and follow-up
+
+Sol ran 245 Python tests and 13 dashboard fixtures on the initial implementation, then reproduced the following issues with separate probes. Sol also opened archives from `v0.1`, `v0.4.2` and `20d0215` and verified that migration preserved the originals. The results below are from local checks after the fixes. Sol has not reviewed the follow-up commits.
+
+| Priority | Finding | Result after correction |
+|---|---|---|
+| P1 | An interruption hid the previous Save | A separate process exited between the two folder renames. Open Latest recovered all eight files byte for byte. Sessions and Open by name also recover a validated backup under the archive lock. A corrupt stem leaves the backup available for repair. |
+| P1 | A slow upload replaced a later recording | A 1,024-frame import paused during decode, then Reset and a 256-frame recording completed. The import was rejected and the new samples and history survived. The dashboard and daemon also reject a changed destination while reading the request body with HTTP 409. |
+| P1 | Undo Effect overwrote a newer loop endpoint | After Trim End shortened a 1,000-frame take to 499 frames, moving the loop to 100–200 prevented selective undo. Undoing the loop edit allowed the trim to be removed. Unrelated gain changes still survive Undo Effect. |
+| P1 | Live controls bypassed history during a take | Gain, pan and mute each retain an independent inverse during capture. A successful recording adds its own edit. Stopping before the first callback keeps only the control edits. Both sequences passed Undo and Redo. |
+| P1 | A disconnected input accepted another timed recording | A 256-frame prefix survived unplug simulation. Timed Record and push-to-talk were refused until a duplex stream reopened. Reset remained available. Input also stayed unavailable after disconnection inside stream startup. |
+| P1 | A mix could use an earlier session’s sample rate | Export now freezes settings and voices together. An empty 48 kHz mix remained one second of silence through a switch to 44.1 kHz. A subsequent 4,410-frame clip exported at 44.1 kHz for 0.1 seconds. |
+| P2 | A legacy child followed a replacement in its source slot | Resolved links now bind to the migrated take. A missing or self-referencing source keeps its historical identifier and appears as unavailable. Reusing that slot cannot create an ancestor. |
+| P2 | Rolling back a failed group cancelled the next effect | After Reverse All failed on the second layer, the original audio returned and the queued Reverse on the first layer committed exactly once. One Undo restored it. |
+| P2 | A slow master Stop lost its result | The production 10-second timeout returned a queued result. Polling and retry returned the same final path after the writer finished. All 128 frames matched and the existing destination survived. A separate late disk error exposed only the partial file. |
+
 ## Editing contract
 
 [Action results](../../src/oram/command/result.py) carry the outcome and changed fields separately from the display text. Clients can distinguish a queued request from a committed edit. [History](../../src/oram/service/history.py) records changes at publication. Multi-layer jobs check their targets before and after rendering. Clear, replacement, overdub and restore invalidate stale audio work. A slow Open checks the live session again before replacing any layer.
@@ -31,7 +47,7 @@ The default budget is 48 entries and 512 MiB of distinct audio across Undo and R
 
 - A **layer stem** contains the full buffer, including effects already rendered into it. It precedes playback trims, sampler tuning, pan and fader gain. An **audible mix** renders the active voices with those settings. Manual files use WAV or AIFF at 16, 24 or 32-bit PCM, or FLAC at 16 or 24-bit PCM.
 - A **session archive** uses 24-bit PCM WAV for the mix and for stems within the PCM range. A stem with peaks outside that range uses 32-bit floating-point WAV to avoid clipping. Save updates the working archive. Export creates a distinct folder. Both render outside the live edit lock. Folder replacement retains the previous revision until the staged files have been published. Refresh rebuilds derived files together and preserves the manifest, stems, logs and notes.
-- **Master recording** streams 32-bit float WAV. The dashboard and macOS client expose missing frames and writer errors. Queue gaps become silence so later material stays aligned. After a write error, a nonempty staging file is retained as `*.partial.wav`. Its recovery path is reported. A failure before a usable header or any samples reach disk can still leave no playable audio.
+- **Master recording** streams 32-bit float WAV. The dashboard and macOS client indicate when the writer is finishing and expose missing frames and writer errors. A pending Stop leaves layer transport available. After a timeout, the final path is available in `master_writer.path` and a Stop retry retrieves the result until the next capture or engine replacement. Queue gaps become silence so later material stays aligned. After a write error, a nonempty staging file is retained as `*.partial.wav`. Its recovery path is reported. A failure before a usable header or any samples reach disk can still leave no playable audio.
 - The [3.0 manifest](../../src/oram/archive/session.py) stores creation and save times, the edit revision, selected slot, take and audio identities, provenance, playback settings, regions, stem lengths and SHA-256 checksums. The [reader](../../src/oram/archive/reader.py) accepts older archives, including 2.2. It checks the full candidate before replacing the live session. Earlier files cannot supply omitted inpaint or provider data. Live playheads, in-flight jobs, recording reservations, transition fades, filter caches and undo stacks remain transient.
 
 ### Marker verification
@@ -57,8 +73,8 @@ See the [session format](../../session_format.md) for the on-disk layout.
 
 ## Local verification
 
-- **1,007 Python tests** passed, including [edit and recording transactions](../../tests/test_edit_transactions.py) and [archive migration and rollback](../../tests/test_archive_v3.py). The previous checkpoint had 959 tests.
-- **13 dashboard fixtures** passed, including consecutive pointer drags and held-key repeats. JavaScript syntax, Ruff and Git whitespace checks passed.
+- **1,032 Python tests** passed, including [edit and recording transactions](../../tests/test_edit_transactions.py) and [archive migration and rollback](../../tests/test_archive_v3.py). The Phase 2 checkpoint had 959 tests and the initial Phase 3 implementation had 1,007.
+- **14 dashboard fixtures** passed, including consecutive pointer drags, held-key repeats and completion of a slow master save. JavaScript syntax, Ruff and Git whitespace checks passed.
 - **Six native checks** passed, covering the audio core, manual and timed origins, plug-in processor and staged AU and VST3. Swift debug and release builds passed with the macOS 26.5 SDK and the existing deprecated SwiftPM native build system. The verified-download fixture also passed.
 - Fault injection covered a failed stem write, report generation, publication rename, refresh, a full writer queue, a partial master file, interrupted folder replacement and a damaged second stem. In a directory with 240 valid sessions and a malformed neighbor, a two-result listing read three manifests.
 
@@ -81,4 +97,4 @@ PY
 
 ## Qualification still open
 
-Sol at High is recommended for a separate ordering and migration review. Physical interface disconnection, actual disk exhaustion, rendered macOS interactions and interactive DAW operation remain unverified. Phase 5 covers writer pooling, lock duration and long-running callback measurements. The next planned implementation is Phase 4 with Astra at xhigh and an independent Sol High review of generation timeouts and cancellation.
+Physical interface disconnection, actual disk exhaustion, rendered macOS interactions and interactive DAW operation remain unverified. Phase 5 covers writer pooling, lock duration and long-running callback measurements. The next planned implementation is Phase 4 with Astra at xhigh and an independent Sol High review of generation timeouts and cancellation.

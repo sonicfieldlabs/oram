@@ -62,7 +62,7 @@ def snapshot_layer(layer: Layer) -> dict[str, Any]:
     return values
 
 
-def restore_layer(layer: Layer, snapshot: dict[str, Any]) -> None:
+def restore_layer(layer: Layer, snapshot: dict[str, Any], *, invalidate_effects: bool = True) -> None:
     """Apply a full take or just the controls written by one edit."""
     audio = "buffer" in snapshot
     with layer._buf_lock:
@@ -83,7 +83,7 @@ def restore_layer(layer: Layer, snapshot: dict[str, Any]) -> None:
             layer._aa_cache = layer._swap_fade = None
             if not 0 <= layer.playhead < layer.length_samples:
                 layer.playhead, layer._phase = 0, 0.0
-        if audio or "speed" in snapshot:
+        if invalidate_effects and (audio or "speed" in snapshot):
             layer._effect_epoch += 1
         if audio or "playhead" in snapshot or "speed" in snapshot:
             layer._clock = None
@@ -125,8 +125,7 @@ def _diff(before: dict, after: dict) -> dict:
     return result
 
 
-def _matching_fields(layer: Layer, keys: dict) -> dict:
-    current = snapshot_layer(layer)
+def _matching_fields(current: dict, keys: Iterable[str]) -> dict:
     result = {}
     for key in keys:
         if "." in key:
@@ -147,7 +146,7 @@ class HistoryEntry:
     coalesce: str = ""
     time: float = 0.0
     effect: str = ""
-    applied_to: dict[int, tuple] = field(default_factory=dict)
+    applied_to: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     def paths(self) -> tuple[str, ...]:
         return tuple(self.session) + tuple(
@@ -275,16 +274,16 @@ class SessionHistory:
                 self._rollback(entry)
 
     def _rollback(self, entry: HistoryEntry) -> None:
-        # A failed multi-layer publication must not leave the first layer
-        # changed. Rejections before a write leave all generation tokens alone.
+        # A failed effect restores the same input for its queued successors.
+        # Keep their admission epoch. Actual undos still invalidate them.
         for slot, before in entry.layers.items():
             layer = self.layers.layers[slot]
             if before["buffer"] is not layer.buffer and (len(before["buffer"]) or not layer.is_empty):
-                restore_layer(layer, before)
+                restore_layer(layer, before, invalidate_effects=not entry.effect)
             else:
                 changes = _diff(before, snapshot_layer(layer))
                 if changes:
-                    restore_layer(layer, changes)
+                    restore_layer(layer, changes, invalidate_effects=not entry.effect)
         if entry.whole_session:
             self.layers.selected = entry.selected
         for name, value in entry.session.items():
@@ -295,11 +294,20 @@ class SessionHistory:
             changes = {}
             for slot, before in entry.layers.items():
                 layer = self.layers.layers[slot]
-                diff = _diff(before, snapshot_layer(layer))
+                after = snapshot_layer(layer)
+                diff = _diff(before, after)
                 if diff:
                     changes[slot] = diff
                     if entry.effect:
-                        entry.applied_to[slot] = self._effect_identity(layer)
+                        # The audio ID identifies the immutable samples. Remember
+                        # every other field that this inverse would overwrite.
+                        keys = (diff.keys() | {"take_id", "audio_id", "effects_applied"}) - {"buffer"}
+                        entry.applied_to[slot] = _matching_fields(after, keys)
+                    if self._pending_take and slot in self._pending_take.layers:
+                        # A live control is its own edit. Undoing a later take
+                        # must return to the mix as it was just before Stop.
+                        for key in diff.keys() & {"volume", "pan", "muted"}:
+                            self._pending_take.layers[slot][key] = after[key]
             entry.layers = changes
             entry.session = {k: v for k, v in entry.session.items() if getattr(self.session, k) != v}
             if not entry.layers and not entry.session:
@@ -309,21 +317,23 @@ class SessionHistory:
         self.last_changed = entry.paths()
         return self.last_changed
 
-    @staticmethod
-    def _effect_identity(layer: Layer) -> tuple:
-        return layer.take_id, layer.audio_id, tuple(layer.effects_applied)
-
     def remove_effect(self, layer: Layer, effect: str) -> bool:
         """Find the inverse on the same bounded timeline as ordinary undo."""
         with self.mutate_lock:
-            identity = self._effect_identity(layer)
+            current = snapshot_layer(layer)
             with self._lock:
                 for entry in reversed(self._undo):
                     if entry.whole_session:
                         return False
-                    if entry.effect == effect and entry.applied_to.get(layer.slot) == identity:
-                        inverse = entry.layers[layer.slot]
-                        break
+                    expected = entry.applied_to.get(layer.slot)
+                    if entry.effect != effect or expected is None:
+                        continue
+                    if any(current[key] != expected[key] for key in ("take_id", "audio_id", "effects_applied")):
+                        continue
+                    if _matching_fields(current, expected) != expected:
+                        raise ValueError(f"undo the newer layer edit before removing {effect}")
+                    inverse = entry.layers[layer.slot]
+                    break
                 else:
                     return False
             with self.step(f"undo {effect}", layer):
@@ -366,7 +376,10 @@ class SessionHistory:
                 entry.label,
                 self.layers.selected,
                 {key: _copy(getattr(self.session, key)) for key in entry.session},
-                {slot: _matching_fields(self.layers.layers[slot], fields) for slot, fields in entry.layers.items()},
+                {
+                    slot: _matching_fields(snapshot_layer(self.layers.layers[slot]), keys)
+                    for slot, keys in entry.layers.items()
+                },
                 whole_session=entry.whole_session,
                 effect=entry.effect,
                 applied_to=entry.applied_to,

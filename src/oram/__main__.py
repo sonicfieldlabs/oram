@@ -424,6 +424,7 @@ def lineage(
             take_id=entry.get("take_id"),
             parent_layer_id=entry.get("parent_layer_id"),
             parent_take_id=entry.get("parent_take_id"),
+            unresolved_parent_layer_id=entry.get("unresolved_parent_layer_id"),
             generation_depth=entry.get("generation_depth", 0),
             buffer=np.zeros((1, 2), dtype=np.float32),
         )

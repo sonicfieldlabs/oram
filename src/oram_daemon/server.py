@@ -517,9 +517,7 @@ def create_app(
                 {"status": "error", "message": "master recording failed"},
                 status_code=400,
             )
-        if payload.get("status") == "error":
-            return JSONResponse(payload, status_code=400)
-        return payload
+        return _ok_or_400(payload)
 
     @app.post("/layer/clear")
     async def clear_layer(req: LayerTargetRequest):
@@ -539,15 +537,17 @@ def create_app(
                 status_code=413,
             )
         try:
+            expected = await asyncio.to_thread(service.upload_target, target)
             data = await request.body()
-            payload = await asyncio.to_thread(service.upload_layer, target=target, filename=filename, data=data)
+            payload = await asyncio.to_thread(service.upload_layer, target=target, filename=filename,
+                                              data=data, expected=expected)
         except ValueError:
             logger.warning("daemon audio upload could not be decoded", exc_info=True)
             return JSONResponse(
                 {"status": "error", "error": "invalid_audio", "message": "uploaded audio could not be decoded"},
                 status_code=400,
             )
-        return payload
+        return _ok_or_400(payload)
 
     @app.post("/layer/export")
     async def export_layer(req: LayerTargetRequest):

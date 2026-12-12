@@ -56,8 +56,17 @@ class LayerManager:
         # Control-side only. The audio callback never acquires this lock.
         self.edit_lock = threading.RLock()
         self._capture: tuple[str, int, int] | None = None
+        self._capture_muted = False
         self.on_take_finished: Callable[[bool], None] | None = None
         self.selected: int = 0  # index into self.layers
+
+    def snapshot(self) -> LayerManager:
+        """Freeze playback controls and retain the published audio for offline work."""
+        with self.edit_lock:
+            manager = LayerManager(self.sample_rate, self.channels)
+            manager.selected = self.selected
+            manager.layers = [copy_layer(layer) for layer in self.layers]
+            return manager
 
     @property
     def selected_layer(self) -> Layer:
@@ -107,6 +116,7 @@ class LayerManager:
                 raise RuntimeError("a take is already recording")
             capture_id = uuid.uuid4().hex
             self._capture = (capture_id, layer.slot, layer.take_version)
+            self._capture_muted = False
             layer.state = LayerState.RECORDING
             return capture_id
 
@@ -131,7 +141,7 @@ class LayerManager:
                     if overdub:
                         self.overdub(layer, buffer, transport=transport)
                     else:
-                        self.assign_recording(layer, buffer, muted=silent)
+                        self.assign_recording(layer, buffer, muted=silent or self._capture_muted)
             finally:
                 self.release_capture(capture_id, layer.take_version != version)
 
@@ -150,6 +160,7 @@ class LayerManager:
         layer.source_type = SourceType.RECORDED
         layer.is_generated = False
         layer.generation_prompt = layer.parent_layer_id = layer.parent_take_id = None
+        layer.unresolved_parent_layer_id = None
         layer.generation_depth = 0
         layer.generation_engine = GenerationEngine.AUTO
         layer.listening_route = ListeningRoute.HYBRID
@@ -286,6 +297,7 @@ class LayerManager:
             return
         layer.muted = not layer.muted
         if layer.state == LayerState.RECORDING:
+            self._capture_muted = layer.muted
             return  # the take owns the state until it stops
         layer.state = LayerState.MUTED if layer.muted else LayerState.ACTIVE
 

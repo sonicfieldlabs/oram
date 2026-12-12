@@ -168,3 +168,17 @@ test('Fader key repeats share one gesture and consecutive drags stay distinct', 
   assert.equal(actions[0].gesture, actions[1].gesture);
   assert.equal(new Set(actions.map(action => action.gesture)).size, 4);
 });
+
+test('a slow master save disables restart and reports the published path once', () => {
+  const { actions, socket, byId } = dashboard('local');
+  const button = byId('btn-master-rec');
+  const status = master_writer => socket.onmessage({ data: JSON.stringify({ master_recording: false, master_writer }) });
+  status({ finishing: true, path: '' });
+  assert.equal(button.disabled, true);
+  button.emit('click', {});
+  assert.deepEqual(actions, []);
+  for (let i = 0; i < 3; i++) status({ finishing: false, path: '/mix/late.wav' });
+  assert.equal(button.disabled, false);
+  const log = byId('log-lines').children.map(line => line.children[2].textContent);
+  assert.equal(log.filter(text => text.includes('/mix/late.wav')).length, 1);
+});
