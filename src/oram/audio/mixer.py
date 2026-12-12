@@ -32,6 +32,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+# Resolve NumPy's lazy FFT import before any audio callback is possible.
+from numpy.fft import irfft, rfft
+
 from oram.audio.transport import PHASE_EPSILON, Playback, antialias_key, playback_transport
 from oram.types import LayerMode, LoopLayer
 
@@ -332,11 +335,11 @@ class Mixer:
             for channel in range(channels):
                 self._periodic(region[:, channel], base, window)
                 if _FFT_OUT:
-                    np.fft.rfft(window, out=spectrum)
+                    rfft(window, out=spectrum)
                     spectrum *= response
-                    np.fft.irfft(spectrum, out=window)
+                    irfft(spectrum, out=window)
                 else:  # NumPy 1.x lacks the out argument.
-                    window[:] = np.fft.irfft(np.fft.rfft(window) * response)
+                    window[:] = irfft(rfft(window) * response)
                 filtered[:, channel] = window[pad:pad + size]
             self._resample_region_into(
                 filtered, start=0, end=size, phase=1 + (phase - math.floor(phase)), speed=speed,

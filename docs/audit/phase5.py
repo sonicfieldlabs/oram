@@ -172,7 +172,7 @@ def cold():
             engine.mixer.mix_block_and_advance(engine.layers.layers, block, workspace=engine._workspace)
             times[i] = (time.perf_counter_ns() - t) / 1000
         budget = block * 1e6 / RATE
-        emit("cold", rate=RATE, speed=7.92, block=block, blocks=len(times),
+        emit("cold", rate=RATE, speed=7.92, block=block, blocks=len(times), first_us=round(times[0], 2),
              p50_p99_p999_max_us=np.percentile(times, [50, 99, 99.9, 100]).round(2).tolist(),
              over_half=int((times > budget / 2).sum()), over=int((times > budget).sum()))
 
