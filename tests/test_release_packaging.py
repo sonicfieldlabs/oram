@@ -1,6 +1,8 @@
 """Exercise Mac package publication with disposable app, archive and checksum files."""
 
 import os
+import runpy
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -44,3 +46,64 @@ def test_publish_only_complete_packages(tmp_path, failure):
     assert (result.returncode == 0) == (failure == "none"), result.stderr
     assert set(dist.rglob("*")) == expected_files
     assert {file.read_text().strip() for file in files} == {"new" if failure == "none" else "previous"}
+
+
+def test_manifest_rejects_replaced_package(tmp_path):
+    manifest = runpy.run_path(str(STAGING.with_name("release_manifest.py")))
+    image = tmp_path / "ORAM.dmg"
+    image.write_bytes(b"image")
+    digest = manifest["digest"](image)
+    (tmp_path / "checksums.txt").write_text(f"{digest}  ORAM.dmg\n")
+    manifest["check_packages"](tmp_path, [image.name])
+    image.write_bytes(b"stale image")
+    with pytest.raises(ValueError, match="checksums.txt"):
+        manifest["check_packages"](tmp_path, [image.name])
+
+
+def test_manifest_rejects_same_version_stale_sources(tmp_path, monkeypatch):
+    import zipfile
+
+    manifest = runpy.run_path(str(STAGING.with_name("release_manifest.py")))
+    src, embedded = tmp_path / "src", tmp_path / "embedded"
+    for folder in (src, embedded):
+        folder.mkdir()
+        (folder / "main.py").write_bytes(b"candidate")
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b"src/main.py\0")
+    with zipfile.ZipFile(tmp_path / "fixture.whl", "w") as wheel:
+        wheel.writestr("main.py", b"candidate")
+        manifest["check_sources"](tmp_path, embedded, wheel)
+        (embedded / "main.py").write_bytes(b"earlier")
+        with pytest.raises(ValueError, match="main.py"):
+            manifest["check_sources"](tmp_path, embedded, wheel)
+        (src / "main.py").write_bytes(b"earlier")
+        with pytest.raises(ValueError, match="main.py"):
+            manifest["check_sources"](tmp_path, embedded, wheel)
+
+
+@pytest.mark.skipif(not shutil.which("hdiutil"), reason="macOS disk image tool")
+def test_manifest_rejects_text_file_as_disk_image(tmp_path):
+    manifest = runpy.run_path(str(STAGING.with_name("release_manifest.py")))
+    image = tmp_path / "ORAM.dmg"
+    image.write_bytes(b"not a disk image")
+    with pytest.raises(subprocess.CalledProcessError):
+        manifest["check_image"](image)
+
+
+def test_failed_rebuild_recovers_previous_app_first(tmp_path):
+    app = tmp_path / "apps/macos"
+    script = app / "script/build_and_run.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(STAGING.parents[1] / "apps/macos/script/build_and_run.sh", script)
+    (tmp_path / "pyproject.toml").write_text('version = "0.4.3"')
+    previous = app / "dist/.ORAM.previous"
+    previous.mkdir(parents=True)
+    (previous / "binary").write_bytes(b"old")
+    swift = tmp_path / "swift"
+    swift.write_text("#!/bin/sh\nexit 1\n")
+    swift.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", SDKROOT=str(tmp_path))
+    env.pop("ORAM_APP_DIST_DIR", None)
+    result = subprocess.run(["bash", script, "--no-open"], env=env, capture_output=True)
+    assert result.returncode != 0
+    assert (app / "dist/ORAM.app/binary").read_bytes() == b"old"
+    assert not previous.exists()

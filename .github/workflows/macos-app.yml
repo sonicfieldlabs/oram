@@ -14,7 +14,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -44,8 +44,6 @@ jobs:
           ORAM_PLUGIN_BUILD_TYPE=Release plugins/oram-plugin/scripts/validate_macos.sh
           ctest --test-dir plugins/oram-plugin/build --output-on-failure
       - name: Package zip, dmg and SHA256SUMS
-        # the app checks GitHub's latest-release API for updates; no appcast feed is needed
-        id: pkg
         run: |
           VERSION="$(awk -F'"' '/^version = / {print $2; exit}' pyproject.toml)"
           TAG="${GITHUB_REF_NAME:-v${VERSION}}"
@@ -55,29 +53,19 @@ jobs:
             exit 1
           fi
           mkdir -p dist-release
-          ZIP="dist-release/ORAM-${VERSION}-macOS-arm64.app.zip"
-          DMG="dist-release/ORAM-${VERSION}-macOS-arm64.dmg"
+          ARCH="$(uname -m)"
+          ZIP="dist-release/ORAM-${VERSION}-macOS-${ARCH}.app.zip"
+          DMG="dist-release/ORAM-${VERSION}-macOS-${ARCH}.dmg"
           ditto -c -k --sequesterRsrc --keepParent apps/macos/dist/ORAM.app "$ZIP"
           hdiutil create -volname "ORAM ${VERSION}" -srcfolder apps/macos/dist/ORAM.app -ov -format UDZO "$DMG"
           hdiutil verify "$DMG" || { sleep 1; hdiutil verify "$DMG"; }
           unzip -tq "$ZIP"
           (cd dist-release && shasum -a 256 "$(basename "$ZIP")" "$(basename "$DMG")" > SHA256SUMS)
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-      - name: Upload ORAM release artifacts
+      # These ad-hoc builds are for testing. Only signed, notarized assets
+      # belong on the release page used by the desktop updater.
+      - name: Retain development packages for verification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ORAM-macos-release
+          name: ORAM-macos-development
           path: dist-release/
           retention-days: 7
-      - name: Attach assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ steps.pkg.outputs.tag }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist-release/* --clobber
-          else
-            gh release create "$TAG" dist-release/* --title "ORAM ${{ steps.pkg.outputs.version }}" --generate-notes
-          fi

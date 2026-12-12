@@ -117,7 +117,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [[ -z "$BASE" ]] || ! git diff --quiet "$BASE" "$GITHUB_SHA" -- \
-            apps/macos src/oram_daemon src/oram/service tests/fixtures \
+            apps/macos src pyproject.toml uv.lock tests/fixtures \
             tests/VerifiedDownloadTests.swift tests/DaemonReconnectTests.swift \
             tests/daemon_reconnect.py tests/download_transfer.py .github/workflows/ci.yml; then
             echo "mac=true" >> "$GITHUB_OUTPUT"
