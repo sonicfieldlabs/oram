@@ -210,6 +210,11 @@ final class DaemonManager: @unchecked Sendable {
             .appendingPathComponent("ORAM", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        // The locked Mac dependencies ship wheels for 3.12. Choosing the
+        // latest interpreter can trigger compiler builds on first launch.
+        if bundledUV() != nil && environment["UV_PYTHON"] == nil {
+            environment["UV_PYTHON"] = "3.12"
+        }
         environment["UV_PROJECT_ENVIRONMENT"] = support.appendingPathComponent("venv").path
         environment["UV_CACHE_DIR"] = cache.appendingPathComponent("uv").path
         environment["UV_PYTHON_INSTALL_DIR"] = support.appendingPathComponent("python").path

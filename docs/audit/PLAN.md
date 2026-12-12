@@ -4,7 +4,7 @@
 
 **Start with Astra at `high` to turn the reproductions into tests. Use `max` for the recording, undo and provider boundaries. Bring Sol in at `high` for an independent review of those fixes before release.** Keep one implementation owner for each subsystem. Ask the reviewer to work from the failing fixture and proposed behavior first, then inspect the changes for missed cases.
 
-Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. The original audit used Astra. Sol later reviewed the implementations of phases 1, 2 and 3 at High effort. Phase 4 used local Astra verification only, per the project owner’s choice. Sol reviewed Phase 5 native concurrency and measurements at XHigh. Astra verified the resulting sampler fixes locally. Sol reviewed Phases 6 and 7 at High. See the [Phase 8 qualification record](PHASE8.md) for the local release checks and remaining sign-off. The table preserves the original recommendations.
+Astra here means `gpt-6.3-astra` and Sol means `gpt-6.2-sol`. Effort is the reasoning setting. The estimates below are rough engineering days for one experienced maintainer using coding assistance, including tests and review. They reflect engineering judgment. I did not benchmark the models against one another. They exclude waiting for hardware, large downloads and external approvals. The original audit used Astra. Sol later reviewed the implementations of phases 1, 2 and 3 at High effort. Phase 4 used local Astra verification only, per the project owner’s choice. Sol reviewed Phase 5 native concurrency and measurements at XHigh. Astra verified the resulting sampler fixes locally. Sol reviewed Phases 6, 7 and 8 at High. Astra verified the follow-up fixes locally. See the [Phase 8 qualification record](PHASE8.md) for the local release checks and remaining sign-off. The table preserves the original recommendations.
 
 | Phase | Deliverable | Astra effort | Use Sol? | Days |
 |---|---|---|---|---:|
@@ -80,7 +80,9 @@ Finish U1–U7, S5 and O1. Keep ORAM's existing visual identity. Give the select
 
 **Exit when** someone can record, overdub, mute, undo, trim, generate from a layer, cancel, save, reopen and export without guessing which layer or provider is involved. Verify keyboard-only operation, VoiceOver, both themes, reduced motion, offline startup, slow responses and repeated errors. The UI must stay responsive during a render.
 
-**Phase 8 — qualify each release.** Finish O2–O3. Run the [qualification matrix](EVIDENCE.md), compare measurements with the pinned baseline, and keep platform sign-off separate. Check clean install, upgrade, rollback and recovery from a failed update. Record OS, toolchain, interface, driver, sample rate, host and build identity.
+**Phase 8 — reviewed locally, distribution qualification open.** [Results and release checklist](PHASE8.md)
+
+Finish O2–O3. Run the [qualification matrix](EVIDENCE.md), compare measurements with the pinned baseline, and keep platform sign-off separate. Check clean install, upgrade, rollback and recovery from a failed update. Record OS, toolchain, interface, driver, sample rate, host and build identity.
 
 **Exit when** there are no open release blockers for the shipping surfaces, all required tests pass, old sessions open, signed artifacts verify and remaining hardware-specific limitations are listed in the release notes.
 
