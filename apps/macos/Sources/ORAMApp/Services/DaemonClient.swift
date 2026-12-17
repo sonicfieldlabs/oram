@@ -3,18 +3,29 @@ import Foundation
 @MainActor
 final class DaemonClient {
     private let session: URLSession
-    nonisolated(unsafe) private(set) var metadata: DaemonMetadata?
+    private(set) var metadata: DaemonMetadata?
 
-    init(session: URLSession = .shared) {
+    private let discoveryFile: URL
+
+    init(session: URLSession = .shared, discoveryFile: URL = DaemonClient.metadataURL) {
         self.session = session
+        self.discoveryFile = discoveryFile
     }
 
     var isConfigured: Bool {
         metadata != nil
     }
 
-    nonisolated func loadMetadata() throws -> DaemonMetadata {
-        let data = try Data(contentsOf: Self.metadataURL)
+    private(set) var connection = 0
+
+    func invalidate() {
+        connection &+= 1
+        metadata = nil
+    }
+
+    func loadMetadata() throws -> DaemonMetadata {
+        invalidate()
+        let data = try Data(contentsOf: discoveryFile)
         let decoded = try JSONDecoder().decode(DaemonMetadata.self, from: data)
         metadata = decoded
         return decoded
@@ -74,7 +85,7 @@ final class DaemonClient {
         let _: DaemonStatusResponse = try await post("/shutdown", payload: EmptyPayload())
     }
 
-    func sounds(offset: Int = 0, limit: Int = 100, query: String = "") async throws -> SoundsResponse {
+    func sounds(offset: Int = 0, limit: Int = 100, query: String = "", before: SoundRecord? = nil) async throws -> SoundsResponse {
         var components = URLComponents()
         components.path = "/library/sounds"
         components.queryItems = [
@@ -85,7 +96,12 @@ final class DaemonClient {
         if !trimmed.isEmpty {
             components.queryItems?.append(URLQueryItem(name: "q", value: trimmed))
         }
-        return try await get(components.string ?? "/library/sounds")
+        if let before {
+            components.queryItems?.append(URLQueryItem(name: "before_date", value: before.createdAt))
+            components.queryItems?.append(URLQueryItem(name: "before_id", value: before.id))
+        }
+        // Query form decoding treats a literal + in a UTC offset as a space.
+        return try await get(components.string?.replacingOccurrences(of: "+", with: "%2B") ?? "/library/sounds")
     }
 
     func deleteSound(soundID: String) async throws {
@@ -103,7 +119,7 @@ final class DaemonClient {
     func rescanDevices() async throws -> DevicesResponse {
         var request = try request(path: "/devices/rescan", method: "POST")
         request.httpBody = try JSONEncoder().encode(EmptyPayload())
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         return try JSONDecoder().decode(DevicesResponse.self, from: data)
     }
@@ -112,8 +128,8 @@ final class DaemonClient {
         try await get("/waveform/\(target)?points=\(points)")
     }
 
-    func sendCommand(_ text: String) async throws {
-        let payload = ["text": text]
+    func sendCommand(_ text: String, provider: String, model: String) async throws {
+        let payload = ["text": text, "provider": provider, "model": model]
         try await action("/command", payload: payload)
     }
 
@@ -126,11 +142,15 @@ final class DaemonClient {
     }
 
     func generate(_ payload: GeneratePayload) async throws -> GenerateResponse {
-        try await post("/generate", payload: payload)
+        try await post("/generate?wait=false", payload: payload)
     }
 
     func stableAudioRender(_ payload: StableAudioRenderPayload) async throws -> GenerateResponse {
-        try await post("/stable-audio/render", payload: payload)
+        try await post("/stable-audio/render?wait=false", payload: payload)
+    }
+
+    func cancelGeneration(_ id: String) async throws {
+        try await action("/jobs/\(id)/cancel", payload: [String: String]())
     }
 
     func recordStart() async throws {
@@ -188,8 +208,8 @@ final class DaemonClient {
         try await action("/layer/playback-reverse", payload: payload)
     }
 
-    func setVolume(layer target: Int, volume: Double) async throws {
-        let payload = VolumePayload(target: target, volume: volume)
+    func setVolume(layer target: Int, volume: Double, gesture: String? = nil) async throws {
+        let payload = VolumePayload(target: target, volume: volume, gesture: gesture)
         try await action("/layer/volume", payload: payload)
     }
 
@@ -198,8 +218,8 @@ final class DaemonClient {
         try await action("/layer/pan", payload: payload)
     }
 
-    func killAll() async throws {
-        try await action("/kill", payload: EmptyPayload())
+    func resetSession() async throws {
+        try await action("/reset", payload: EmptyPayload())
     }
 
     func setInputMode(_ mode: String) async throws {
@@ -229,9 +249,17 @@ final class DaemonClient {
         try await action("/settings", payload: payload)
     }
 
-    func reveal(soundID: String) async throws {
-        let payload = ["sound_id": soundID]
-        try await action("/library/reveal", payload: payload)
+    func reveal(soundID: String) async throws -> URL {
+        struct Location: Decodable { let path: String }
+        let location: Location = try await post("/library/reveal", payload: ["sound_id": soundID])
+        guard location.path.hasPrefix("/"), FileManager.default.fileExists(atPath: location.path) else {
+            throw DaemonError.refused("The sound is missing. Check the library index.")
+        }
+        return URL(fileURLWithPath: location.path)
+    }
+
+    func checkLibrary() async throws -> LibraryCheck {
+        try await post("/library/reconcile", payload: [String: String]())
     }
 
     func favorite(soundID: String, favorite: Bool) async throws -> SoundRecord {
@@ -245,7 +273,7 @@ final class DaemonClient {
     private func get<T: Decodable>(_ path: String) async throws -> T {
         var request = try request(path: path, method: "GET")
         request.httpBody = nil
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -255,7 +283,7 @@ final class DaemonClient {
     private func action<Payload: Encodable>(_ path: String, payload: Payload) async throws -> ActionResult {
         var request = try request(path: path, method: "POST")
         request.httpBody = try JSONEncoder().encode(payload)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         let result = (try? JSONDecoder().decode(ActionResult.self, from: data)) ?? ActionResult(status: nil, message: nil)
         if result.status == "error" {
@@ -267,7 +295,7 @@ final class DaemonClient {
     private func post<T: Decodable, Payload: Encodable>(_ path: String, payload: Payload) async throws -> T {
         var request = try request(path: path, method: "POST")
         request.httpBody = try JSONEncoder().encode(payload)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await send(request)
         try validate(response: response, data: data)
         if data.isEmpty {
             guard let result = EmptyResponse() as? T else {
@@ -276,6 +304,13 @@ final class DaemonClient {
             return result
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let expected = connection
+        let result = try await session.data(for: request)
+        guard expected == connection else { throw CancellationError() }
+        return result
     }
 
     private func request(path: String, method: String) throws -> URLRequest {
@@ -287,6 +322,9 @@ final class DaemonClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if method == "POST" {
+            request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token = metadata.auth?.token, metadata.auth?.enabled == true {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -374,6 +412,7 @@ private struct PlaybackReversePayload: Encodable {
 private struct VolumePayload: Encodable {
     let target: Int
     let volume: Double
+    let gesture: String?
 }
 
 private struct PanPayload: Encodable {

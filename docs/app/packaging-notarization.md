@@ -18,13 +18,18 @@ apps/macos/dist/ORAM.dmg
 apps/macos/dist/checksums.txt
 ```
 
-Generated packages remain in the ignored `apps/macos/dist` directory. Publish
-signed release assets through the project release page rather than committing
-binary installers to source control.
+Generated packages remain in the ignored `apps/macos/dist` directory. The Mac
+workflow keeps ad-hoc tag builds as CI artifacts for seven days. Public update
+downloads come from the project release page. Use a new tag and a matching
+version for each release. Upload only the signed, notarized image with a name
+such as `ORAM-<version>-macOS-arm64.dmg` and a `SHA256SUMS` file computed
+from the final filename and bytes. Keep previously published files intact.
 
 The development DMG bundles the ORAM Python source, lockfile, and a `uv` helper
 under `ORAM.app/Contents/Resources`. The app uses that helper to create the
-runtime environment under `~/Library/Application Support/ORAM`. A future fully
+runtime environment under `~/Library/Application Support/ORAM`. The app uses
+Python 3.12 by default for prebuilt Mac dependencies. An explicit `UV_PYTHON`
+setting takes precedence. First launch requires internet access. A future fully
 offline package should replace first-run dependency resolution with an embedded
 Python runtime or a frozen daemon binary.
 

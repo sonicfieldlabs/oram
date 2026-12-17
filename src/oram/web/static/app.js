@@ -5,73 +5,135 @@
 
   // ── websocket ──
   let ws = null;
+  // The server processes commands on a socket in order, including shortcuts.
+  const commandReplies = [];
   let state = {};
   const _urlParams = new URLSearchParams(location.search);
   const _authToken = _urlParams.get('token')
     || (document.querySelector('meta[name="oram-token"]') || {}).content
     || '';
 
+  let retryDelay = 500;
+  let connection = 0;
   function connect() {
+    connection++;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const tokenQuery = _authToken ? `?token=${encodeURIComponent(_authToken)}` : '';
-    ws = new WebSocket(`${proto}//${location.host}/ws${tokenQuery}`);
+    const tokenQuery = _authToken ? `&token=${encodeURIComponent(_authToken)}` : '';
+    ws = new WebSocket(`${proto}//${location.host}/ws?meters=1${tokenQuery}`);
 
     ws.onopen = () => {
+      retryDelay = 500;
+      document.getElementById('take-status').textContent = 'Connected · syncing…';
+      waveformCache.clear();
+      waveformPending.clear();
+      invalidateWaveforms();
       addLog('connected', 'system', '⚡');
     };
 
     ws.onclose = (evt) => {
+      document.getElementById('take-status').textContent = 'Offline · reconnecting…';
+      for (const reply of commandReplies.splice(0)) reply(false);
       if (evt.code === 4001) {
         addLog('auth failed — set ?token= in URL', 'error', '✕');
         return;
       }
       addLog('disconnected — reconnecting…', 'error', '✕');
-      setTimeout(connect, 2000);
+      setTimeout(connect, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 15000);
     };
 
     ws.onmessage = (evt) => {
       const data = JSON.parse(evt.data);
       if (data.type === 'command_result') {
+        commandReplies.shift()?.(data.status === 'ok');
         addLog(data.message, data.status === 'error' ? 'error' : 'system',
                data.status === 'error' ? '✕' : '→');
       } else if (data.type === 'listen_result' || data.type === 'generate_result') {
         addLog(data.message, 'listen', '👂');
+      } else if (data.type === 'meters') {
+        if (!state.layers) return;
+        const {type, layers, ...levels} = data;
+        Object.assign(state, levels);
+        for (const meter of layers) {
+          const layer = state.layers[meter.slot - 1];
+          if (layer?.slot === meter.slot) Object.assign(layer, meter);
+        }
+        queueMeters();
       } else if (data.type) {
         // any other typed frame is a notification, not a full state snapshot —
         // never assign it to `state` (it would blank the UI)
       } else {
+        const previous = state;
         state = data;
-        render(state);
+        if (!document.hidden) render(state, previous);
       }
     };
   }
 
-  function sendCommand(text) {
+  function generationChoice() {
+    if (localStableAudioEnabled()) return { provider: 'local' };
+    const option = selectedEngineOption();
+    return { provider: option?.dataset.provider || 'auto', model: option?.value || 'auto' };
+  }
+
+  function transportEndpoint(text) {
+    const command = text.trim().toLowerCase().replace(/[.!?]+$/, '').trim().replace(/\s+/g, ' ');
+    if (/^stop(?:\s+(?:it|that|the take|recording|overdub))?$/.test(command)) return '/api/stop';
+    if (/^(kill|silence|stop all)(?:\s+(?:audio|sounds?|all))?$/.test(command)) return '/api/silence';
+    return null;
+  }
+
+  function sendCommand(text, reply = () => {}) {
     if (!text.trim()) return;
+    const endpoint = transportEndpoint(text);
+    // A save or analysis ahead of us can occupy the socket. Never queue
+    // transport behind its acknowledgement.
+    if (endpoint) {
+      apiPost(endpoint).then(res => {
+        reply(res?.status === 'ok');
+        if (res) addLog(res.message, res.status === 'ok' ? 'system' : 'error');
+      });
+      return;
+    }
+    const payload = { text, ...generationChoice() };
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'command', text: text }));
+      ws.send(JSON.stringify({ type: 'command', ...payload }));
+      commandReplies.push(reply);
       addLog(text, 'system', '›');
+    } else {
+      // A disconnected state feed need not prevent a transport command.
+      apiPost('/api/command', payload).then(res => {
+        reply(res?.status === 'ok');
+        if (res) addLog(res.message, res.status === 'ok' ? 'system' : 'error');
+      });
     }
   }
 
   // live mixer moves: throttled per layer and parameter while dragging, then
   // flushed on release. The server applies them directly and folds one drag
   // into a single undo step.
+  let lastCaptureWarning = '';
+  let lastMasterPath = '';
   const _faders = {};
-  function sendFader(layer, param, value, flush) {
+  let gestureNumber = 0;
+  const faderSession = Math.random().toString(36).slice(2);
+  const newGesture = () => faderSession + '-' + (++gestureNumber);
+  function sendFader(layer, param, value, flush, gesture) {
     const key = param + ':' + layer;
     const entry = _faders[key] || (_faders[key] = { last: 0, timer: null, value: 0 });
     entry.value = Number(value);
+    entry.gesture = gesture || entry.gesture || newGesture();
     const send = () => {
       entry.timer = null;
       entry.last = performance.now();
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'fader', layer: Number(layer), param: param, value: entry.value }));
+        ws.send(JSON.stringify({ type: 'fader', layer: Number(layer), param: param, value: entry.value, gesture: entry.gesture }));
       }
     };
     if (flush) {
       clearTimeout(entry.timer);
       send();
+      entry.gesture = null;
       return;
     }
     if (entry.timer) return;
@@ -81,6 +143,7 @@
   async function apiPost(endpoint, body = {}) {
     try {
       const headers = { 'Content-Type': 'application/json' };
+      if (globalThis.crypto?.randomUUID) headers['Idempotency-Key'] = globalThis.crypto.randomUUID();
       if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -203,7 +266,7 @@
   function selectedEngineOption() {
     const engineSel = document.getElementById('engine-selector');
     if (!engineSel) return null;
-    return engineSel.options[engineSel.selectedIndex] || null;
+    return engineSel.options?.[engineSel.selectedIndex] || null;
   }
 
   function selectedApiEngineReady() {
@@ -230,13 +293,13 @@
 
   function numericField(id, fallback) {
     const raw = fieldValue(id, '');
-    const value = Number(raw);
+    const value = raw === '' ? fallback : Number(raw);
     return Number.isFinite(value) ? value : fallback;
   }
 
   function stableAudioPrompt(fallbackLayer) {
     const text = (document.getElementById('cmd-input')?.value || '').trim();
-    if (text) return text;
+    if (text && fieldValue('prompt-mode') === 'sound') return text;
     return fallbackLayer
       ? `transform layer ${fallbackLayer} into a complementary texture`
       : 'detailed experimental sound texture, no speech';
@@ -268,11 +331,10 @@
       duration,
       provider: 'local',
       model: 'stable-audio-3-local',
-      decoder: 'same-s',
+      decoder: 'auto',
       local_provider: fieldValue('sa3-provider', 'stable_audio_mlx'),
       local_model: fieldValue('sa3-model', 'medium-mlx'),
       service_url: fieldValue('sa3-service-url', 'http://127.0.0.1:8765'),
-      chunked_decode: true,
       source_layer: sourceLayer,
       target_layer: 'first_empty',
       assign_layer: true,
@@ -281,7 +343,7 @@
       seed: Number.isFinite(seed) ? seed : null,
       steps: numericField('sa3-steps', 8),
       cfg_scale: numericField('sa3-cfg', 1),
-      noise_depth: mode === 'generate' ? null : numericField('sa3-noise', 0.55),
+      noise_depth: mode === 'morph' ? numericField('sa3-noise', 0.55) : null,
       inpaint_ranges: inpaintRanges,
       variation_count: 1,
     };
@@ -292,9 +354,9 @@
     const workflow = payload.source_layer ? 'audio-to-audio' : 'text-to-audio';
     const origin = payload.source_layer ? ` from layer ${payload.source_layer}` : '';
     addLog(`local render ${workflow} ${payload.mode}${origin}…`, 'generated', '✦');
-    const res = await apiPost('/api/stable-audio/render', payload);
+    const res = await apiPost('/api/stable-audio/render?wait=false', payload);
     if (res && res.status === 'ok') {
-      addLog(`local render → layer ${res.layer || 'library'} via ${res.engine || 'stable-audio-3-local'}`, 'generated', '✦');
+      addLog('Queued' + origin, 'generated', '✦');
       return true;
     }
     addLog('local render failed: ' + (res?.message || 'unknown error'), 'error', '✕');
@@ -319,7 +381,113 @@
     return db.toFixed(1);
   }
 
-  function render(s) {
+  let displayedJobs = '';
+  function renderJobs(jobs) {
+    const group = document.getElementById('generation-jobs');
+    if (!group) return;
+    const active = jobs.filter(j => !j.terminal);
+    const next = JSON.stringify(active);
+    if (displayedJobs === next) return;
+    displayedJobs = next;
+    group.textContent = '';
+    for (const job of active) {
+      const button = document.createElement('button');
+      const source = job.source ? ' from L' + job.source : '';
+      const target = job.target && !job.detached ? ' → L' + job.target : ' → library';
+      const label = (job.provider ? job.provider + ' · ' : '') + (job.state === 'rendering' && job.provider_state || job.state) + source + target;
+      button.textContent = label + ' ×';
+      button.title = job.description + ' · ' + job.provider + ' · Cancel placement. The provider may keep running.';
+      button.setAttribute('aria-label', 'Cancel ' + label + ' · ' + job.description);
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        const reply = await apiPost('/api/jobs/' + encodeURIComponent(job.job_id) + '/cancel');
+        if (!reply?.job_id) button.disabled = false;
+        if (reply?.message) addLog(reply.message, 'system');
+      });
+      group.appendChild(button);
+    }
+  }
+
+  let meterPending = false;
+  function queueMeters() {
+    if (document.hidden || meterPending) return;
+    const paint = () => {
+      meterPending = false;
+      if (document.hidden) return;
+      renderLevels(state);
+      if (state.recording) updateTakeClock(state);
+      if (state.master_recording) updateMasterRecordButton(true, state.master_recording_seconds || 0);
+      state.layers?.forEach((layer, i) => paintCursor(i, layer));
+    };
+    meterPending = true;
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(paint);
+    else paint();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.layers) render(state);
+  });
+
+  function renderLevels(s) {
+    // meters — smoothed with pro ballistics
+    const rawIn = s.input_level || 0;
+    const rawOut = s.output_level || 0;
+
+    smoothedIn = rawIn > smoothedIn ? rawIn * 0.8 + smoothedIn * 0.2 : rawIn * 0.25 + smoothedIn * 0.75;
+    smoothedOut = rawOut > smoothedOut ? rawOut * 0.8 + smoothedOut * 0.2 : rawOut * 0.25 + smoothedOut * 0.75;
+
+    const inDb = linearToDb(smoothedIn);
+    const outDb = linearToDb(smoothedOut);
+
+    // meter dots — classify level into off/low/mid/hot
+    function dotClass(db) {
+      if (db <= -60) return 'meter-dot';
+      if (db > -3) return 'meter-dot level-hot';
+      if (db > -18) return 'meter-dot level-mid';
+      return 'meter-dot level-low';
+    }
+    if (meterDotIn) meterDotIn.className = dotClass(inDb) + ' meter-dot-in';
+    if (meterDotOut) meterDotOut.className = dotClass(outDb) + ' meter-dot-out';
+  }
+
+  function paintCursor(i, layer) {
+    const shell = document.getElementById('layer-' + i)?.querySelector('.waveform-shell');
+    if (shell) renderPlayhead(shell, layer);
+  }
+
+  function renderPlayhead(shell, layer) {
+    // DOM playhead — smooth interpolation, skips transition on transport wraps
+    const playhead = shell.querySelector('.playhead');
+    if (playhead) {
+      const newPct = visualPlayheadPct(layer);
+      const isPlaying = layer.state !== 'empty' && newPct > 0;
+      shell.classList.toggle('has-audio', isPlaying);
+      shell.classList.toggle('reverse-playback', !!layer.playback_reverse);
+      const oldPct = parseFloat(playhead.dataset.pct || '0');
+      const wasReverse = playhead.dataset.reverse === 'true';
+      const reverseChanged = wasReverse !== !!layer.playback_reverse;
+      const crossedWrap = layer.playback_reverse
+        ? newPct > oldPct + 1.5
+        : newPct < oldPct - 1.5;
+      // A loop wrap, seek/reset, or reverse toggle should not animate through the audio.
+      if (reverseChanged || Math.abs(newPct - oldPct) > 8 || crossedWrap) {
+        shell.classList.add('playhead-jump');
+        playhead.style.left = newPct + '%';
+        // Keep transition suppression through paint without a layout read.
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => requestAnimationFrame(() => shell.classList.remove('playhead-jump')));
+        } else {
+          shell.classList.remove('playhead-jump');
+        }
+      } else {
+        playhead.style.left = newPct + '%';
+      }
+      playhead.dataset.pct = String(newPct);
+      playhead.dataset.reverse = String(!!layer.playback_reverse);
+    }
+  }
+
+  function render(s, previous) {
     // update sa3 service url setting from server config
     const sa3ServiceUrlInput = document.getElementById('sa3-service-url');
     if (sa3ServiceUrlInput && s.stable_audio_service_url && !sa3ServiceUrlInput._userEdited) {
@@ -347,45 +515,39 @@
       btnRedo.classList.toggle('available', !!s.can_redo);
       btnRedo.setAttribute('data-hint', s.can_redo ? `redo ${s.redo_label || 'last undone edit'} (⇧⌘Z)` : 'nothing to redo');
     }
-    updateMasterRecordButton(!!s.master_recording, s.master_recording_seconds || 0);
+    const writer = s.master_writer;
+    updateMasterRecordButton(!!s.master_recording, s.master_recording_seconds || 0, writer?.finishing);
+    if (writer?.path) showMasterExport(writer.path);
+    const warning = [s.capture_error, writer?.error,
+      writer?.partial_path && ('Partial recording → ' + writer.partial_path),
+      writer?.dropped_frames && (writer.dropped_frames + ' missing master frames')
+    ].filter(Boolean).join(' · ');
+    if (warning && warning !== lastCaptureWarning) addLog(warning, 'error', '!');
+    lastCaptureWarning = warning;
+    const path = document.getElementById('master-path');
+    path.textContent = warning || writer?.path || '';
+    path.hidden = !path.textContent;
 
     // prompt module
     const promptFrame = document.getElementById('prompt-frame');
     if (promptFrame) promptFrame.classList.toggle('recording', !!s.recording);
     const selIdx = s.selected_layer != null ? s.selected_layer : 0;
     updateLayerBadge(selIdx);
+    updateTake(s);
 
-    // meters — smoothed with pro ballistics
-    const rawIn = s.input_level || 0;
-    const rawOut = s.output_level || 0;
-
-    smoothedIn = rawIn > smoothedIn ? rawIn * 0.8 + smoothedIn * 0.2 : rawIn * 0.25 + smoothedIn * 0.75;
-    smoothedOut = rawOut > smoothedOut ? rawOut * 0.8 + smoothedOut * 0.2 : rawOut * 0.25 + smoothedOut * 0.75;
-
-    const inDb = linearToDb(smoothedIn);
-    const outDb = linearToDb(smoothedOut);
-
-    const inPct = Math.max(0, Math.min(100, ((inDb + 60) / 60) * 100));
-    const outPct = Math.max(0, Math.min(100, ((outDb + 60) / 60) * 100));
-
-    // meter dots — classify level into off/low/mid/hot
-    function dotClass(db) {
-      if (db <= -60) return 'meter-dot';
-      if (db > -3) return 'meter-dot level-hot';
-      if (db > -18) return 'meter-dot level-mid';
-      return 'meter-dot level-low';
-    }
-    if (meterDotIn) meterDotIn.className = dotClass(inDb) + ' meter-dot-in';
-    if (meterDotOut) meterDotOut.className = dotClass(outDb) + ' meter-dot-out';
+    renderLevels(s);
 
     // layers
     if (s.layers) {
       s.layers.forEach((layer, i) => {
+        const before = previous?.layers?.[i];
+        if (before && (i === s.selected_layer) === (i === previous.selected_layer) &&
+            JSON.stringify(before) === JSON.stringify(layer)) return;
         renderLayer(i, layer, s.selected_layer);
       });
 
       // auto-reveal layer 4 if it has content
-      if (s.layers.length > 3 && s.layers[3].state !== 'empty') {
+      if (s.layers.length > 3 && (selIdx === 3 || s.layers[3].state !== 'empty')) {
         const extraLayer = document.getElementById('layer-3');
         const addBtn = document.getElementById('btn-add-layer');
         if (extraLayer && !extraLayer.classList.contains('layer-revealed')) {
@@ -397,9 +559,8 @@
     }
 
     // server log sync
-    if (s.log && s.log.length > 0) {
-      syncServerLog(s.log);
-    }
+    syncServerLog(s.log_events || s.log || []);
+    renderJobs(s.jobs || []);
   }
 
   // log dedup — §3.4: LRU Map capped at 200
@@ -407,8 +568,9 @@
   const _SEEN_CAP = 200;
 
   function syncServerLog(serverLog) {
-    serverLog.forEach(msg => {
-      const key = msg.substring(0, 80);
+    serverLog.forEach(event => {
+      const msg = event.message || event;
+      const key = event.id || msg;
       if (_seenServerMsgs.has(key)) return;
       _seenServerMsgs.set(key, true);
       // evict oldest when cap reached
@@ -418,7 +580,7 @@
       }
 
       const cls = classifyLog(msg);
-      addLogDirect(msg, cls.type, cls.icon);
+      addLogDirect(msg, cls.type, cls.icon, event.time);
     });
   }
 
@@ -457,6 +619,9 @@
     const tagEl = row.querySelector('.layer-state-tag');
     let stateText = '';
     if (layer.state === 'recording') stateText = 'rec';
+    else if (layer.muted) stateText = 'muted';
+    else if (layer.solo) stateText = 'solo';
+    else if (layer.one_shot) stateText = layer.playback_ended ? 'ended' : 'hit';
     else if (layer.is_generated) stateText = 'gen d' + (layer.generation_depth || 0);
     tagEl.textContent = stateText;
     tagEl.className = 'layer-state-tag ' + (layer.is_generated ? 'generated' : (stateText || 'idle'));
@@ -577,32 +742,7 @@
         }
       }
 
-      // DOM playhead — smooth interpolation, skips transition on transport wraps
-      const playhead = shell.querySelector('.playhead');
-      if (playhead) {
-        const newPct = visualPlayheadPct(layer);
-        const isPlaying = !isEmpty && newPct > 0;
-        shell.classList.toggle('has-audio', isPlaying);
-        shell.classList.toggle('reverse-playback', !!layer.playback_reverse);
-        const oldPct = parseFloat(playhead.dataset.pct || '0');
-        const wasReverse = playhead.dataset.reverse === 'true';
-        const reverseChanged = wasReverse !== !!layer.playback_reverse;
-        const crossedWrap = layer.playback_reverse
-          ? newPct > oldPct + 1.5
-          : newPct < oldPct - 1.5;
-        // A loop wrap, seek/reset, or reverse toggle should not animate through the audio.
-        if (reverseChanged || Math.abs(newPct - oldPct) > 8 || crossedWrap) {
-          shell.classList.add('playhead-jump');
-          playhead.style.left = newPct + '%';
-          // force reflow so the transition reset takes effect before next tick
-          void playhead.offsetWidth;
-          shell.classList.remove('playhead-jump');
-        } else {
-          playhead.style.left = newPct + '%';
-        }
-        playhead.dataset.pct = String(newPct);
-        playhead.dataset.reverse = String(!!layer.playback_reverse);
-      }
+      renderPlayhead(shell, layer);
     }
 
     // waveform — playhead is now a DOM overlay, so canvas redraws only on real changes
@@ -641,16 +781,20 @@
     const key = waveformCacheKey(layer, points);
     if (waveformCache.has(key) || waveformPending.has(key)) return;
 
+    const generation = connection;
     const request = apiPost('/api/waveform', { target: layer.slot, points })
       .then(data => {
+        if (generation !== connection) return;
         waveformPending.delete(key);
-        if (!data || data.error || data.revision !== layer.waveform_revision) return;
+        const latest = state.layers?.[layer.slot - 1];
+        if (!data || data.error || !latest || data.revision !== latest.waveform_revision ||
+            waveformCacheKey(latest, points) !== key) return;
         waveformCache.set(key, data);
         trimWaveformCache();
-        drawWaveform(canvas, layer, data);
+        drawWaveform(canvas, latest, data);
       })
       .catch(() => {
-        waveformPending.delete(key);
+        if (generation === connection) waveformPending.delete(key);
       });
     waveformPending.set(key, request);
   }
@@ -869,14 +1013,14 @@
     addLogDirect(msg, type || 'system', icon || '·');
   }
 
-  function addLogDirect(msg, type, icon) {
+  function addLogDirect(msg, type, icon, stamp) {
     const logEl = document.getElementById('log-lines');
     const div = document.createElement('div');
     div.className = 'log-line ' + (type || 'system');
 
     const timeSpan = document.createElement('span');
     timeSpan.className = 'log-time';
-    const ts = timeNow();
+    const ts = stamp ? new Date(stamp * 1000).toLocaleTimeString('en-US', {hour12: false}) : timeNow();
     timeSpan.textContent = ts;
 
     const iconSpan = document.createElement('span');
@@ -915,19 +1059,72 @@
 
   // ── events ──
 
+  function syncDepthChoices() {
+    const depth = document.getElementById('sel-bit-depth');
+    const flac = document.getElementById('sel-format').value === 'flac';
+    for (const option of depth.options || []) {
+      if (option.value === '32') option.disabled = flac;
+    }
+    if (flac && depth.value === '32') depth.value = '24';
+  }
+  document.getElementById('sel-format').addEventListener('change', syncDepthChoices);
+
   // command input
   const cmdInput = document.getElementById('cmd-input');
-  cmdInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      if (localStableAudioEnabled()) {
-        const sel = (state.selected_layer || 0) + 1;
-        renderLocalStableAudio(sel, cmdInput.value.trim(), { mode: 'generate' });
-      } else {
-        sendCommand(cmdInput.value);
+  const promptMode = document.getElementById('prompt-mode');
+  const btnSubmit = document.getElementById('btn-submit-command');
+  const pendingPrompts = new Set();
+
+  function submissionKey() {
+    if (promptMode.value === 'sound') return 'sound';
+    return transportEndpoint(cmdInput.value) || 'command';
+  }
+
+  function updatePrompt() {
+    const sound = promptMode.value === 'sound';
+    const pending = pendingPrompts.has(submissionKey());
+    const choice = generationChoice();
+    document.getElementById('prompt-provider').textContent = choice.provider === 'auto' ? 'API / auto' : choice.provider;
+    cmdInput.placeholder = sound ? 'describe a sound…' : 'type a command…';
+    cmdInput.setAttribute('aria-label', sound ? 'Sound description' : 'Command');
+    btnSubmit.setAttribute('aria-label', sound ? 'Generate sound' : 'Send command');
+    btnSubmit.disabled = pending;
+    btnSubmit.textContent = pending ? '…' : '↵';
+  }
+
+  async function submitPrompt() {
+    const mode = promptMode.value;
+    const draft = cmdInput.value;
+    const text = draft.trim();
+    const key = submissionKey();
+    if (!text || pendingPrompts.has(key)) return;
+    pendingPrompts.add(key);
+    updatePrompt();
+    let ok = false;
+    try {
+      if (mode !== 'sound') {
+        ok = await new Promise(resolve => sendCommand(text, resolve));
+      } else if (localStableAudioEnabled()) {
+        ok = await renderLocalStableAudio((state.selected_layer || 0) + 1, text, { mode: 'generate' });
+      } else if (selectedApiEngineReady()) {
+        const res = await apiPost('/api/generate/text?wait=false', { prompt: text, ...generationChoice() });
+        ok = res?.status === 'ok';
+        if (res) addLog(res.message || 'generation failed', ok ? 'generated' : 'error');
       }
-      cmdInput.value = '';
+      if (ok && promptMode.value === mode && cmdInput.value === draft) cmdInput.value = '';
+    } finally {
+      pendingPrompts.delete(key);
+      updatePrompt();
     }
+  }
+
+  promptMode.addEventListener('change', updatePrompt);
+  cmdInput.addEventListener('input', updatePrompt);
+  updatePrompt();
+  cmdInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) submitPrompt();
   });
+  btnSubmit.addEventListener('click', submitPrompt);
 
   // auto-mode toggle button
   const btnAutoMode = document.getElementById('btn-auto-mode');
@@ -938,7 +1135,7 @@
         const isOn = res.auto_listen;
         btnAutoMode.classList.toggle('active', isOn);
         btnAutoMode.setAttribute('aria-pressed', String(isOn));
-        addLog('auto mode: ' + (isOn ? 'on — recording will auto-generate' : 'off'), 'system', '⚙');
+        addLog('auto mode: ' + (isOn ? 'on — timed takes will generate locally' : 'off'), 'system', '⚙');
       }
     });
   }
@@ -1062,6 +1259,7 @@
       formatSel.value = data.current_format.toString();
     }
 
+    syncDepthChoices();
     addLog(`${inputDevices.length} input / ${outputDevices.length} output device(s) available`, 'system', '⚙');
   }
 
@@ -1124,6 +1322,7 @@
 
     // update local state so subsequent clicks reference the right layer
     if (state) state.selected_layer = layerIndex;
+    updateTake(state);
   }
 
   // layer controls (delegation)
@@ -1256,7 +1455,7 @@
     apiPost('/api/command', { text: 'solo layer ' + target });
   });
 
-  // ── auto-generate: listen to what's sounding → generate into this layer ──
+  // ── auto-generate: use this layer as the source and reserve a free destination ──
   async function autoGenerate(layerNum) {
     const btn = document.querySelector(`[data-action="auto-gen"][data-target="${layerNum}"]`);
     if (btn) btn.classList.add('generating');
@@ -1274,19 +1473,17 @@
       return;
     }
 
-    addLog(`generating into layer ${layerNum} via ${selectedEngine}…`, 'generated', '✦');
-
     const res = await apiPost('/api/generate', {
       target: layerNum,
       route: 'hybrid',
       engine: selectedEngine,
+      provider: generationChoice().provider,
     });
 
     if (btn) btn.classList.remove('generating');
 
     if (res && res.status === 'ok') {
-      const engineUsed = res.engine_used || selectedEngine;
-      addLog(`layer ${layerNum} ← generated via ${engineUsed}`, 'generated', '✦');
+      addLog('Queued from L' + layerNum, 'generated', '✦');
     } else {
       addLog('generate failed: ' + (res?.message || 'unknown error'), 'error', '✕');
     }
@@ -1352,20 +1549,6 @@
     }
   }
 
-  // submit button
-  const btnSubmit = document.getElementById('btn-submit-command');
-  if (btnSubmit) {
-    btnSubmit.addEventListener('click', () => {
-      if (localStableAudioEnabled()) {
-        const sel = (state.selected_layer || 0) + 1;
-        renderLocalStableAudio(sel, cmdInput.value.trim(), { mode: 'generate' });
-      } else {
-        sendCommand(cmdInput.value);
-      }
-      cmdInput.value = '';
-    });
-  }
-
   // ── volume strips — vertical column with exponential curve ──
 
   // exponential curve: knob position 0-200 → volume 0-200%
@@ -1420,9 +1603,9 @@
     strip.dataset.display = volumeLabel(vol);
   }
 
-  function commitStripValue(strip) {
+  function commitStripValue(strip, gesture) {
     const val = stripValue(strip);
-    sendFader(strip.dataset.target, 'volume', formatVolume(stripPosToVolume(val)), true);
+    sendFader(strip.dataset.target, 'volume', formatVolume(stripPosToVolume(val)), true, gesture);
   }
 
   document.querySelectorAll('.vol-strip').forEach(strip => {
@@ -1536,7 +1719,8 @@
       else return;
       strip.dataset.value = newVal;
       updateVolStripVisual(strip);
-      commitStripValue(strip);
+      if (!e.repeat || !strip._gesture) strip._gesture = newGesture();
+      commitStripValue(strip, strip._gesture);
       showFloatingValue();
     });
   });
@@ -1569,15 +1753,22 @@
     const shell = document.querySelector(`.waveform-shell[data-target="${target}"]`);
     if (shell) {
       shell._optimisticFades = {
-        fadeInPct,
-        fadeOutPct,
+        fadeInPct: fadeInPct ?? shell._optimisticFades?.fadeInPct,
+        fadeOutPct: fadeOutPct ?? shell._optimisticFades?.fadeOutPct,
+        revision: takeKey(state.layers?.[Number(target) - 1]),
         timestamp: Date.now(),
       };
     }
     const body = { target: parseInt(target) };
     if (fadeInPct != null) body.fade_in_pct = fadeInPct;
     if (fadeOutPct != null) body.fade_out_pct = fadeOutPct;
-    const res = await apiPost('/api/loop-fades', body);
+    // Preserve the order of quick keyboard changes while the state feed catches up.
+    const send = () => apiPost('/api/loop-fades', body);
+    const pending = shell?._fadeWrite;
+    const request = pending ? pending.then(send, send) : send();
+    if (shell) shell._fadeWrite = request;
+    const res = await request;
+    if (shell?._fadeWrite === request) delete shell._fadeWrite;
     if (res && res.status === 'error') {
       addLog(res.message || 'loop fade rejected', 'error', '✕');
       if (shell) delete shell._optimisticFades;
@@ -1864,6 +2055,22 @@
     });
 
     fadeHandles.forEach(handle => {
+      handle.addEventListener('keydown', e => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(e.key)) return;
+        const layer = currentLayer();
+        if (!layer?.loop_enabled || layer.state === 'empty') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const left = handle.dataset.fade === 'in';
+        const revision = takeKey(layer);
+        const pending = shell._optimisticFades;
+        const base = left ? layer.loop_fade_in_pct : layer.loop_fade_out_pct;
+        const value = pending?.revision === revision && Date.now() - pending.timestamp < 1200
+          ? (left ? pending.fadeInPct : pending.fadeOutPct) ?? base ?? 0 : base || 0;
+        const delta = (e.key === 'ArrowRight') === left ? 1 : -1;
+        const next = e.key === 'Home' ? 0 : Math.max(0, Math.min(100, value + delta * (e.shiftKey ? 1 : 0.1)));
+        commitLoopFades(target, left ? next : null, left ? null : next);
+      });
       handle.addEventListener('pointerdown', (e) => {
         const layer = currentLayer();
         if (!layer || !layer.loop_enabled || layer.state === 'empty') return;
@@ -1924,25 +2131,158 @@
     drawWaveform(canvas, layer, getCachedWaveform(layer, canvas));
   }
 
+  const take = name => document.getElementById('take-' + name);
+  const selectedSlot = () => (state.selected_layer ?? 0) + 1;
+  const selectedTake = () => state.layers?.[selectedSlot() - 1];
+  let editorRevision = '';
+  let panDraft = null;
+  const takeKey = layer => [layer?.take_id, layer?.audio_id, layer?.waveform_revision].join('|');
+  function updateTakeClock(s) {
+    take('clock').textContent = formatElapsed(s.recording ? s.recording_seconds : 0);
+  }
+  function setZoom() {
+    const zoom = take('tools').hidden ? 1 : Number(take('zoom').value) || 1;
+    document.querySelectorAll('.waveform-shell').forEach(shell => {
+      const active = Number(shell.dataset.target) === selectedSlot();
+      const width = (active ? 100 * zoom : 100) + '%';
+      if (shell.style.width === width) return;
+      shell.parentElement.classList.toggle('zoomed', active && zoom > 1);
+      shell.style.width = width;
+      const layer = state.layers?.[Number(shell.dataset.target) - 1];
+      if (layer) {
+        redrawWaveformForShell(shell, layer);
+        ensureWaveform(layer, shell.querySelector('canvas'));
+      }
+    });
+  }
+  function readSelection() {
+    const layer = selectedTake();
+    if (!layer) return;
+    const duration = layer.duration;
+    const step = Number(take('step').value) || 0.01;
+    const value = name => Math.round(Number(take(name).value) / step) * step;
+    const start = value('start');
+    const end = Math.min(duration, value('end'));
+    const valid = take('start').value !== '' && take('end').value !== '' &&
+      start >= 0 && end > start && Number(take('end').value) <= duration + 0.0005;
+    take('apply').disabled = !valid;
+    take('length').textContent = valid ? (end - start).toFixed(3) + ' s' : 'Check range';
+    if (valid) return [100 * start / duration, 100 * end / duration];
+  }
+  function updateTake(s) {
+    const layer = s.layers?.[s.selected_layer ?? 0];
+    const slot = (s.selected_layer ?? 0) + 1;
+    const active = s.layers?.find(row => row.state === 'recording')?.slot || slot;
+    const ready = s.audio_running !== false && s.input_available !== false;
+    const editable = layer?.duration > 0 && layer.state !== 'recording';
+    take('slot').textContent = 'L' + slot + (layer?.muted ? ' muted' : layer?.solo ? ' solo' : ' selected');
+    take('toggle').textContent = s.recording_finishing ? 'Finishing L' + active :
+      s.recording ? 'Stop L' + active : 'Record L' + slot;
+    take('toggle').disabled = btnRecord.disabled = !!s.recording_finishing || (!s.recording && !ready);
+    take('toggle').classList.toggle('active', !!s.recording);
+    updateTakeClock(s);
+    take('overdub').textContent = 'Overdub L' + slot;
+    take('overdub').disabled = document.getElementById('btn-overdub').disabled = !!s.recording || !ready || !editable;
+    take('retrigger').hidden = !layer?.one_shot;
+    take('retrigger').disabled = !editable;
+    take('status').textContent = (ws?.readyState === WebSocket.OPEN ? 'Connected' : 'Offline')
+      + (ready ? ' · input ready · ' : ' · input unavailable · ') + generationChoice().provider;
+    take('edit').disabled = !editable;
+    if (!editable) take('tools').hidden = true;
+    take('edit').textContent = take('tools').hidden ? 'Edit L' + slot : 'Close edit';
+    take('edit').setAttribute('aria-expanded', String(!take('tools').hidden));
+    const revision = [slot, layer?.audio_id, layer?.waveform_revision, layer?.loop_enabled,
+      layer?.loop_start_pct, layer?.loop_end_pct, editable].join('|');
+    if (editorRevision !== revision) {
+      editorRevision = revision;
+      if (editable) {
+        take('start').value = (layer.loop_enabled ? layer.loop_start_seconds || 0 : 0).toFixed(3);
+        take('end').value = (layer.loop_enabled ? layer.loop_end_seconds || layer.duration : layer.duration).toFixed(3);
+        readSelection();
+      }
+      setZoom();
+    }
+    if (panDraft && (panDraft.slot !== slot || panDraft.key !== takeKey(layer))) {
+      panDraft = null;
+      take('pan').blur();
+    }
+    if (!panDraft) take('pan').value = (layer?.pan || 0).toFixed(2);
+    take('unity').textContent = 'Gain ' + (layer?.volume ?? 1).toFixed(2) + ' · Unity';
+  }
+  function selectSlot(slot) {
+    _optimisticSelectLayer(slot - 1);
+    sendCommand('select layer ' + slot);
+  }
+  function overdubSelected() {
+    if (!take('overdub').disabled) sendCommand('overdub layer ' + selectedSlot());
+  }
+  take('toggle').addEventListener('click', () => state.recording ? stopRecording() : startRecording());
+  take('overdub').addEventListener('click', overdubSelected);
+  take('retrigger').addEventListener('click', () => sendCommand('retrigger layer ' + selectedSlot()));
+  take('edit').addEventListener('click', () => {
+    take('tools').hidden = !take('tools').hidden;
+    updateTake(state);
+    setZoom();
+    if (!take('tools').hidden) take('start').focus();
+  });
+  take('tools').addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      take('tools').hidden = true;
+      updateTake(state);
+      setZoom();
+      take('edit').focus();
+    }
+  });
+  for (const field of ['start', 'end']) take(field).addEventListener('input', readSelection);
+  take('step').addEventListener('change', () => {
+    take('start').step = take('end').step = take('step').value;
+    readSelection();
+  });
+  take('apply').addEventListener('click', () => {
+    const range = readSelection();
+    if (range) commitLoopRegion(selectedSlot(), range[0], range[1], true);
+  });
+  take('full').addEventListener('click', () => {
+    editorRevision = '';
+    commitLoopRegion(selectedSlot(), 0, 100, false);
+  });
+  take('zoom').addEventListener('change', setZoom);
+  take('pan').addEventListener('focus', () => {
+    panDraft = {slot: selectedSlot(), key: takeKey(selectedTake())};
+  });
+  take('pan').addEventListener('change', () => {
+    if (!panDraft || panDraft.slot !== selectedSlot() || panDraft.key !== takeKey(selectedTake())) return;
+    const value = Math.max(-1, Math.min(1, Number(take('pan').value)));
+    if (Number.isFinite(value)) sendFader(panDraft.slot, 'pan', value, true);
+    take('pan').value = value.toFixed(2);
+  });
+  take('pan').addEventListener('blur', () => { panDraft = null; });
+  take('center').addEventListener('click', () => sendFader(selectedSlot(), 'pan', 0, true));
+  take('unity').addEventListener('click', () => sendFader(selectedSlot(), 'volume', 1, true));
+
   async function startRecording() {
-    if (state.recording) return;
+    if (state.recording || take('toggle').disabled || state.input_available === false) return;
     state.recording = true;
     btnRecord?.classList.add('active');
-    const res = await apiPost('/api/record', { duration: null });
+    updateTake(state);
+    const res = await apiPost('/api/record', { target: selectedSlot(), duration: null });
     if (res && res.status === 'ok' && res.recording) {
       addLog(res.message || 'recording started', 'record', '●');
       return;
     }
     state.recording = false;
     btnRecord?.classList.remove('active');
+    updateTake(state);
     addLog('record failed: ' + (res?.message || 'unknown'), 'error', '✕');
   }
 
   async function stopRecording() {
     const res = await apiPost('/api/stop');
-    state.recording = false;
-    btnRecord?.classList.remove('active');
     if (res && res.status === 'ok') {
+      state.recording = false;
+      btnRecord?.classList.remove('active');
+      updateTake(state);
       addLog(res.message || 'recording stopped', 'system', '⏹');
     } else {
       addLog('stop failed: ' + (res?.message || 'unknown'), 'error', '✕');
@@ -1978,26 +2318,39 @@
   btnUndo?.addEventListener('click', performUndo);
   btnRedo?.addEventListener('click', performRedo);
 
-  // nuke/reset all audio
-  document.getElementById('btn-kill').addEventListener('click', async () => {
-    addLog('resetting all audio…', 'error', '⊘');
-    const res = await apiPost('/api/kill');
-    if (res) addLog(res.message, 'error', '⊘');
-  });
+  async function resetSession() {
+    if (!window.confirm('Reset the session and clear all layers?')) return;
+    const res = await apiPost('/api/reset');
+    if (res) addLog(res.message, res.status === 'ok' ? 'system' : 'error', '⊘');
+  }
 
-  function updateMasterRecordButton(isRecording, seconds = 0) {
+  document.getElementById('btn-kill').addEventListener('click', () => sendCommand('kill audio'));
+  document.getElementById('btn-reset-session').addEventListener('click', resetSession);
+
+  function showMasterExport(path) {
+    if (!path || path === lastMasterPath) return;
+    lastMasterPath = path;
+    addLog('master recording exported → ' + path, 'export', '↓');
+  }
+
+  function updateMasterRecordButton(isRecording, seconds = 0, finishing = false) {
     const btn = document.getElementById('btn-master-rec');
     if (!btn) return;
     const icon = btn.querySelector('.master-rec-icon');
     const timer = btn.querySelector('.master-rec-timer');
     btn.classList.toggle('active', !!isRecording);
     btn.classList.toggle('recording', !!isRecording);
+    btn.disabled = finishing;
+    btn.setAttribute('aria-label', finishing ? 'Saving master output' :
+      isRecording ? 'Stop master recording' : 'Record master output');
+    btn.setAttribute('aria-busy', String(finishing));
     btn.setAttribute('aria-pressed', String(!!isRecording));
     btn.setAttribute(
       'data-hint',
-      isRecording ? 'stop master recording and export WAV' : 'record master bus — click to start/stop a timed WAV capture'
+      finishing ? 'saving master recording…' :
+        isRecording ? 'stop master recording and export WAV' : 'record master bus — click to start/stop a timed WAV capture'
     );
-    if (icon) icon.textContent = isRecording ? '■' : '●';
+    if (icon) icon.textContent = finishing ? '…' : isRecording ? '■' : '●';
     if (timer) {
       timer.textContent = formatElapsed(seconds);
       timer.classList.toggle('visible', !!isRecording);
@@ -2005,7 +2358,7 @@
   }
 
   async function startMasterRecording() {
-    if (state.master_recording) return;
+    if (state.master_recording || state.master_writer?.finishing) return;
     state.master_recording = true;
     updateMasterRecordButton(true, 0);
     addLog('master recording started…', 'record', '●');
@@ -2023,9 +2376,11 @@
     addLog('stopping master recording…', 'record', '■');
     const res = await apiPost('/api/master-record', { action: 'stop' });
     state.master_recording = false;
-    updateMasterRecordButton(false, 0);
-    if (res && res.status === 'ok') {
-      addLog('master recording exported → ' + (res.path || 'recording.wav'), 'export', '↓');
+    updateMasterRecordButton(false, 0, res?.finishing);
+    if (res?.finishing) {
+      addLog('saving master recording…', 'system');
+    } else if (res?.status === 'ok' && res.path) {
+      showMasterExport(res.path);
     } else {
       addLog('master stop failed: ' + (res?.message || 'unknown'), 'error', '✕');
     }
@@ -2067,14 +2422,7 @@
   }
 
   // other transport — DSP effects moved to fx-palette popover
-  const transportCommands = {
-    'btn-overdub': 'overdub',
-  };
-
-  Object.entries(transportCommands).forEach(([id, cmd]) => {
-    const btn = document.getElementById(id);
-    if (btn) btn.addEventListener('click', () => sendCommand(cmd));
-  });
+  document.getElementById('btn-overdub').addEventListener('click', overdubSelected);
 
   const fxPalette = document.getElementById('fx-palette');
   const btnFx = document.getElementById('btn-fx');
@@ -2092,7 +2440,6 @@
   // summon button → directly listen to what's sounding and generate
   document.getElementById('btn-summon').addEventListener('click', async () => {
     const sel = (state.selected_layer || 0) + 1;
-    addLog(`summoning: listening to layer ${sel} and generating…`, 'generated', '✦');
     const btn = document.getElementById('btn-summon');
     if (btn) btn.classList.add('generating');
 
@@ -2113,11 +2460,12 @@
       target: sel,
       route: 'hybrid',
       engine: selectedEngine,
+      provider: generationChoice().provider,
     });
 
     if (btn) btn.classList.remove('generating');
     if (res && res.status === 'ok') {
-      addLog(`summoned → generated from layer ${sel}`, 'generated', '✦');
+      addLog(`Queued from L${sel}`, 'generated', '✦');
     } else {
       addLog('summon failed: ' + (res?.message || 'unknown error'), 'error', '✕');
     }
@@ -2290,6 +2638,7 @@
   }
 
   function updateMixerLive() {
+    if (document.hidden) return;
     if (!mixerPanel || mixerPanel.classList.contains('hidden')) {
       clearInterval(_mixerUpdateTimer);
       _mixerUpdateTimer = null;
@@ -2359,14 +2708,15 @@
         ArrowDown: value - step, ArrowLeft: value - step, Home: min, End: max}[event.key];
       if (next === undefined) return;
       event.preventDefault();
-      apply(Math.min(max, Math.max(min, next)));
+      if (!event.repeat || !control._gesture) control._gesture = newGesture();
+      apply(Math.min(max, Math.max(min, next)), control._gesture);
     });
   }
 
   function setupMixerFader(fader, fill, dbLabel, target) {
     keyboardSlider(fader, 'Layer ' + target + ' volume', 0, 200, 1,
       () => Math.round(layerVolume(state.layers?.[target - 1]) * 100),
-      value => sendFader(target, 'volume', formatVolume(value / 100), true));
+      (value, gesture) => sendFader(target, 'volume', formatVolume(value / 100), true, gesture));
     let startY = 0, startVal = 0;
 
     function startCooldown() {
@@ -2429,7 +2779,7 @@
   function setupMixerPan(track, thumb, target) {
     keyboardSlider(track, 'Layer ' + target + ' pan', -1, 1, 0.05,
       () => Number(state.layers?.[target - 1]?.pan || 0),
-      value => sendFader(target, 'pan', value.toFixed(2), true));
+      (value, gesture) => sendFader(target, 'pan', value.toFixed(2), true, gesture));
     let dragging = false;
 
     function updatePan(clientX) {
@@ -2446,12 +2796,13 @@
       dragging = true;
       track._dragging = true;
       track.setPointerCapture(e.pointerId);
-      updatePan(e.clientX);
+      track._lastPan = updatePan(e.clientX);
     });
 
     track.addEventListener('pointermove', (e) => {
       if (!dragging) return;
-      sendFader(target, 'pan', updatePan(e.clientX));
+      track._lastPan = updatePan(e.clientX);
+      sendFader(target, 'pan', track._lastPan);
     });
 
     track.addEventListener('pointerup', (e) => {
@@ -2462,6 +2813,7 @@
     });
 
     track.addEventListener('lostpointercapture', () => {
+      if (dragging) sendFader(target, 'pan', track._lastPan, true);
       dragging = false;
       track._dragging = false;
     });
@@ -2549,7 +2901,7 @@
       sendFader(target, 'volume', formatVolume(stripPosToVolume(currentVal)));
     });
 
-    fader.addEventListener('pointerup', () => {
+    function finishExpandedDrag() {
       if (!isDragging) return;
       isDragging = false;
       sendFader(target, 'volume', formatVolume(stripPosToVolume(currentVal)), true);
@@ -2558,11 +2910,14 @@
       strip._cooldown = true;
       setTimeout(() => { strip._cooldown = false; }, 500);
       updateVolStripVisual(strip);
-    });
+    }
+    fader.addEventListener('pointerup', finishExpandedDrag);
+    fader.addEventListener('lostpointercapture', finishExpandedDrag);
 
     // single teardown path so the document keydown listener is always
     // removed, whether the overlay closes via backdrop click or Escape
     function closeOverlay() {
+      finishExpandedDrag();
       document.removeEventListener('keydown', onEsc);
       overlay.remove();
     }
@@ -2628,7 +2983,7 @@
 
     // single-key shortcuts must never fire while typing in a field/select
     // (settings inputs, SA3 fields, engine selectors, …)
-    if (isTextEditing) return;
+    if (isTextEditing || e.repeat) return;
 
     switch (e.key) {
       case 'r':
@@ -2636,21 +2991,21 @@
         else startRecording();
         break;
       case 'R': sendCommand('reverse'); break; // shift-R = reverse
-      case 'o': sendCommand('overdub'); break;
-      case '1': sendCommand('select layer 1'); break;
-      case '2': sendCommand('select layer 2'); break;
-      case '3': sendCommand('select layer 3'); break;
-      case '4': sendCommand('select layer 4'); break;
+      case 'o': overdubSelected(); break;
+      case '1': selectSlot(1); break;
+      case '2': selectSlot(2); break;
+      case '3': selectSlot(3); break;
+      case '4': selectSlot(4); break;
       case '[': {
         const cur = state.selected_layer || 0;
         const prev = Math.max(0, cur - 1) + 1;
-        sendCommand('select layer ' + prev);
+        selectSlot(prev);
         break;
       }
       case ']': {
         const cur = state.selected_layer || 0;
         const next = Math.min((state.layers?.length || 4) - 1, cur + 1) + 1;
-        sendCommand('select layer ' + next);
+        selectSlot(next);
         break;
       }
       case 'm': sendCommand('mute'); break;
@@ -2660,8 +3015,7 @@
         addLog('unmuted all layers', 'system', '♪');
         break;
       case 'k':
-        apiPost('/api/kill');
-        addLog('killed all audio', 'error', '⊘');
+        sendCommand('kill audio');
         break;
       case 'g': {
         const sel = (state.selected_layer || 0) + 1;
@@ -2671,7 +3025,7 @@
       case 'l': {
         // listen: analyze the selected layer through the default route
         const sel = (state.selected_layer || 0) + 1;
-        apiPost('/api/listen', { target: sel, route: 'hybrid' });
+        apiPost('/api/listen', { target: sel, route: 'hybrid', provider: generationChoice().provider });
         addLog('listening to layer ' + sel + '…', 'listen', '👂');
         break;
       }
@@ -2719,6 +3073,7 @@
     const local = localStableAudioEnabled();
     if (stableAudioPanel) stableAudioPanel.classList.toggle('hidden', !local);
     if (engineSelector) engineSelector.disabled = local;
+    updatePrompt();
     document.body.classList.toggle('stable-audio-local', !!local);
     if (state.layers) render(state);
   }
@@ -2772,6 +3127,7 @@
       engines.forEach(engine => {
         const opt = document.createElement('option');
         opt.value = engine.id;
+        opt.dataset.provider = engine.provider;
         const needsKey = engine.requires_api_key && !engine.available;
         const avail = needsKey ? ' [key needed]' : (engine.available ? '' : ' [offline]');
         const caps = engine.capabilities.map(c => c.replace('text_to_', '').replace('audio_', '')).join(', ');
@@ -2790,6 +3146,7 @@
 
   if (engineSelector) {
     engineSelector.addEventListener('change', () => {
+      updatePrompt();
       const val = engineSelector.value;
       const opt = engineSelector.options[engineSelector.selectedIndex];
       const label = opt ? opt.textContent : val;
@@ -2797,6 +3154,21 @@
     });
   }
 
+  const modeSelector = document.getElementById('sa3-mode');
+  function updateStableControls() {
+    const noise = document.getElementById('sa3-noise');
+    const mock = fieldValue('sa3-provider', '') === 'mock';
+    for (const id of ['sa3-model', 'sa3-steps', 'sa3-cfg']) {
+      const field = document.getElementById(id);
+      field.disabled = mock;
+      field.title = mock ? 'Mock generates test tones without model inference' : '';
+    }
+    noise.disabled = mock || ['inpaint', 'continue'].includes(modeSelector.value);
+    noise.title = 'Noise depth applies to morphing from a layer';
+  }
+  modeSelector.addEventListener('change', updateStableControls);
+  document.getElementById('sa3-provider').addEventListener('change', updateStableControls);
+  updateStableControls();
   const sa3ServiceUrlInputForListen = document.getElementById('sa3-service-url');
   if (sa3ServiceUrlInputForListen) {
     sa3ServiceUrlInputForListen.addEventListener('input', () => {
@@ -2823,13 +3195,14 @@
     { group: 'transport', label: 'Undo', icon: '↶', shortcut: '⌘Z', action: () => performUndo() },
     { group: 'transport', label: 'Redo', icon: '↷', shortcut: '⇧⌘Z', action: () => performRedo() },
     { group: 'transport', label: 'Master Record Start/Stop', icon: '●', action: () => { if (state.master_recording) stopMasterRecording(); else startMasterRecording(); } },
-    { group: 'transport', label: 'Overdub', icon: '⊕', shortcut: 'o', action: () => sendCommand('overdub') },
-    { group: 'transport', label: 'Kill All Sound', icon: '⊘', shortcut: 'k', action: () => { apiPost('/api/kill'); addLog('killed all audio', 'error', '⊘'); } },
+    { group: 'transport', label: 'Overdub', icon: '⊕', shortcut: 'o', action: () => overdubSelected() },
+    { group: 'transport', label: 'Silence audio', icon: '⊘', shortcut: 'k', action: () => sendCommand('kill audio') },
+    { group: 'transport', label: 'Reset session…', icon: '↺', action: resetSession },
     // layers
-    { group: 'layers', label: 'Select Layer 1', icon: 'L1', shortcut: '1', action: () => sendCommand('select layer 1') },
-    { group: 'layers', label: 'Select Layer 2', icon: 'L2', shortcut: '2', action: () => sendCommand('select layer 2') },
-    { group: 'layers', label: 'Select Layer 3', icon: 'L3', shortcut: '3', action: () => sendCommand('select layer 3') },
-    { group: 'layers', label: 'Select Layer 4', icon: 'L4', shortcut: '4', action: () => sendCommand('select layer 4') },
+    { group: 'layers', label: 'Select Layer 1', icon: 'L1', shortcut: '1', action: () => selectSlot(1) },
+    { group: 'layers', label: 'Select Layer 2', icon: 'L2', shortcut: '2', action: () => selectSlot(2) },
+    { group: 'layers', label: 'Select Layer 3', icon: 'L3', shortcut: '3', action: () => selectSlot(3) },
+    { group: 'layers', label: 'Select Layer 4', icon: 'L4', shortcut: '4', action: () => selectSlot(4) },
     { group: 'layers', label: 'Mute Selected', icon: 'M', shortcut: 'm', action: () => sendCommand('mute') },
     { group: 'layers', label: 'Clear Selected', icon: '⌫', action: () => { const t = (state.selected_layer || 0) + 1; clearLayer(t); } },
     // dsp
@@ -2854,7 +3227,7 @@
     { group: 'dsp', label: 'Widen', icon: '↔', action: () => sendCommand('make it wider') },
     { group: 'dsp', label: 'Stretch Breathe', icon: '≈', action: () => sendCommand('stretch until it breathes') },
     // agent
-    { group: 'agent', label: 'Listen (Analyze Layer)', icon: '👂', shortcut: 'l', action: () => { const sel = (state.selected_layer || 0) + 1; apiPost('/api/listen', { target: sel, route: 'hybrid' }); } },
+    { group: 'agent', label: 'Listen (Analyze Layer)', icon: '👂', shortcut: 'l', action: () => { const sel = (state.selected_layer || 0) + 1; apiPost('/api/listen', { target: sel, route: 'hybrid', provider: generationChoice().provider }); } },
     { group: 'agent', label: 'Toggle Auto Mode', icon: '⚙', shortcut: '⇧A', action: () => { const autoBtn = document.getElementById('btn-auto-mode'); if (autoBtn) autoBtn.click(); } },
     { group: 'agent', label: 'Auto-Generate', icon: '✦', shortcut: 'g', action: () => { const sel = (state.selected_layer || 0) + 1; autoGenerate(sel); } },
     { group: 'agent', label: 'Summon (Listen + Generate)', icon: '✦', action: () => { document.getElementById('btn-summon')?.click(); } },

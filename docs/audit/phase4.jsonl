@@ -1,0 +1,8 @@
+{"chosen": "stability", "explicit_local": false, "probe": "routing"}
+{"chosen": "requested engine stability-stable-audio-3 conflicts with provider", "explicit_local": true, "probe": "routing"}
+{"legacy_calls": 0, "probe": "local_fallback"}
+{"busy": 1, "calls": 4, "execution_ms": [18, 23, 20, 17], "peak_traced_bytes": 5051412, "probe": "direct_jobs", "queue_ms": [0, 0, 0, 0], "successes": 4}
+{"probe": "cancel_running", "release_ms": 61, "response_ms": 0.04, "saved": 0, "simulated_hold_ms": 50, "state": "discarded", "worker_active": false}
+{"available": 2, "probe": "concurrent_renders", "slots": [1, 2], "undo_steps": 2}
+{"occupied": 1, "probe": "after_one_undo"}
+{"layer_state": "recording", "probe": "render_during_take", "recording": true, "recording_slot": 1, "rendered_slot": 2}

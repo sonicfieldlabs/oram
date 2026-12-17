@@ -20,7 +20,7 @@ final class DaemonManager: @unchecked Sendable {
         }
         let expectedVersion = Self.projectVersion(root: root)
 
-        if (try? client.loadMetadata()) != nil, let health = try? await client.health() {
+        if (try? await client.loadMetadata()) != nil, let health = try? await client.health() {
             if expectedVersion == nil || health.version == expectedVersion {
                 return "connected"
             }
@@ -48,7 +48,7 @@ final class DaemonManager: @unchecked Sendable {
 
         for _ in 0..<30 {
             try? await Task.sleep(nanoseconds: 300_000_000)
-            if (try? client.loadMetadata()) != nil, (try? await client.health()) != nil {
+            if (try? await client.loadMetadata()) != nil, (try? await client.health()) != nil {
                 return "connected"
             }
         }
@@ -79,7 +79,7 @@ final class DaemonManager: @unchecked Sendable {
     }
 
     private func replaceMismatchedDaemon(client: DaemonClient) async {
-        let stalePID = client.metadata?.pid ?? 0
+        let stalePID = await client.metadata?.pid ?? 0
         try? await client.requestShutdown()
         if await Self.waitUntilOffline(client: client, seconds: 5) {
             return
@@ -210,6 +210,11 @@ final class DaemonManager: @unchecked Sendable {
             .appendingPathComponent("ORAM", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        // The locked Mac dependencies ship wheels for 3.12. Choosing the
+        // latest interpreter can trigger compiler builds on first launch.
+        if bundledUV() != nil && environment["UV_PYTHON"] == nil {
+            environment["UV_PYTHON"] = "3.12"
+        }
         environment["UV_PROJECT_ENVIRONMENT"] = support.appendingPathComponent("venv").path
         environment["UV_CACHE_DIR"] = cache.appendingPathComponent("uv").path
         environment["UV_PYTHON_INSTALL_DIR"] = support.appendingPathComponent("python").path

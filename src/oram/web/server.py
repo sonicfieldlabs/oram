@@ -34,8 +34,9 @@ from oram import __version__
 from oram.audio.importer import MAX_UPLOAD_BYTES
 from oram.command.schemas import ForkLayerAction, ListenAction, SetLayerModeAction
 from oram.config import OramConfig, load_dotenv
-from oram.service import OramRuntime, status_for_message
-from oram.service.frames import FrameGate
+from oram.service import OramRuntime
+from oram.service.frames import FrameBatch, FrameGate
+from oram.service.job_api import install_jobs
 from oram.service.stable_audio import StableAudioRenderRequest
 from oram_security.local_http import is_loopback_host
 
@@ -56,7 +57,7 @@ _NOT_READY = {"status": "error", "error": "not initialized", "message": "not ini
 def _respond(payload: dict[str, Any], *, error_status: int = 400):
     """Map a runtime result to an HTTP response."""
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=error_status)
+        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else error_status)
     return payload
 
 
@@ -75,6 +76,7 @@ def _get_state_snapshot() -> dict[str, Any]:
         engines=[{key: engine[key] for key in _STATE_ENGINE_KEYS} for engine in runtime.engines(available_only=True)],
         stable_audio_service_url=runtime.config.stable_audio_service_url,
         log=list(runtime.logs[-16:]),
+        log_events=runtime.log_events[-16:],
     )
     return payload
 
@@ -84,11 +86,9 @@ async def _broadcast_state():
     ready = [ws for ws in _connections if ws not in _state_sends]
     if not ready:
         return
-    data = json.dumps(_get_state_snapshot())
-    # an unchanged frame is skipped, apart from a periodic heartbeat
-    ready = [ws for ws in ready if _state_gates.setdefault(ws, FrameGate()).should_send(data)]
+    batch = FrameBatch(await asyncio.to_thread(_get_state_snapshot))
 
-    async def send(ws):
+    async def send(ws, data):
         try:
             await asyncio.wait_for(ws.send_text(data), timeout=2)
         except Exception:
@@ -102,7 +102,11 @@ async def _broadcast_state():
             _state_sends.pop(ws, None)
 
     for ws in ready:
-        _state_sends[ws] = asyncio.create_task(send(ws))
+        if ws not in _connections or ws in _state_sends:
+            continue
+        data = _state_gates.setdefault(ws, FrameGate()).select(batch)
+        if data is not None:
+            _state_sends[ws] = asyncio.create_task(send(ws, data))
 
 
 async def _state_broadcast_loop():
@@ -243,6 +247,7 @@ def _is_origin_allowed(origin: str | None, authority: str = "") -> bool:
 # ── app ──
 
 app = FastAPI(title=f"ORAM {__version__} Dashboard", lifespan=lifespan)
+install_jobs(app, lambda: _runtime, "/api")
 app.add_middleware(TokenAuthMiddleware)
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -275,6 +280,8 @@ async def dashboard(request: Request):
 
 
 class CommandRequest(BaseModel):
+    provider: str = ""
+    model: str = "auto"
     text: str
 
 
@@ -285,13 +292,13 @@ async def send_command(req: CommandRequest):
         return _not_ready()
     # a prompt may resolve to DSP or generation: keep it off the event loop
     # so the state broadcast keeps running
-    return await asyncio.to_thread(_runtime.command, req.text)
+    return await asyncio.to_thread(_runtime.command, **req.model_dump())
 
 
 @app.get("/api/state")
 async def get_state():
     """get the current state snapshot. no secrets included."""
-    return _get_state_snapshot()
+    return await asyncio.to_thread(_get_state_snapshot)
 
 
 @app.post("/api/undo")
@@ -388,11 +395,20 @@ async def engine_health():
 # ── listening and generation ──
 
 class ListenRequest(BaseModel):
+    provider: str = ""
     target: int | str = "selected"
     route: str = "hybrid"
 
 
+class SoundRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    duration: float = 8.0
+    provider: str = "auto"
+    model: str = "auto"
+
+
 class GenerateRequest(BaseModel):
+    provider: str = ""
     target: int | str = "selected"
     route: str = "hybrid"
     engine: str = "auto"
@@ -410,14 +426,21 @@ class SetModeRequest(BaseModel):
 
 async def _route(action, raw_text: str) -> dict[str, Any]:
     message = await asyncio.to_thread(_runtime.route, action, raw_text)
-    return {"status": status_for_message(message), "message": message}
+    return message.payload()
 
 
 @app.post("/api/listen")
 async def listen_to_layer(req: ListenRequest):
     if _runtime is None:
         return _not_ready()
-    return await _route(ListenAction(target=req.target, route=req.route), f"api:listen {req.route}")
+    return await _route(ListenAction(**req.model_dump()), f"api:listen {req.route}")
+
+
+@app.post("/api/generate/text")
+async def generate_sound(req: SoundRequest, wait: bool = True):
+    if _runtime is None:
+        return _not_ready()
+    return _respond(await asyncio.to_thread(_runtime.generate, **req.model_dump(), require_layer=True, wait=wait))
 
 
 @app.post("/api/generate")
@@ -428,15 +451,20 @@ async def generate_from_layer(req: GenerateRequest):
     return await asyncio.to_thread(_runtime.generate_from, **req.model_dump())
 
 
+@app.get("/api/stable-audio/modes")
+async def stable_audio_modes():
+    return _runtime.stable_audio_modes() if _runtime else _not_ready()
+
+
 @app.post("/api/stable-audio/render")
-async def stable_audio_render(req: StableAudioRenderRequest):
+async def stable_audio_render(req: StableAudioRenderRequest, wait: bool = True):
     """render Stable Audio 3 local/API modes from the dashboard."""
     if _runtime is None:
         return _not_ready()
     try:
         # the dashboard has no library browser: refuse up front rather
         # than render a clip the user would never see
-        payload = await asyncio.to_thread(_runtime.stable_audio_render, req, require_layer=True)
+        payload = await asyncio.to_thread(_runtime.stable_audio_render, req, require_layer=True, wait=wait)
     except ValueError:
         logger.warning("invalid Stable Audio dashboard request", exc_info=True)
         return JSONResponse(
@@ -479,9 +507,13 @@ async def upload_layer(request: Request, target: int = 1, filename: str = "uploa
             {"status": "error", "error": "file_too_large", "message": "audio upload is larger than 100 MB"},
             status_code=413,
         )
+    runtime = _runtime
+    expected = await asyncio.to_thread(runtime.upload_target, target)
     data = await request.body()
     try:
-        return await asyncio.to_thread(_runtime.upload_layer, target=target, filename=filename, data=data)
+        payload = await asyncio.to_thread(runtime.upload_layer, target=target, filename=filename,
+                                          data=data, expected=expected)
+        return _respond(payload)
     except ValueError:
         logger.warning("dashboard audio upload could not be decoded", exc_info=True)
         return JSONResponse(
@@ -598,20 +630,25 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
         return
     kind = msg.get("type")
     if kind == "command" and msg.get("text"):
-        result = await asyncio.to_thread(runtime.command, str(msg["text"]))
+        result = await asyncio.to_thread(
+            runtime.command, str(msg["text"]), str(msg.get("provider", "")), str(msg.get("model", "auto")),
+        )
         await ws.send_text(json.dumps({"type": "command_result", **result}))
     elif kind == "listen":
-        action = ListenAction(target=msg.get("target", "selected"), route=msg.get("route", "hybrid"))
+        action = ListenAction(
+            target=msg.get("target", "selected"), route=msg.get("route", "hybrid"), provider=str(msg.get("provider", "")),
+        )
         message = await asyncio.to_thread(runtime.route, action, "ws:listen")
-        await ws.send_text(json.dumps({"type": "listen_result", "message": message}))
+        await ws.send_text(json.dumps({"type": "listen_result", **message.payload()}))
     elif kind == "generate":
         result = await asyncio.to_thread(
             runtime.generate_from,
             target=msg.get("target", "selected"),
             route=msg.get("route", "hybrid"),
             engine=msg.get("engine", "auto"),
+            provider=str(msg.get("provider", "")),
         )
-        await ws.send_text(json.dumps({"type": "generate_result", "message": result["message"]}))
+        await ws.send_text(json.dumps({"type": "generate_result", **result}))
     elif kind == "set_input_mode" and msg.get("mode") in ("prompt", "audio"):
         runtime.set_input_mode(msg["mode"])
     elif kind == "fader" and msg.get("param") in ("volume", "pan"):
@@ -620,7 +657,7 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
         if not isinstance(target, int) or isinstance(target, bool):
             return
         setter = runtime.set_volume if msg["param"] == "volume" else runtime.set_pan
-        setter(target, msg.get("value"))
+        setter(target, msg.get("value"), gesture=msg.get("gesture"))
 
 
 @app.websocket("/ws")
@@ -637,14 +674,14 @@ async def websocket_endpoint(ws: WebSocket):
             await ws.close(code=4001, reason="unauthorized")
             return
     await ws.accept()
-    _connections.append(ws)
-
+    gate = FrameGate(meters=ws.query_params.get("meters") == "1")
     try:
-        first = json.dumps(_get_state_snapshot())
-        _state_gates.setdefault(ws, FrameGate()).should_send(first)
-        await ws.send_text(first)
-    except Exception:  # the client went away before the first frame; the loop below cleans up
-        logger.debug("first dashboard frame not sent", exc_info=True)
+        first = gate.select(FrameBatch(await asyncio.to_thread(_get_state_snapshot)))
+        await asyncio.wait_for(ws.send_text(first), timeout=2)
+    except (RuntimeError, WebSocketDisconnect, asyncio.TimeoutError):
+        return
+    _state_gates[ws] = gate
+    _connections.append(ws)
 
     try:
         while True:
@@ -678,8 +715,7 @@ class RecordRequest(BaseModel):
 async def start_recording(req: RecordRequest):
     """start recording from the input into a layer.
 
-    when the take ends and auto-listen is on, ORAM listens to it, compiles a
-    prompt and generates a new layer from it.
+    Timed completion can trigger local Auto Listen. Manual Stop never does.
     """
     if _runtime is None:
         return _not_ready()
@@ -690,15 +726,23 @@ async def start_recording(req: RecordRequest):
 async def stop_recording():
     if _runtime is None:
         return _not_ready()
-    return _runtime.record_stop()
+    return await asyncio.to_thread(_runtime.record_stop)
 
 
-@app.post("/api/kill")
-async def kill_all():
-    """Nuke/reset all audio and return the dashboard to startup audio state."""
+@app.post("/api/silence")
+async def silence():
     if _runtime is None:
         return _not_ready()
-    return await asyncio.to_thread(_runtime.reset)
+    return await asyncio.to_thread(_runtime.command, "kill audio")
+
+
+@app.post("/api/kill", deprecated=True)
+@app.post("/api/reset")
+async def reset_session():
+    """Reset the session. The old kill path remains for existing clients."""
+    if _runtime is None:
+        return _not_ready()
+    return _respond(await asyncio.to_thread(_runtime.reset))
 
 
 @app.post("/api/auto-listen")
@@ -721,7 +765,7 @@ async def master_record(req: MasterRecordRequest):
     """start/stop recording the master output."""
     if _runtime is None:
         return _not_ready()
-    return _respond(_runtime.master_record(req.action))
+    return _respond(await asyncio.to_thread(_runtime.master_record, req.action))
 
 
 @app.post("/api/export-master")

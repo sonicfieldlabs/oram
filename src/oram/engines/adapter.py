@@ -8,7 +8,9 @@ OramEngineAdapter: the protocol every engine adapter must satisfy.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from threading import Event
 from typing import Protocol
 
 import numpy as np
@@ -83,6 +85,9 @@ class GenerationRequest:
     negative_prompt: str | None = None
     guidance_scale: float | None = None
     source_audio_path: str | None = None
+    before_dispatch: Callable[[str, str], None] | None = None
+    cancel_event: Event | None = None
+    on_progress: Callable[[str, str], None] | None = None
 
     def to_adapter_params(self) -> dict:
         """flatten provider-specific fields into a params dict for adapters."""

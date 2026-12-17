@@ -23,9 +23,9 @@ def sanitize_signal(buffer: np.ndarray, peak: float = 0.98) -> np.ndarray:
     return arr
 
 
-def coerce_audio_buffer(buffer: np.ndarray) -> np.ndarray:
+def coerce_audio_buffer(buffer: np.ndarray, *, peak: float = 0.98) -> np.ndarray:
     """Normalize a buffer to finite contiguous stereo float32 audio."""
-    arr = sanitize_signal(buffer)
+    arr = sanitize_signal(buffer, peak=peak)
 
     if arr.ndim == 1:
         arr = np.column_stack([arr, arr])
@@ -39,7 +39,7 @@ def coerce_audio_buffer(buffer: np.ndarray) -> np.ndarray:
     else:
         raise ValueError("audio buffer must be 1D or 2D")
 
-    return sanitize_signal(arr)
+    return np.ascontiguousarray(arr)
 
 
 def smoothstep(length: int) -> np.ndarray:
@@ -70,6 +70,12 @@ def join_loop_seam(
         return arr
     blend = min(max(2, int(sample_rate * blend_ms / 1000.0)), length // 2)
     jump = arr[0] - arr[-1]  # per channel
+    # Adjacent samples of a perfectly periodic bright tone need not
+    # agree. Only correct channels with an exceptional boundary slope.
+    edge = min(256, length // 2)
+    neighbours = np.vstack((np.diff(arr[:edge], axis=0), np.diff(arr[-edge:], axis=0)))
+    slopes = np.percentile(np.abs(neighbours), 95, axis=0)
+    jump = np.where(np.abs(jump) > 1.25 * slopes, jump, 0.0)
     if not np.any(np.abs(jump) > 1e-6):
         return arr
     ramp = smoothstep(blend)[:, np.newaxis]

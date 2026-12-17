@@ -67,16 +67,17 @@ On the first local generation, ORAM starts its Stable Audio server
 command for each request and stops when ORAM exits. Prompts, source audio and
 results stay on the machine.
 
-To use a Stable Audio service you run yourself, set
-`ORAM_STABLE_AUDIO_SERVICE_URL` (loopback, or a host listed in
-`ORAM_NETWORK_ALLOWLIST`).
+For a separately managed service, set `ORAM_STABLE_AUDIO_SERVICE_URL` to
+a loopback URL. Local requests stay on the machine even when other hosts
+appear on the network allowlist. For audio edits the service must be able to
+read ORAM's temporary audio files. The built-in launcher configures this.
 
 ## Settings
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ORAM_STABLE_AUDIO_LOCAL_MODEL` | `medium-mlx` | `medium-mlx`, `sm-sfx` or `sm-music` |
-| `ORAM_STABLE_AUDIO_DECODER` | `same-s` | audio decoder |
+| `ORAM_STABLE_AUDIO_DECODER` | `same-s` | built-in MLX startup default. Medium uses `same-l` when this is `same-s`. The service setting `GERMINATOR_MLX_DECODER` takes priority |
 | `ORAM_SA3_PROVIDER` | `stable_audio_mlx` | `stable_audio_mlx`, `stable_audio_python`, or `mock` for test tones |
 | `GERMINATOR_MLX_REPO_DIR` | see above | where the stable-audio-3 checkout is |
 | `ORAM_STABLE_AUDIO_SERVICE_URL` | built-in server | an external Stable Audio service |

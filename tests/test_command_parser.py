@@ -497,3 +497,11 @@ class TestNewSessionCommands:
         result = parser.parse("louder")
         assert isinstance(result, SetVolumeAction)
         assert result.delta is not None and result.delta > 0
+
+
+def test_shared_transport_contract():
+    import json
+    from pathlib import Path
+
+    for case in json.loads(Path("tests/fixtures/transport.json").read_text()):
+        assert parser.parse(case["text"]).action == case["action"], case

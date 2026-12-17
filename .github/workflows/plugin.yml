@@ -10,12 +10,14 @@ on:
     - main
     paths:
     - plugins/oram-plugin/**
+    - tests/fixtures/transport.json
     - .github/workflows/plugin.yml
   push:
     branches:
     - main
     paths:
     - plugins/oram-plugin/**
+    - tests/fixtures/transport.json
     - .github/workflows/plugin.yml
   workflow_dispatch:
 

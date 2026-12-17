@@ -45,7 +45,7 @@ def pitch_shift(
     """
     semitones = max(-12.0, min(12.0, semitones))
 
-    if semitones == 0.0:
+    if semitones == 0.0 or not len(buffer):
         return buffer.copy()
 
     # ratio: higher pitch = shorter buffer after resampling
@@ -59,7 +59,8 @@ def pitch_shift(
     original_length = buffer.shape[0]
     # stretch by the pitch ratio, then resample back to the original length:
     # net effect is a transposition at constant duration.
-    stretched = time_stretch(buffer, ratio, sample_rate=sample_rate)
+    up, down = _ratio_factors(ratio)
+    stretched = time_stretch(buffer, down / up, sample_rate=sample_rate)
     shifted = _resample_by_ratio(stretched, ratio)
 
     if shifted.shape[0] > original_length:

@@ -1,8 +1,7 @@
 # Stability AI Provider
 
-ORAM can use Stability AI Stable Audio for text-to-music, text-to-sound,
-audio-to-audio, inpaint, continuation, and LoRA-conditioned material generation
-through the local engine registry.
+ORAM supports Stable Audio 3 through the Stability API and local services.
+The Python backend also supports one LoRA checkpoint per render.
 
 ## Configure In The macOS App
 
@@ -40,34 +39,22 @@ stability-stable-audio-25
 
 ## Stable Audio 3 Modes
 
-ORAM exposes these SA3-oriented daemon modes:
+Read `GET /stable-audio/modes` for backend defaults, model choices, ranges
+and variation limits. Use `POST /stable-audio/render?wait=false` to render
+into the daemon session or `POST /plugin/stable-audio/render?wait=false`
+for library-only output. See [job lookup and cancellation](../audit/PHASE4.md).
 
-```text
-ORAM Generate     -> prompt to clip
-ORAM Morph        -> source layer plus prompt with noise_depth
-ORAM Continue     -> extend source layer; selected loop region can guide range
-ORAM Inpaint      -> replace selected range or layer loop region
-ORAM LoRA Mixer   -> prompt generation with LoRA A/B stack metadata
-ORAM Latent       -> local sidecar mode for SAME latent workflows
-```
+| Mode | Input and limits |
+|---|---|
+| Generate | Prompt, up to 16 clips |
+| Morph | Source audio, prompt and noise depth, one clip |
+| Continue | Source audio and requested duration, one clip |
+| Inpaint | Source audio and explicit ranges, layer markers or loop, one clip |
+| LoRA Mixer | Python text generation with one checkpoint and strength |
 
-Apps and external clients can inspect modes with:
-
-```text
-GET /stable-audio/modes
-```
-
-Render through ORAM-owned daemon layers:
-
-```text
-POST /stable-audio/render
-```
-
-Render for DAW, Max, or standalone clients that own their own audio state:
-
-```text
-POST /plugin/stable-audio/render
-```
+Use `decoder=auto`. The service selects the decoder. Only Python accepts
+`chunked_decode`. Interval automation, multiple LoRAs and latent mode are
+unavailable. The mock backend produces test tones or silence.
 
 ## Developer Fallback
 
@@ -83,27 +70,19 @@ Keychain is preferred for packaged app usage.
 
 ## Local Stable Audio 3 Service
 
-For Apple Silicon MLX or a local Python/CUDA sidecar, point ORAM at the local
-service. ORAM defaults to the GERM-compatible local server URL when loaded
-from the environment:
+ORAM can launch the built-in service or use a loopback service. Example
+settings for a separately managed MLX service follow.
 
 ```bash
 ORAM_STABLE_AUDIO_SERVICE_URL=http://127.0.0.1:8765
 ORAM_STABLE_AUDIO_LOCAL_PROVIDER=stable_audio_mlx
 ORAM_STABLE_AUDIO_LOCAL_MODEL=medium-mlx
-ORAM_STABLE_AUDIO_DECODER=same-s
 ```
 
-ORAM sends a JSON payload to `/render` first. If that route is not available, it
-uses GERM mode routes:
-
-```text
-generate     -> /generate
-morph        -> /audio-to-audio
-inpaint      -> /inpaint
-continue     -> /continue
-lora_mixer   -> /generate with LoRA metadata
-```
+ORAM posts once to `/jobs/submit`, then polls `/jobs/{id}`. Only an HTTP
+404 or 405 on submission enables the older synchronous mode route
+(`/generate`, `/audio-to-audio`, `/inpaint` or `/continue`). A timeout never
+triggers a second submission.
 
 Responses may be raw audio, base64 audio, a local `audio_path`, a JSON object
 containing an audio URL, or a GERM `audio_files` result served through
@@ -112,7 +91,7 @@ or realtime audio callbacks.
 
 ## Privacy
 
-Stability AI receives the prompt and generation parameters needed for Stable
-Audio when the Stability API engine is selected. Local service requests stay on
-the configured service URL. ORAM does not send the key to Sonic Field Labs or
+Stability AI receives prompts, parameters and any source audio needed by
+the selected API mode. Auto routing can select a configured cloud provider.
+Local generation uses loopback only. ORAM does not send the key to
 any ORAM-operated server.

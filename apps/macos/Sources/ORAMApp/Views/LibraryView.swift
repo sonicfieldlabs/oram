@@ -22,6 +22,20 @@ struct LibraryView: View {
                         }
                     }
 
+                HStack {
+                    Button("Check index") { Task { await store.checkLibrary() } }
+                    Button("Show Trash") {
+                        if let root = store.state?.libraryDir {
+                            let trash = URL(fileURLWithPath: root).appendingPathComponent("Trash")
+                            NSWorkspace.shared.open(FileManager.default.fileExists(atPath: trash.path)
+                                ? trash : trash.deletingLastPathComponent())
+                        }
+                    }
+                    Spacer()
+                }.padding(.horizontal, 8)
+                if !store.libraryNotice.isEmpty {
+                    ScrollView { Text(store.libraryNotice).textSelection(.enabled) }.frame(maxHeight: 70)
+                }
                 List(selection: $store.selectedSoundID) {
                     ForEach(store.sounds) { sound in
                         row(for: sound)
@@ -34,6 +48,7 @@ struct LibraryView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderless)
+                        .disabled(store.loadingLibrary)
                         .onAppear {
                             Task { await store.loadMoreSounds() }
                         }
@@ -103,7 +118,7 @@ struct LibraryView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { sound in
-            Text("“\(sound.prompt)” and its audio file are removed from the ORAM Library. This cannot be undone.")
+            Text("“\(sound.prompt)” moves to Library Trash. Move its Sounds folder contents back and choose Check index to restore.")
         }
         .onAppear {
             search = store.soundsQuery

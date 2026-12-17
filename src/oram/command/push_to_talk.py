@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from oram.audio.engine import AudioEngine
+
 
 class PushToTalk:
     """manages push-to-talk command capture.
@@ -14,27 +16,20 @@ class PushToTalk:
 
     def __init__(self, max_duration: float = 10.0):
         self._max_duration = max_duration
-        self._active = False
+        self._engine: AudioEngine | None = None
 
     @property
     def is_active(self) -> bool:
-        return self._active
+        # Silence or a shutdown may have stopped the command from another client.
+        return self._engine is not None and self._engine.is_command_capturing
 
-    def toggle(self, engine) -> np.ndarray | None:
-        """toggle push-to-talk state.
-
-        if starting: returns None, begins capture.
-        if stopping: returns the captured audio buffer.
-        """
-        if not self._active:
-            # start capturing
+    def toggle(self, engine: AudioEngine) -> np.ndarray | None:
+        """Start a command or consume its captured frames on release."""
+        if not self.is_active:
             engine.start_command_capture(max_duration_seconds=self._max_duration)
-            self._active = True
+            self._engine = engine
             return None
-        else:
-            # stop and return captured audio
-            self._active = False
-            buffer = engine.stop_command_capture()
-            if buffer.shape[0] == 0:
-                return None
-            return buffer
+
+        buffer = engine.stop_command_capture()
+        self._engine = None
+        return buffer if len(buffer) else None

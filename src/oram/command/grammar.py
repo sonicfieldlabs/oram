@@ -9,6 +9,7 @@ implements the deterministic command parser:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -33,6 +34,7 @@ from oram.command.schemas import (
     RedoAction,
     RegenerateAction,
     RemoveEffectAction,
+    RetriggerAction,
     SaveSessionAction,
     SelectLayerAction,
     SetModeAction,
@@ -74,6 +76,36 @@ def normalize(text: str) -> str:
     return text
 
 
+def _seconds(text: str) -> float | None:
+    """Read the complete token before the unit, including spoken decimals."""
+    unit = re.search(r"\bseconds?\b", text)
+    if unit is None:
+        return None
+    prefix = text[:unit.start()].split()
+    if not prefix:
+        return None
+    if "point" in prefix:
+        index = prefix.index("point")
+        numbers = {**WORD_NUMBERS, "zero": 0}
+        digits = [str(numbers.get(word, word)) for word in prefix[index + 1:]]
+        if not index or not digits or not all(re.fullmatch(r"\d", digit) for digit in digits):
+            return None
+        whole = prefix[index - 1]
+        token = str(numbers.get(whole, whole)) + "." + "".join(digits)
+        prefix = prefix[:index - 1]
+    else:
+        token = prefix.pop()
+    # A layer reference can immediately precede a duration ("layer two eight seconds").
+    if len(prefix) > 1 and prefix[-2] == "layer":
+        prefix = prefix[:-2]
+    if prefix and (prefix[-1] in ("minus", "negative") or _number_from_token(prefix[-1]) is not None):
+        return None
+    if token not in WORD_NUMBERS and not re.fullmatch(r"\d+(?:\.\d+)?|\.\d+", token):
+        return None
+    value = _number_from_token(token)
+    return value if value is not None and math.isfinite(value) else None
+
+
 def extract_entities(text: str) -> ExtractedEntities:
     """extract layer references, durations, and semitones from normalized text."""
     entities = ExtractedEntities(raw=text)
@@ -87,14 +119,7 @@ def extract_entities(text: str) -> ExtractedEntities:
         elif val in WORD_NUMBERS and float(WORD_NUMBERS[val]).is_integer():
             entities.layer = int(WORD_NUMBERS[val])
 
-    # extract duration in seconds
-    dur_match = re.search(r"(\w+)\s+seconds?", text)
-    if dur_match:
-        val = dur_match.group(1)
-        if val.isdigit():
-            entities.duration_seconds = float(val)
-        elif val in WORD_NUMBERS:
-            entities.duration_seconds = float(WORD_NUMBERS[val])
+    entities.duration_seconds = _seconds(text)
 
     # extract bars
     bar_match = re.search(r"(\w+)\s+bars?", text)
@@ -153,11 +178,20 @@ def _number_from_token(token: str) -> float | None:
 
 def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match transport commands."""
-    if re.match(r"stop\s+record", text) or re.match(r"stop(\s+(it|that|the\s+take))?$", text):
+    text = text.rstrip(".")
+    if re.fullmatch(r"retrigger(?: layer (?:[1-4]|one|two|three|four))?", text):
+        return RetriggerAction(target=_target(entities))
+
+    if re.match(r"stop\s+record", text) or re.match(r"stop(\s+(it|that|the\s+take|overdub))?$", text):
         return StopRecordingAction()
 
-    if re.match(r"(kill|silence|stop\s+all)(?:\s+(?:audio|sound|sounds))?$", text):
+    if re.match(r"(kill|silence|stop\s+all)(?:\s+(?:audio|sound|sounds|all))?$", text):
         return KillAudioAction()
+
+    if re.match(r"(record|rec|overdub)\b", text) and re.search(r"seconds?\b", text):
+        if (not entities.duration_seconds or entities.duration_seconds <= 0
+                or len(re.findall(r"\bseconds?\b", text)) != 1 or entities.bars is not None):
+            return UnknownAction(reason="invalid duration", raw_text=text)
 
     if re.match(r"(record|rec)\b", text):
         return RecordAction(
@@ -688,6 +722,12 @@ def match_rules(text: str) -> OramAction:
 
     returns the first matching action, or UnknownAction if nothing matches.
     """
+    if re.match(r"\s*(record|rec|overdub)\b", text, re.I):
+        # Expand explicit seconds units before normalization can join digits.
+        if re.search(r"\d[^\w.\s-]+\d", text):
+            return UnknownAction(reason="invalid duration", raw_text=text)
+        text = re.sub(r"(?<=\d)\s*(?:s|secs?|seconds?)\b", " seconds", text, flags=re.I)
+        text = re.sub(r"\bsecs?\b", "seconds", text, flags=re.I)
     normalized = normalize(text)
     entities = extract_entities(normalized)
 

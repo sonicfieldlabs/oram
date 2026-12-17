@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 from rich.console import Console
 from rich.live import Live
 
 from oram import __version__
 from oram.command.keyboard import key_to_action
+from oram.command.parser import CommandParser
 from oram.command.push_to_talk import PushToTalk
 from oram.command.schemas import (
     ForkLayerAction,
@@ -117,7 +119,7 @@ def run(config: OramConfig) -> None:
         style="oram.status",
     )
     console.print(
-        "          l=listen  g=generate  f=fork  k=kill  tab=mode  s=save  e=export  q=quit",
+        "          l=listen  g=generate  f=fork  k=silence  tab=mode  s=save  e=export  q=quit",
         style="oram.status",
     )
     console.print(
@@ -140,40 +142,118 @@ def run(config: OramConfig) -> None:
         console.print("\noram stopped.", style="oram.title")
 
 
+class TerminalCommands:
+    """One outstanding slow operation, with transport always handled inline."""
+
+    def __init__(self, runtime, log, show_command=None):
+        self.runtime = runtime
+        self.log = log
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oram-command")
+        self.pending = None
+        self.parser = CommandParser()
+        self.speech = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oram-speech")
+        self.transcription = None
+        self.show_command = show_command
+        self.transport_revision = 0
+
+    def ticket(self):
+        return (self.runtime.router.audio_kill_epoch, self.transport_revision, self.runtime.engine)
+
+    def transcribe(self, stt, audio, sample_rate):
+        if self.transcription:
+            self.log("speech command already pending")
+            return
+        ticket = self.ticket()
+
+        def interpret():
+            text = stt.transcribe(audio, sample_rate)
+            if not text or self.ticket() != ticket:
+                return "", None
+            return text, self.runtime.agent.process_command(text)
+
+        self.transcription = self.speech.submit(interpret), ticket
+
+    def typed(self, text):
+        if text.lower() == "jobs":
+            jobs = self.runtime.router.jobs.summary()["jobs"]
+            for job in jobs:
+                self.log(f"{job['job_id']} · {job['state']} · {job['message']}")
+            if not jobs:
+                self.log("no recent jobs")
+            return
+        if text.lower().startswith("cancel job "):
+            job = self.runtime.router.jobs.cancel(text.split(maxsplit=2)[-1])
+            self.log(job["message"] if job else "unknown job")
+            return
+        action = self.parser.parse(text)
+        if action.action == "unknown":
+            self.submit(self.runtime.agent.process_command, text)
+        else:
+            self.route(action, text)
+
+    def route(self, action, raw_text):
+        if action.action in {"stop_recording", "kill_audio", "record", "overdub"}:
+            self.transport_revision += 1
+        if action.action in {"save_session", "open_session", "export_mix", "analyze_mix"}:
+            self.submit(lambda text: self.runtime.route(action, raw_text=text), raw_text)
+        else:
+            self.runtime.route(action, raw_text=raw_text)
+
+    def submit(self, operation, text):
+        if self.pending:
+            self.log("busy: another command is pending")
+            return
+        ticket = self.ticket()
+        self.pending = self.worker.submit(operation, text), ticket, text
+
+    def poll(self):
+        if self.transcription and self.transcription[0].done():
+            future, ticket = self.transcription
+            self.transcription = None
+            try:
+                text, action = future.result()
+                if action and self.ticket() == ticket:
+                    if self.show_command:
+                        self.show_command(text)
+                    self.route(action, text)
+            except Exception as exc:
+                self.log(f"speech command failed: {exc}")
+        if not self.pending or not self.pending[0].done():
+            return
+        future, ticket, text = self.pending
+        self.pending = None
+        try:
+            result = future.result()
+            if hasattr(result, "action") and self.ticket() == ticket:
+                self.route(result, text)
+        except Exception as exc:
+            self.log(f"command failed: {exc}")
+
+    def close(self):
+        self.transport_revision += 1
+        self.worker.shutdown(wait=False, cancel_futures=True)
+        self.speech.shutdown(wait=False, cancel_futures=True)
+
+
 def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
     """main input loop — reads keys and routes actions through the runtime."""
     import select
     import termios
     import tty
-    from concurrent.futures import ThreadPoolExecutor
 
     router = runtime.router
     session = runtime.session
-    agent = runtime.agent
+    commands = TerminalCommands(runtime, tui.add_log, tui.set_current_cmd)
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
-    worker = ThreadPoolExecutor(max_workers=1)
-    pending = None
-    speech_epoch = 0
-
-    def interpret(audio):
-        text = stt.transcribe(audio, config.sample_rate)
-        return (text, agent.process_command(text)) if text else ("", None)
 
     try:
         tty.setcbreak(fd)
 
         while not router.quit_requested:
-            if pending and pending.done():
-                try:
-                    text, action = pending.result()
-                    if action and router.is_audio_epoch_current(speech_epoch):
-                        tui.set_current_cmd(text)
-                        runtime.route(action, raw_text=text)
-                except Exception as exc:
-                    tui.add_log(f"speech command failed: {exc}")
-                pending = None
+            commands.poll()
+            tui.set_ptt(ptt.is_active)
             # update TUI
             live.update(tui.render())
 
@@ -186,33 +266,27 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
                         # direct audio recording
                         action = key_to_action("r", is_recording=runtime.engine.is_recording)
                         if action is not None:
-                            runtime.route(action, raw_text="key:space")
+                            commands.route(action, raw_text="key:space")
                     else:
                         # push-to-talk prompt toggle
-                        was_active = ptt.is_active
                         try:
-                            result = ptt.toggle(runtime.engine)
+                            with runtime.mutate_lock:
+                                was_active = ptt.is_active
+                                result = ptt.toggle(runtime.engine)
+                                session.listening = ptt.is_active
                         except RuntimeError as e:
                             tui.set_ptt(False)
                             session.listening = False
                             tui.add_log(str(e))
                             continue
                         if was_active:
-                            tui.set_ptt(False)
-                            session.listening = False
                             if result is None:
                                 tui.add_log("no command audio captured")
                             elif stt is not None:
-                                if pending is None:
-                                    speech_epoch = router.audio_kill_epoch
-                                    pending = worker.submit(interpret, result)
-                                else:
-                                    tui.add_log("speech command already pending")
+                                commands.transcribe(stt, result, runtime.session.sample_rate)
                             else:
                                 tui.add_log("stt unavailable: use keyboard commands")
                         else:
-                            tui.set_ptt(True)
-                            session.listening = True
                             tui.add_log("listening...")
 
                 elif key == "/":
@@ -229,20 +303,19 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
                         live.start()
                     if text:
                         tui.set_current_cmd(text)
-                        action = agent.process_command(text)
-                        runtime.route(action, raw_text=text)
+                        commands.typed(text)
 
                 elif key == "l":
                     # v2: listen to selected layer
                     route = config.default_listening_route
-                    runtime.route(
+                    commands.route(
                         ListenAction(route=route),
                         raw_text=f"key:l (listen {route})",
                     )
 
                 elif key == "g":
                     # v2: generate from selected layer
-                    runtime.route(
+                    commands.route(
                         GenerateFromAction(
                             route=config.default_listening_route,
                             engine=config.default_engine,
@@ -252,7 +325,7 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
 
                 elif key == "f":
                     # v2: fork selected layer
-                    runtime.route(ForkLayerAction(), raw_text="key:f (fork)")
+                    commands.route(ForkLayerAction(), raw_text="key:f (fork)")
 
                 elif key == "d":
                     # v2: cycle layer mode (recorder → looper → sampler)
@@ -260,19 +333,20 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
                     modes = ["recorder", "looper", "sampler"]
                     current = layer.layer_mode.value
                     next_mode = modes[(modes.index(current) + 1) % len(modes)]
-                    runtime.route(
+                    commands.route(
                         SetLayerModeAction(mode=next_mode),
                         raw_text=f"key:d (mode → {next_mode})",
                     )
 
                 elif key == "i":
+                    commands.transport_revision += 1
                     runtime.set_input_mode("audio" if session.input_mode == "prompt" else "prompt")
 
                 elif key == "\t":
                     modes = list(type(session.mode))
                     mode_index = modes.index(session.mode)
                     next_mode = modes[(mode_index + 1) % len(modes)]
-                    runtime.route(SetModeAction(mode=next_mode.value), raw_text="key:tab")
+                    commands.route(SetModeAction(mode=next_mode.value), raw_text="key:tab")
 
                 elif key == "\x03":  # ctrl+c
                     break
@@ -287,8 +361,8 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
                 else:
                     action = key_to_action(key, is_recording=runtime.engine.is_recording)
                     if action is not None:
-                        runtime.route(action, raw_text=f"key:{key}")
+                        commands.route(action, raw_text=f"key:{key}")
 
     finally:
-        worker.shutdown(wait=False, cancel_futures=True)
+        commands.close()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

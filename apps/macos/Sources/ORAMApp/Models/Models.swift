@@ -50,7 +50,49 @@ struct Health: Decodable {
     }
 }
 
+struct MasterWriterState: Decodable {
+    let finishing: Bool?
+    let path: String?
+    let error: String
+    let droppedFrames: Int
+    let partialPath: String
+
+    enum CodingKeys: String, CodingKey {
+        case finishing, path, error
+        case droppedFrames = "dropped_frames"
+        case partialPath = "partial_path"
+    }
+}
+
+struct GenerationJob: Decodable, Identifiable {
+    let id: String
+    let state: String
+    let message: String
+    let terminal: Bool
+    let detached: Bool?
+    let source: Int?
+    let target: Int?
+    let providerState: String
+
+    enum CodingKeys: String, CodingKey {
+        case id = "job_id", state, message, terminal, source, target, detached
+        case providerState = "provider_state"
+    }
+}
+
+struct LogEvent: Decodable, Identifiable {
+    let id: String
+    let message: String
+    let time: Double?
+}
+
 struct EngineState: Decodable {
+    var logEvents: [LogEvent]? = nil
+    var recordingSeconds: Double? = nil
+    var recordingFinishing: Bool? = nil
+    var inputAvailable: Bool? = nil
+    let jobs: [GenerationJob]?
+    let generationRevision: Int?
     let version: String
     let mode: String
     let scene: String
@@ -63,6 +105,22 @@ struct EngineState: Decodable {
     let recording: Bool
     let masterRecording: Bool?
     let masterRecordingSeconds: Double?
+    let masterWriter: MasterWriterState?
+    let captureError: String?
+
+    var captureWarning: String? {
+        if let writer = masterWriter {
+            if !writer.error.isEmpty {
+                return writer.partialPath.isEmpty ? writer.error : writer.error + " · " + writer.partialPath
+            }
+            if writer.finishing == true { return "saving master recording…" }
+            if writer.droppedFrames > 0 {
+                return String(writer.droppedFrames) + " missing master frames"
+            }
+        }
+        return captureError?.isEmpty == false ? captureError : nil
+    }
+
     let inputLevel: Double?
     let outputLevel: Double?
     let inputMode: String?
@@ -79,7 +137,8 @@ struct EngineState: Decodable {
     enum CodingKeys: String, CodingKey {
         case version
         case mode
-        case scene
+        case scene, jobs
+        case generationRevision = "generation_revision"
         case sampleRate = "sample_rate"
         case blockSize = "block_size"
         case sessionDir = "session_dir"
@@ -87,8 +146,14 @@ struct EngineState: Decodable {
         case selectedLayer = "selected_layer"
         case audioRunning = "audio_running"
         case recording
+        case recordingSeconds = "recording_seconds"
+        case recordingFinishing = "recording_finishing"
+        case inputAvailable = "input_available"
+        case logEvents = "log_events"
         case masterRecording = "master_recording"
         case masterRecordingSeconds = "master_recording_seconds"
+        case masterWriter = "master_writer"
+        case captureError = "capture_error"
         case inputLevel = "input_level"
         case outputLevel = "output_level"
         case inputMode = "input_mode"
@@ -119,6 +184,8 @@ struct LayerInpaintRegion: Decodable, Equatable {
 }
 
 struct LayerState: Decodable, Identifiable {
+    var oneShot: Bool? = nil
+    var playbackEnded: Bool? = nil
     let id: String
     let slot: Int
     let name: String
@@ -161,6 +228,8 @@ struct LayerState: Decodable, Identifiable {
         case state
         case sourceType = "source_type"
         case layerMode = "layer_mode"
+        case oneShot = "one_shot"
+        case playbackEnded = "playback_ended"
         case duration
         case muted
         case solo
@@ -375,7 +444,14 @@ struct SoundRecord: Decodable, Identifiable {
     }
 }
 
+struct LibraryCheck: Decodable {
+    let restored: [String]
+    let issues: [String]
+    let trash: String
+}
+
 struct SoundsResponse: Decodable {
+    let cursor: Bool?
     let sounds: [SoundRecord]
     /// matching sounds in the whole library (older daemons omit it)
     let total: Int?
@@ -445,7 +521,7 @@ struct StableAudioRenderPayload: Encodable {
     let localProvider: String
     let localModel: String
     let serviceURL: String
-    let chunkedDecode: Bool
+    let chunkedDecode: Bool?
     let sourceLayer: Int?
     let targetLayer: String?
     let assignLayer: Bool

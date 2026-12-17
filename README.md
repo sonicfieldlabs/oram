@@ -202,12 +202,16 @@ engines are used only when asked for by name. Engines:
 | `stable-audio-25` | Stable Audio 2.5 via fal | `FAL_KEY` |
 | `elevenlabs-sfx`, `elevenlabs-music`, `elevenlabs-tts`, … | ElevenLabs | `ELEVENLABS_API_KEY` |
 
-`auto` picks among the available engines by intent. An engine you name is
-never replaced by another one: if it is unavailable the request fails.
+API / auto can send prompts and source audio to a configured cloud provider.
+Local keeps generation on the configured local service. Auto Listen uses Local
+when a timed take ends, even in API mode. Manual Stop simply finishes the take.
+If an explicit engine is unavailable or conflicts with the selected provider,
+the request fails without switching providers.
 
-Prompt types: `generate [prompt]`, `generate bed [prompt]` and
-`generate texture [prompt]` (looping texture), `generate hit [prompt]` (a short
-one-shot), `regenerate`.
+Use `generate [prompt]`, `generate bed [prompt]` or `generate texture [prompt]`
+for looping sound. In the Mac app and dashboard, `generate hit metal clang`
+plays once. Choose **Retrigger** or type `retrigger layer 2` to hear it again.
+Setting a loop region makes the hit repeat. Use `regenerate` for a new variation.
 
 ### Session Archive (Trace of a State)
 
@@ -227,8 +231,11 @@ session_name/
 └── waveform.txt          # ASCII waveform visualization
 ```
 
-Generated sounds themselves live in the ORAM Library, not in the session
-folder. `open session NAME` loads an archive back into the layers.
+The archive includes a stem for each nonempty layer, including generated
+audio. The ORAM Library holds separate copies of generated sounds.
+`open session NAME` restores the layers. The next Save creates a new folder
+and preserves the original. See the [session format](session_format.md)
+for migration and recovery details.
 
 ## Command Grammar
 
@@ -241,7 +248,8 @@ to validated operations.
 ```text
 record [layer N]          # capture into layer (also: record for 4 seconds / 2 bars)
 overdub [layer N]         # layer new audio over existing
-stop                      # stop recording
+stop / stop overdub       # finish the current take without generating
+retrigger [layer N]       # restart playback, keeping mute unchanged
 kill / silence            # hard-silence all audio
 select layer N
 fork [layer N]            # copy a layer into an empty slot
@@ -312,6 +320,26 @@ quit
 
 Provider keys are managed from the shell (`oram credentials …`) or the app,
 not by command.
+
+## Generation jobs
+
+Commands, the dashboard, the Mac app and the plug-in use the same generation
+limits within a runtime. A queued message reserves a destination when one is
+needed. The completion message names the actual layer or confirms a library
+save. Reset, Silence and session recall prevent an old render from playing in
+the new session. Completed audio can still arrive in the library.
+
+The dashboard and Mac job controls can cancel a render. In the terminal use
+`/jobs` and `/cancel job <id>` from keyboard mode. In the plug-in, **Cancel
+placement** leaves the daemon free to save to the library. Cancellation
+cannot guarantee that a running provider stops or reverses a charge.
+
+For asynchronous HTTP generation use `POST /generate?wait=false` and keep
+the returned `job_id`. Check `GET /jobs/{id}` or use `POST /jobs/{id}/cancel`.
+Use one `Idempotency-Key` per intended submission. Keys expire when the
+runtime restarts or the job leaves its 128-entry history. Check the library
+before resubmitting after a connection loss. See the [job API and test
+report](docs/audit/PHASE4.md) for dashboard paths, limits and outcomes.
 
 ## Local-First Model
 
@@ -423,9 +451,20 @@ fx open DSP transforms (grouped: motion / tone / space / character)
 ✦  summon — listen to what's sounding and generate a new layer
 ●  record the master bus to a timed WAV
 ◉  export mix — bounce all layers to a WAV
-⊘  nuke/reset — stop all audio and clear every layer (undoable)
+⊘  silence playback and retain takes
 +  add layer
 ```
+
+The dashboard and macOS app open in **Command** mode. Type `stop` to finish a
+take or `generate from layer 1` to use a source. Choose **Sound** for a literal
+description such as “stop motion rain”. **Silence** mutes every layer and keeps
+audio already captured. **Reset session** in Settings asks for confirmation,
+clears the layers and can be undone. Finish active recordings before resetting.
+
+Layer exports support WAV and AIFF at 16, 24 or 32 bits, and FLAC at 16 or 24
+bits. Repeated exports receive numbered filenames. Session mixes and stems
+use 24-bit PCM WAV by default. A stem whose peaks would clip in PCM uses
+32-bit floating-point WAV. Live master recordings also use floating-point WAV.
 
 The `fx` panel now offers the full effect set as one-click chips: reverse,
 slower, faster, stretch, stutter, darker, thinner, pitch up/down, reverb,
@@ -433,7 +472,9 @@ delay, near, far, wide, distort, fuzz, bitcrush, chorus, flanger, phaser,
 granulate, and normalize.
 
 Layer corners: top-left select/mute (right-click: solo), top-right export,
-bottom-left generate, bottom-right clear. Waveform drag sets loop region.
+bottom-left generate, bottom-right clear. Drag on the waveform to set a loop
+or use **Edit** to zoom and enter start and end times in seconds. Focus a
+fade handle and use the arrow keys to adjust it or Home to reset it.
 Volume strip supports drag, scroll, double-click for unity. Volume and pan move
 the sound while you drag, and one undo reverts the whole drag. The settings
 panel has a rescan button for audio devices; the dashboard also rescans by
@@ -443,9 +484,9 @@ Keyboard shortcuts in the dashboard:
 
 ```text
 1-4       select layer
-r         record
-o         overdub
-k         nuke/reset all audio
+r         record selected layer or stop the current take
+o         overdub selected layer
+k         silence playback and retain takes
 g         generate
 l         listen (analyze selected layer)
 ⇧A        toggle auto mode
@@ -471,6 +512,15 @@ open the Library, provider setup and privacy notes; Settings has the update
 check. The app needs a one-time [local engine install](docs/setup/local-engine.md)
 for local generation; its first launch downloads Python and the locked packages,
 which can take a few minutes.
+
+Press ⌘⇧R to record the selected layer or stop the active take. Press ⌘⇧O
+to overdub. **Record master** captures the whole mix independently.
+
+Deleting a managed sound moves its folder to **Library Trash**. To recover
+it, choose **Show Trash**, move the sound folder back under its original
+`Sounds/year/month` directory and choose **Check index**. Keep both copies
+if a conflict is reported. See [library recovery](docs/audit/PHASE7.md) and
+[the rollback instructions](docs/audit/PHASE8.md) before downgrading.
 
 Build and run locally:
 
@@ -756,6 +806,5 @@ required by the default checks; model weights are not installed by these command
 
 Stable Audio adapters accept at most 96 MiB of encoded audio bytes, 24 million frames, 400 seconds,
 192 kHz, and two channels. HTTP responses have a separate bounded base64-envelope allowance.
-Redirects and HTTP compression are rejected. Cloud downloads require an allowlisted HTTPS host;
-local adapters additionally accept loopback HTTP or explicitly configured `ORAM_NETWORK_ALLOWLIST`
-hosts. A local adapter is an operator-trusted service and may return local result files.
+Redirects and HTTP compression are rejected. Cloud downloads require an allowlisted HTTPS host.
+Local Stable Audio requests and result URLs must use loopback hosts. A local adapter is an operator-trusted service and may return local result files.

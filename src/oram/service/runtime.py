@@ -15,9 +15,12 @@ import logging
 import math
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +30,10 @@ from oram import __version__
 from oram.agent.controller import AgentController
 from oram.audio.engine import MockAudioEngine, UnavailableAudioEngine
 from oram.audio.importer import assign_imported_audio, decode_audio_bytes
-from oram.audio.layer import LayerManager
+from oram.audio.layer import LayerManager, copy_layer
+from oram.audio.transport import marker_frame, playback_transport, waiting_for_filter
+from oram.command.parser import CommandParser
+from oram.command.result import ActionResult, Outcome
 from oram.command.router import ActionRouter
 from oram.command.schemas import (
     AnalyzeMixAction,
@@ -41,14 +47,14 @@ from oram.command.schemas import (
     SetVolumeAction,
     StopRecordingAction,
 )
-from oram.config import BIT_DEPTHS, REC_FORMATS, SAMPLE_RATES, OramConfig
+from oram.config import BIT_DEPTHS, REC_FORMATS, SAMPLE_RATES, ConfigError, OramConfig, validate_export_format
 from oram.engines.registry import EngineRegistry
 from oram.engines.router import EngineRouter
 from oram.gateway.usage import UsageTracker
 from oram.service import stable_audio
-from oram.service.history import SessionHistory, fresh_layer_snapshot, restore_layer
+from oram.service.history import HistoryBusy, SessionHistory, fresh_layer_snapshot, restore_layer
 from oram.summon.mock import MockSoundGenerator
-from oram.types import Mode, OramSession
+from oram.types import LayerMode, LayerState, Mode, OramSession
 from oram_security import redact_mapping, redact_text
 
 logger = logging.getLogger(__name__)
@@ -63,23 +69,22 @@ _NO_HISTORY_ACTIONS = frozenset({
     "listen_again",
     "analyze_mix",
     "save_session",
+    "open_session",
     "export_mix",
     "set_mode",
     "name_session",
     "quit",
     "stop_recording",
+    "retrigger",
     "undo",
     "redo",
     "generate_layer",
     "generate_from",
     "regenerate",
+    "kill_audio",
+    "apply_effect",
+    "remove_effect",
 })
-
-_ERROR_MARKERS = (
-    "error", "failed", "unknown command", "is empty", "no empty layer",
-    "not available", "invalid", "cannot", "unavailable", "nothing to",
-    "no active layers", "can only undo", "busy:",
-)
 
 BLOCK_SIZES = (64, 128, 256, 512, 1024, 2048)
 FORMATS = REC_FORMATS
@@ -90,10 +95,9 @@ ENGINE_PROBE_SECONDS = 15.0
 RESCAN_COOLDOWN_SECONDS = 2.0
 
 
-def status_for_message(message: str) -> str:
-    """Classify a router reply so clients can tell success from refusal."""
-    lowered = (message or "").strip().lower()
-    return "error" if any(marker in lowered for marker in _ERROR_MARKERS) else "ok"
+def status_for_message(message: ActionResult) -> str:
+    """Compatibility for callers that still request just the status."""
+    return message.status
 
 
 def build_gateway(config: OramConfig) -> dict | None:
@@ -144,7 +148,7 @@ def loop_payload(layer) -> dict[str, Any]:
     }
 
 
-def layer_state(layer) -> dict[str, Any]:
+def layer_state(layer, layers=None) -> dict[str, Any]:
     """Serialise one layer for clients. Never includes audio or secrets."""
     empty = layer.is_empty or layer.length_samples <= 0
     length = layer.length_samples
@@ -174,11 +178,19 @@ def layer_state(layer) -> dict[str, Any]:
     ]
     return {
         "id": layer.id,
+        "take_id": layer.take_id,
+        "audio_id": layer.audio_id,
+        "parent_take_id": layer.parent_take_id,
+        "unresolved_parent_layer_id": layer.unresolved_parent_layer_id,
+        "generation_model": layer.generation_model,
         "slot": layer.slot + 1,
         "name": layer.name,
         "state": layer.state.value,
         "source_type": layer.source_type.value,
         "layer_mode": layer.layer_mode.value,
+        **({"one_shot": True, "playback_ended": layer._ended} if layer.one_shot else {}),
+        **({"preparing_playback": True} if not empty and layer.layer_mode == LayerMode.SAMPLER
+           and waiting_for_filter(layer, playback_transport(layer)) else {}),
         "duration": round(layer.duration_seconds, 3),
         "muted": layer.muted,
         "solo": layer.solo,
@@ -192,12 +204,13 @@ def layer_state(layer) -> dict[str, Any]:
         "effects": list(layer.effects_applied),
         "is_generated": layer.is_generated,
         "generation_prompt": layer.generation_prompt,
-        "parent_layer_id": layer.parent_layer_id,
+        "parent_layer_id": layer.live_parent_id(layers) if layers is not None else layer.parent_layer_id,
         "generation_depth": layer.generation_depth,
         "listening_route": layer.listening_route.value,
         "generation_engine": layer.generation_engine.value,
+        "engine_provider": layer.engine_provider,
         "waveform": waveform,
-        "playhead_pct": 0.0 if empty else round(layer.playhead / length * 100, 1),
+        "playhead_pct": 0.0 if empty else 100.0 if layer._ended else round(layer.playhead / length * 100, 1),
         "waveform_revision": layer.waveform_revision,
         **{key: value for key, value in loop.items() if key != "loop_duration_seconds"},
         **fades,
@@ -219,11 +232,24 @@ def waveform_peaks(layer, points: int) -> dict[str, Any]:
     starts = edges[:-1]
     valid = edges[1:] > starts
     safe_starts = np.minimum(starts, length - 1)
-    flat = buffer.reshape(length, -1)
-    lows = np.minimum.reduceat(flat, safe_starts, axis=0).min(axis=1)
-    highs = np.maximum.reduceat(flat, safe_starts, axis=0).max(axis=1)
-    sums = np.add.reduceat(np.square(flat, dtype=np.float64), safe_starts, axis=0).sum(axis=1)
-    counts = np.maximum(1, (edges[1:] - starts) * flat.shape[1])
+    channels = 1 if buffer.ndim == 1 else buffer.shape[1]
+    flat = buffer.reshape(-1)
+    offsets = safe_starts * channels
+    lows = np.minimum.reduceat(flat, offsets)
+    highs = np.maximum.reduceat(flat, offsets)
+    counts = np.maximum(1, (edges[1:] - starts) * channels)
+    # Bound the double-precision square temporary even for one very wide
+    # bucket. The partial first bucket of each tile goes to its original bin.
+    sums = np.zeros(points, dtype=np.float64)
+    tile = 65536
+    for start in range(0, len(flat), tile):
+        end = min(start + tile, len(flat))
+        first = np.searchsorted(offsets, start, side="right") - 1
+        last = np.searchsorted(offsets, end)
+        local = offsets[first:last] - start
+        local[0] = 0
+        squared = np.square(flat[start:end], dtype=np.float64)
+        sums[first:last] += np.add.reduceat(squared, local)
     rms = np.sqrt(sums / counts)
     lows = np.where(valid, lows, 0.0)
     highs = np.where(valid, highs, 0.0)
@@ -234,6 +260,24 @@ def waveform_peaks(layer, points: int) -> dict[str, Any]:
         "peaks": [[round(float(lo), 5), round(float(hi), 5)] for lo, hi in zip(lows, highs)],
         "rms": [round(float(value), 5) for value in rms],
     }
+
+
+@dataclass(frozen=True)
+class _UploadTarget:
+    slot: int
+    epoch: int
+    version: int
+    sample_rate: int
+    recording: bool
+
+
+def _control_change(method):
+    """Serialize control transitions with automatic stops and history restores."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self.mutate_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class OramRuntime:
@@ -257,10 +301,8 @@ class OramRuntime:
         self._export_dir = export_dir
         self.on_status = on_status
         self.logs: list[str] = []
-        # serialises layer-slot reservation with history restores: two
-        # concurrent generations must not claim the same empty layer, and
-        # undo must not run mid-assignment
-        self.mutate_lock = threading.RLock()
+        self.log_events = []
+        self._log_lock = threading.Lock()
         self._waveform_cache: OrderedDict[tuple, dict] = OrderedDict()
         self._waveform_lock = threading.Lock()
         # chosen devices by name: PortAudio indices shift when hardware is
@@ -279,7 +321,10 @@ class OramRuntime:
             auto_listen=config.auto_listen,
         )
         self.layers = LayerManager(sample_rate=config.sample_rate, channels=config.channels_out)
+        self._waveform_workers = [threading.Lock() for _ in self.layers.layers]
         self.session.layers = self.layers.layers
+        self.mutate_lock = self.layers.edit_lock
+        self._master_lock = threading.Lock()
 
         self.gateway = build_gateway(config)
         self.engine_registry = EngineRegistry.from_config(config)
@@ -292,8 +337,10 @@ class OramRuntime:
             self.session,
             self.layers,
             mutate_lock=self.mutate_lock,
+            capture_active=self._capture_active,
             before_session_restore=lambda: self.router.kill_all_audio(),
         )
+        self.layers.on_take_finished = self.history.finish_take
         self.router = ActionRouter(
             session=self.session,
             layer_manager=self.layers,
@@ -307,7 +354,7 @@ class OramRuntime:
             config=config,
             session_dir=config.session_dir,
             on_status=self.append_log,
-            on_before_layer_mutation=self.history.push_layer,
+            history=self.history,
             on_generated_audio=self._store_generated,
         )
         self.engine = self._build_audio_engine()
@@ -342,11 +389,16 @@ class OramRuntime:
         self._probe_thread = None
         self.router.kill_all_audio()
         self.engine.stop()
+        for worker in self.router._dsp_workers:
+            worker.shutdown(wait=False, cancel_futures=True)
 
     def append_log(self, message: str) -> None:
         message = redact_text(message)
-        self.logs.append(message)
-        del self.logs[:-self.LOG_LIMIT]
+        with self._log_lock:
+            self.logs.append(message)
+            del self.logs[:-self.LOG_LIMIT]
+            self.log_events.append({"id": uuid.uuid4().hex, "message": message, "time": datetime.now().timestamp()})
+            del self.log_events[:-self.LOG_LIMIT]
         if self.on_status is not None:
             self.on_status(message)
 
@@ -425,6 +477,11 @@ class OramRuntime:
         self.append_log(f"audio: {kind} '{name}' not found; using the system default")
         return None
 
+    def _capture_active(self) -> bool:
+        return (self.engine.is_recording or self.engine.is_master_recording() or self.engine.is_command_capturing
+                or self._master_status().get("finishing", False))
+
+    @_control_change
     def rescan_devices(self) -> dict[str, Any]:
         """Re-read the hardware list after a device was plugged in or out.
 
@@ -432,7 +489,7 @@ class OramRuntime:
         stopped and PortAudio restarted. Refused while recording.
         """
         engine = self.engine
-        if bool(getattr(engine, "_recording", False)) or bool(getattr(engine, "is_master_recording", lambda: False)()):
+        if self._capture_active():
             return {"status": "error", "error": "busy", "message": "finish recording before rescanning devices"}
         if self.mock_audio:
             return {"status": "ok", "message": "devices rescanned", **self.devices()}
@@ -453,7 +510,10 @@ class OramRuntime:
         self.append_log(f"devices rescanned: {message}")
         return {"status": "ok", "message": f"devices rescanned: {message}", **self.devices()}
 
+    @_control_change
     def restart_audio_engine(self) -> str:
+        if self._capture_active():
+            raise RuntimeError("busy: finish recording before restarting audio")
         self.engine.stop()
         self.engine = self._build_audio_engine()
         self.router.engine = self.engine
@@ -509,18 +569,27 @@ class OramRuntime:
             self.append_log(f"recorded layer {layer.slot + 1} ({layer.duration_seconds:.1f}s)")
         self.router.on_record_complete(layer)
 
-    def _store_generated(self, audio, prompt: str, provider: str, engine: str, tags=()):
+    def _store_generated(self, audio, prompt, provider, engine, tags=(), *, sample_rate, session_id, settings,
+                         original=None):
         return self.library.store_sound(
             audio,
-            self.session.sample_rate,
+            sample_rate,
             prompt=prompt,
             provider=provider or "local",
             model=engine or "auto",
-            session_id=self.session.id,
+            session_id=session_id,
+            settings=settings,
+            original=original,
             tags=list(tags),
         )
 
     # ── state ──
+
+    def _master_status(self) -> dict[str, Any]:
+        recorder = getattr(self.engine, "_master_recorder", None)
+        if recorder is None:
+            return {"active": False, "dropped_frames": 0, "dropped_blocks": 0, "error": "", "partial_path": ""}
+        return redact_mapping(recorder.status())
 
     def state(self) -> dict[str, Any]:
         """Fields every client reads. Servers add their own extras."""
@@ -533,13 +602,25 @@ class OramRuntime:
             "sample_rate": self.session.sample_rate,
             "block_size": self.config.block_size,
             "bpm": self.session.bpm,
+            **self.router.jobs.summary(),
             "audio_running": bool(engine.is_running()),
             "input_available": bool(getattr(engine, "has_input", lambda: True)()),
-            "recording": bool(getattr(engine, "_recording", False)),
+            "recording": engine.is_recording,
+            "recording_seconds": round(getattr(getattr(engine, "_record_ring", None), "samples_written",
+                                              getattr(engine, "_record_samples", 0)) / self.session.sample_rate, 3)
+            if engine.is_recording else 0.0,
+            "recording_finishing": getattr(engine, "_finishing", False),
+            "master_writer": {key: value for key, value in self._master_status().items()
+                              if key not in ("samples", "elapsed")},
+            "capture_error": getattr(engine, "capture_error", ""),
             "master_recording": bool(getattr(engine, "is_master_recording", lambda: False)()),
             "master_recording_seconds": round(float(getattr(engine, "get_master_recording_seconds", lambda: 0.0)()), 2),
             "input_level": round(float(getattr(engine, "get_input_level", lambda: 0.0)()), 3),
             "output_level": round(float(getattr(engine, "get_output_level", lambda: 0.0)()), 3),
+            "audio_callbacks": getattr(engine, "callback_count", 0),
+            "audio_callback_max_ns": getattr(engine, "callback_max_ns", 0),
+            "audio_callback_overruns": getattr(engine, "callback_overruns", 0),
+            "audio_capture_missed_frames": getattr(engine, "capture_missed_frames", 0),
             "audio_callback_errors": int(getattr(engine, "_callback_error_count", 0)),
             "audio_input_overflows": getattr(engine, "input_overflows", 0),
             "audio_output_underflows": getattr(engine, "output_underflows", 0),
@@ -547,11 +628,12 @@ class OramRuntime:
             "auto_listen": self.session.auto_listen,
             "gateway": self.gateway_label(),
             "engine_count": len(self._available_engines),
+            "edit_revision": self.session.edit_revision,
             "can_undo": self.history.can_undo,
             "can_redo": self.history.can_redo,
             "undo_label": self.history.undo_label,
             "redo_label": self.history.redo_label,
-            "layers": [layer_state(layer) for layer in self.layers.layers],
+            "layers": [layer_state(layer, self.layers.layers) for layer in self.layers.layers],
         }
         return redact_mapping(payload)
 
@@ -589,35 +671,83 @@ class OramRuntime:
 
     # ── commands and history ──
 
-    def route(self, action, raw_text: str | None = None) -> str:
-        """Route an action, recording an undo step only when it changes something."""
-        name = action.model_dump().get("action")
-        if name == "undo":
-            return self.undo()["message"]
-        if name == "redo":
-            return self.redo()["message"]
-        if name in _NO_HISTORY_ACTIONS:
+    def route(self, action, raw_text: str | None = None) -> ActionResult:
+        """Keep local edits independent of recordings on other layers."""
+        name = action.action
+        if name in {"record", "overdub", "open_session"} and self.engine.is_recording:
+            return ActionResult.reject("busy: a take is already recording", "busy")
+        if name in {"undo", "redo"}:
+            reply = self._restore_edit(name)
+            if reply["status"] == "error":
+                return ActionResult.reject(reply["message"], reply["error"])
+            return ActionResult(reply["message"], Outcome(reply["outcome"]), changed=reply["changed"])
+        if name in _NO_HISTORY_ACTIONS and name not in {"select_layer", "kill_audio", "set_mode", "name_session", "retrigger"}:
             return self.router.route(action, raw_text=raw_text)
-        label = (raw_text or "")[:60]
-        if not label or label.startswith(("key:", "api:", "ws:", "auto-listen")):
-            label = str(name).replace("_", " ")
-        with self.history.step(label) as step:
-            message = self.router.route(action, raw_text=raw_text)
-            step.keep = status_for_message(message) == "ok"
-        return message
+        with self.mutate_lock:
+            if name in _NO_HISTORY_ACTIONS:
+                return self.router.route(action, raw_text=raw_text)
+            target = getattr(action, "target", None)
+            layer = None
+            if target == "all" and name not in {"mute_layer", "set_volume", "set_pan", "apply_effect"}:
+                return ActionResult.reject("invalid layer target")
+            if target not in (None, "all") and name not in {"solo_layer", "fork_layer"}:
+                layer, error = self._layer_or_error(target)
+                if error:
+                    return ActionResult.reject(error["message"])
+            if name in {"record", "overdub"} and self.engine.is_recording:
+                return ActionResult.reject("busy: a take is already recording", "busy")
+            if self.engine.is_recording:
+                if layer is None:
+                    return ActionResult.reject("busy: finish recording before a multi-layer edit", "busy")
+                if layer.state == LayerState.RECORDING and name not in {"mute_layer", "set_volume", "set_pan"}:
+                    return ActionResult.reject("busy: this layer is recording", "busy")
+            label = (raw_text or "")[:60]
+            if not label or label.startswith(("key:", "api:", "ws:", "auto-listen")):
+                label = str(name).replace("_", " ")
+            if raw_text == "api:record":
+                label = "recording"
+            if name in {"record", "overdub"}:
+                if layer is None:
+                    return ActionResult.reject("invalid recording target")
+                self.history.begin_take(label, layer)
+                try:
+                    return self.router.route(action, raw_text=raw_text)
+                finally:
+                    if not self.engine.is_recording:
+                        self.history.finish_take(False)
+            slots = range(len(self.layers.layers)) if layer is None else None
+            with self.history.step(label, layer, slots=slots) as step:
+                result = self.router.route(action, raw_text=raw_text)
+                step.keep = result.outcome == Outcome.COMMITTED
+            if not step.keep:
+                return result
+            outcome = Outcome.COMMITTED if step.changed else Outcome.UNCHANGED
+            return ActionResult(str(result), outcome, changed=step.changed)
 
-    def command(self, text: str) -> dict[str, Any]:
-        action = self.agent.process_command(text)
+    def command(self, text: str, provider: str = "", model: str = "auto") -> dict[str, Any]:
+        # A Local submission also keeps unrecognised commands out of an
+        # optional external language-model fallback.
+        if provider == "local":
+            action = CommandParser().parse(text)
+        else:
+            action = self.agent.process_command(text)
+        if hasattr(action, "provider"):
+            if provider not in ("", "auto") and action.provider not in ("", "auto", provider):
+                return ActionResult.reject("command conflicts with selected provider").payload()
+            updates = {}
+            if provider and action.provider in ("", "auto"):
+                updates["provider"] = provider
+            if model not in ("", "auto") and hasattr(action, "engine"):
+                if action.engine not in ("", "auto", "sfx", "voice", "music", model):
+                    return ActionResult.reject("command conflicts with selected model").payload()
+                updates["engine"] = model
+            action = action.model_copy(update=updates)
         message = self.route(action, raw_text=redact_text(text))
-        return redact_mapping({
-            "status": status_for_message(message),
-            "message": message,
-            "action": action.model_dump(),
-        })
+        return redact_mapping({**message.payload(), "action": action.model_dump()})
 
     def parse_action(self, text: str) -> dict[str, Any]:
         """Parse command text without changing anything."""
-        return redact_mapping({"status": "ok", "action": self.agent.process_command(text).model_dump()})
+        return redact_mapping({"status": "ok", "action": CommandParser().parse(text).model_dump()})
 
     def _history_result(self, verb: str, label: str | None) -> dict[str, Any]:
         if label is None:
@@ -626,24 +756,38 @@ class OramRuntime:
             message = f"{verb}: {label or 'last action'}"
             self.append_log(message)
         return {
-            "status": "ok",
-            "message": message,
+            **ActionResult(message, Outcome.UNCHANGED if label is None else Outcome.COMMITTED,
+                           changed=() if label is None else self.history.last_changed).payload(),
             "can_undo": self.history.can_undo,
             "can_redo": self.history.can_redo,
         }
 
+    @_control_change
+    def _restore_edit(self, verb: str) -> dict[str, Any]:
+        try:
+            label = self.history.undo() if verb == "undo" else self.history.redo()
+        except HistoryBusy as exc:
+            return ActionResult.reject(str(exc), "busy").payload()
+        return self._history_result(verb, label)
+
     def undo(self) -> dict[str, Any]:
-        return self._history_result("undo", self.history.undo())
+        return self._restore_edit("undo")
 
     def redo(self) -> dict[str, Any]:
-        return self._history_result("redo", self.history.redo())
+        return self._restore_edit("redo")
 
     def reset(self) -> dict[str, Any]:
-        """Stop all audio and return every layer to its startup state (undoable)."""
-        self.history.push_session("nuke reset")
-        results = self.reset_audio_state()
+        """Refuse immediately while Stop owns the take, then recheck under the lock."""
+        busy = ActionResult.reject("finish recording before reset", "busy")
+        if self._capture_active():
+            return busy.payload()
+        with self.mutate_lock:
+            if self._capture_active():
+                return busy.payload()
+            with self.history.step("nuke reset") as step:
+                results = self.reset_audio_state()
         self.append_log("reset all audio")
-        return {"status": "ok", "message": "reset all audio", "actions": results}
+        return {**ActionResult("reset all audio", changed=step.changed).payload(), "actions": results}
 
     def reset_audio_state(self) -> list[str]:
         with self.mutate_lock:
@@ -662,6 +806,8 @@ class OramRuntime:
             self.session.auto_listen = bool(self.config.auto_listen)
             self.session.input_mode = "prompt"
             self.session.bpm = None
+            self.session.archive_epoch += 1
+            self.session.archive_folder = None
             self.session.generated_bed_id = None
         results.append("cleared all layers")
         return results
@@ -678,59 +824,72 @@ class OramRuntime:
     def open_session(self, name: str = "latest") -> dict[str, Any]:
         """Replace the layers with a saved archive (undoable)."""
         name = str(name or "latest").strip()[:128] or "latest"
-        with self.mutate_lock:
-            message = self.route(OpenSessionAction(name=name), raw_text=f"open session {name}")
-        return {"status": status_for_message(message), "message": message}
+        message = self.route(OpenSessionAction(name=name), raw_text=f"open session {name}")
+        return message.payload()
 
     # ── recording ──
 
     def record_start(self, target: int | str = "selected", duration: float | None = None) -> dict[str, Any]:
-        # the undo step is taken before the take, so a recording that stops
-        # on its own (fixed duration, buffer limit) is undoable too
-        with self.history.step("recording") as step:
-            message = self.router.route(RecordAction(target=target, duration=duration), raw_text="api:record")
-            recording = bool(getattr(self.engine, "_recording", False))
-            step.keep = recording
-        if not recording or message.startswith("error:"):
-            return {"status": "error", "message": "recording could not be started", "recording": recording}
-        return {"status": "ok", "message": "recording started", "recording": recording}
+        message = self.route(RecordAction(target=target, duration=duration), raw_text="api:record")
+        if message.status == "error":
+            return {**message.payload(), "recording": self.engine.is_recording}
+        return {**message.payload(), "message": "recording started", "recording": True}
 
     def record_stop(self) -> dict[str, Any]:
-        self.router.route(StopRecordingAction(), raw_text="api:stop")
-        return {
-            "status": "ok",
-            "message": "recording stopped",
-            "recording": bool(getattr(self.engine, "_recording", False)),
-        }
+        message = self.route(StopRecordingAction(), raw_text="api:stop")
+        return {**message.payload(), "recording": self.engine.is_recording}
 
     def master_record(self, action: str) -> dict[str, Any]:
-        recording = bool(getattr(self.engine, "is_master_recording", lambda: False)())
-        if action == "start":
-            if recording:
-                return {
-                    "status": "ok",
-                    "recording": True,
-                    "elapsed": round(float(self.engine.get_master_recording_seconds()), 2),
-                }
-            filename = f"master_recording_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.wav"
-            path = self.export_dir / filename
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self.engine.start_master_recording(path)
-            except Exception:
-                logger.exception("master recording failed to start")
-                return {"status": "error", "message": "master recording failed to start", "recording": False}
-            self.append_log(f"master recording started → {path}")
-            return {"status": "ok", "recording": True, "path": str(path), "filename": filename}
-        if action != "stop":
-            return {"status": "error", "message": "invalid master recording action"}
-        if not recording:
-            return {"status": "error", "message": "master recording is not active", "recording": False}
+        # Serialize master requests without holding the shared edit lock
+        # through the writer join. Layer Stop and Silence must remain available.
+        if not self._master_lock.acquire(blocking=False):
+            return ActionResult.reject("master recording request in progress", "busy").payload()
         try:
-            result = self.engine.stop_master_recording()
+            if action == "start":
+                return self._start_master()
+            if action == "stop":
+                return self._stop_master()
+            return {"status": "error", "message": "invalid master recording action"}
+        finally:
+            self._master_lock.release()
+
+    @_control_change
+    def _start_master(self) -> dict[str, Any]:
+        if self._master_status().get("finishing"):
+            return ActionResult.reject("master recording is still being saved", "busy").payload()
+        if self.engine.is_master_recording():
+            return {
+                "status": "ok",
+                "recording": True,
+                "elapsed": round(float(self.engine.get_master_recording_seconds()), 2),
+            }
+        filename = f"master_recording_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.wav"
+        path = self.export_dir / filename
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.engine.start_master_recording(path)
+        except Exception:
+            logger.exception("master recording failed to start")
+            return {"status": "error", "message": "master recording failed to start", "recording": False}
+        self.append_log(f"master recording started → {path}")
+        return {"status": "ok", "recording": True, "path": str(path), "filename": path.name}
+
+    def _stop_master(self) -> dict[str, Any]:
+        with self.mutate_lock:
+            engine = self.engine
+            info = self._master_status()
+            if not engine.is_master_recording() and not info.get("pending"):
+                return {"status": "error", "message": info.get("error") or "master recording is not active",
+                        "recording": False, **info}
+        try:
+            result = engine.stop_master_recording()
+        except TimeoutError as exc:
+            return {**ActionResult(str(exc), Outcome.QUEUED).payload(), "recording": False, **self._master_status()}
         except Exception:
             logger.exception("master recording failed to stop")
-            return {"status": "error", "message": "master recording failed to stop"}
+            info = self._master_status()
+            return {"status": "error", "message": info.get("error") or "master recording failed to stop",
+                    "recording": False, **info}
         self.append_log(f"master recording exported → {result.get('path', '')} ({float(result.get('duration', 0.0)):.1f}s)")
         return {"status": "ok", "recording": False, "message": "master recording exported", **result}
 
@@ -744,23 +903,24 @@ class OramRuntime:
 
     def clear_layer(self, target: int | str = "selected") -> dict[str, Any]:
         message = self.route(ClearLayerAction(target=target, confirmed=True), raw_text=f"clear layer {target}")
-        return {"status": status_for_message(message), "message": message}
+        return message.payload()
 
-    def set_volume(self, target: int | str, volume: float) -> dict[str, Any]:
+    def set_volume(self, target: int | str, volume: float, gesture: str | None = None) -> dict[str, Any]:
         """Set a layer's gain (0–2). Live fader moves fold into one undo step."""
         if target == "all":
             message = self.route(SetVolumeAction(target="all", volume=volume), raw_text="volume all layers")
-            return {"status": status_for_message(message), "message": message}
-        return self._set_mix_param(target, "volume", volume, 0.0, 2.0)
+            return message.payload()
+        return self._set_mix_param(target, "volume", volume, 0.0, 2.0, gesture)
 
-    def set_pan(self, target: int | str, pan: float) -> dict[str, Any]:
+    def set_pan(self, target: int | str, pan: float, gesture: str | None = None) -> dict[str, Any]:
         """Set a layer's pan (-1 left … 1 right). Live moves fold into one undo step."""
         if target == "all":
             message = self.route(SetPanAction(target="all", pan=pan), raw_text="pan all layers")
-            return {"status": status_for_message(message), "message": message}
-        return self._set_mix_param(target, "pan", pan, -1.0, 1.0)
+            return message.payload()
+        return self._set_mix_param(target, "pan", pan, -1.0, 1.0, gesture)
 
-    def _set_mix_param(self, target, name: str, value, low: float, high: float) -> dict[str, Any]:
+    @_control_change
+    def _set_mix_param(self, target, name: str, value, low: float, high: float, gesture=None) -> dict[str, Any]:
         # set directly rather than through the router: a fader sends many
         # updates a second, and none of them belong in the command log
         layer, error = self._layer_or_error(target)
@@ -774,27 +934,41 @@ class OramRuntime:
             return {"status": "error", "error": "invalid_value", "message": f"invalid {name}"}
         value = max(low, min(high, value))
         slot = int(layer.slot)
-        if float(getattr(layer, name)) != value:
-            self.history.push_layer(f"{name} layer {slot + 1}", layer, coalesce=f"{name}:{slot}")
-            setattr(layer, name, value)
-        return {
-            "status": "ok",
-            "message": f"layer {slot + 1} {name}: {value:.2f}",
-            "layer": slot + 1,
-            name: value,
-        }
+        changed = float(getattr(layer, name)) != value
+        if changed:
+            key = f"{name}:{slot}"
+            if isinstance(gesture, str) and gesture:
+                key = f"gesture:{key}:{gesture[:80]}"
+            with self.history.step(f"{name} layer {slot + 1}", layer, coalesce=key):
+                setattr(layer, name, value)
+        result = ActionResult(
+            f"layer {slot + 1} {name}: {value:.2f}", Outcome.COMMITTED if changed else Outcome.UNCHANGED,
+            changed=(f"layers.{slot + 1}.{name}",) if changed else (),
+        )
+        return {**result.payload(), "layer": slot + 1, name: value}
 
-    def upload_layer(self, *, target: int, filename: str, data: bytes) -> dict[str, Any]:
-        """Decode and import audio into a layer. Raises ValueError for bad audio."""
+    @_control_change
+    def upload_target(self, target: int) -> _UploadTarget:
         layer = self.layers.get_layer(target)
-        audio, sample_rate = decode_audio_bytes(data, target_sample_rate=self.session.sample_rate)
+        return _UploadTarget(layer.slot, self.session.archive_epoch, layer.take_version,
+                             self.session.sample_rate, layer.state == LayerState.RECORDING)
+
+    def upload_layer(self, *, target: int, filename: str, data: bytes,
+                     expected: _UploadTarget | None = None) -> dict[str, Any]:
+        """Decode off-lock and publish only to the take that accepted this upload."""
+        expected = expected or self.upload_target(target)
+        if expected.recording:
+            return ActionResult.reject("layer is recording", "busy").payload()
+        audio, sample_rate = decode_audio_bytes(data, target_sample_rate=expected.sample_rate)
         with self.mutate_lock:
-            self.history.push_layer(f"upload layer {target}", layer)
-            assign_imported_audio(self.layers, layer, audio, filename=filename, sample_rate=sample_rate)
+            if self.upload_target(target) != expected or sample_rate != expected.sample_rate:
+                return ActionResult.reject("destination changed during import", "busy").payload()
+            layer = self.layers.layers[expected.slot]
+            with self.history.step(f"upload layer {target}", layer) as step:
+                assign_imported_audio(self.layers, layer, audio, filename=filename, sample_rate=sample_rate)
         self.append_log(f"uploaded {filename} → layer {target}")
         return {
-            "status": "ok",
-            "message": f"uploaded {filename} to layer {target}",
+            **ActionResult(f"uploaded {filename} to layer {target}", changed=step.changed).payload(),
             "layer": target,
             "filename": filename,
             "duration": round(float(audio.shape[0]) / sample_rate, 3),
@@ -805,51 +979,53 @@ class OramRuntime:
         from oram.archive.safety import safe_segment
         from oram.audio.export import write_layer_file
 
-        layer, error = self._layer_or_error(target)
-        if error:
-            return error
-        if layer.is_empty:
-            return {"status": "error", "error": "empty", "message": f"layer {layer.slot + 1} is empty"}
-        # layer.name can come from an uploaded filename: sanitise it before
-        # it becomes part of a path
-        safe_name = safe_segment(layer.name, fallback=f"layer_{layer.slot + 1}")
-        filename = f"layer_{layer.slot + 1}_{safe_name}.{self.config.rec_format}"
-        path = self.export_dir / filename
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+        with self.mutate_lock:
+            layer, error = self._layer_or_error(target)
+            if error:
+                return error
+            if layer.is_empty:
+                return {"status": "error", "error": "empty", "message": f"layer {layer.slot + 1} is empty"}
+            safe_name = safe_segment(layer.name, fallback=f"layer_{layer.slot + 1}")
+            rec_format, bit_depth = self.config.rec_format, self.config.bit_depth
             with layer._buf_lock:
                 buffer, sample_rate = layer.buffer, layer.sample_rate
-            write_layer_file(path, buffer, sample_rate, self.config.bit_depth)
+        path = self.export_dir / f"layer_{layer.slot + 1}_{safe_name}.{rec_format}"
+        try:
+            path = write_layer_file(path, buffer, sample_rate, bit_depth)
         except Exception:
             logger.exception("layer export failed")
             self.append_log("layer export failed; see the server log for details")
             return {"status": "error", "error": "export_failed", "message": "layer export failed"}
         self.append_log(f"exported layer {layer.slot + 1} → {path}")
-        return {"status": "ok", "message": f"layer {layer.slot + 1} exported", "path": str(path), "filename": filename}
+        return {"status": "ok", "kind": "raw_stem", "message": f"layer {layer.slot + 1} stem exported",
+                "path": str(path), "filename": path.name}
 
     def export_mix(self) -> dict[str, Any]:
         from oram.audio.export import export_mix
 
-        path = self.export_dir / f"master_mix_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.wav"
+        with self.mutate_lock:
+            fmt, depth = self.config.rec_format, self.config.bit_depth
+            manager = self.layers.snapshot()
+        path = self.export_dir / f"master_mix_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.{fmt}"
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            export_mix(self.layers, path, self.config.sample_rate, bit_depth=self.config.bit_depth)
+            path = export_mix(manager, path, manager.sample_rate, bit_depth=depth)
         except Exception:
             logger.exception("master mix export failed")
             self.append_log("master mix export failed; see the server log for details")
             return {"status": "error", "message": "master mix export failed"}
         self.append_log(f"master mix exported → {path}")
-        return {"status": "ok", "message": "master mix exported", "path": str(path)}
+        return {"status": "ok", "kind": "audible_mix", "message": "master mix exported", "path": str(path)}
 
     def export_session_mix(self) -> dict[str, Any]:
         """Export through the router's archive path (used by the daemon)."""
         message = self.router.route(ExportMixAction(), raw_text="api:export")
-        return {"status": status_for_message(message), "message": message}
+        return message.payload()
 
     def analyze(self) -> dict[str, Any]:
         message = self.router.route(AnalyzeMixAction(), raw_text="api:analyze")
-        return {"status": status_for_message(message), "message": message}
+        return message.payload()
 
+    @_control_change
     def set_loop_region(
         self,
         target: int | str = "selected",
@@ -871,7 +1047,7 @@ class OramRuntime:
             enabled=enabled,
         )
         message = self.route(action, raw_text="loop region")
-        ok = message.startswith(("loop enabled:", "loop disabled:"))
+        ok = message.status == "ok"
         if ok:
             client_message = f"loop {'enabled' if layer.looper.enabled else 'disabled'} on layer {layer.slot + 1}"
         elif layer.is_empty:
@@ -889,6 +1065,7 @@ class OramRuntime:
             **loop_payload(layer),
         }
 
+    @_control_change
     def set_loop_fades(
         self,
         target: int | str = "selected",
@@ -903,21 +1080,21 @@ class OramRuntime:
         if layer.is_empty or layer.length_samples <= 0:
             return {"status": "error", "message": f"layer {layer.slot + 1} is empty — cannot set loop fades"}
 
-        def samples(seconds, pct):
-            if seconds is not None:
-                return int(seconds * layer.sample_rate)
-            if pct is not None:
-                return int(pct / 100.0 * layer.length_samples)
-            return None
-
         with self.mutate_lock:
-            self.history.push_layer("loop fades", layer)
-            self.layers.set_loop_fades(layer, samples(fade_in_seconds, fade_in_pct), samples(fade_out_seconds, fade_out_pct))
+            if layer.state == LayerState.RECORDING:
+                return {"status": "error", "error": "busy", "message": "this layer is recording"}
+            with self.history.step("loop fades", layer):
+                self.layers.set_loop_fades(
+                    layer,
+                    marker_frame(layer, fade_in_seconds, fade_in_pct),
+                    marker_frame(layer, fade_out_seconds, fade_out_pct),
+                )
         fade_in = _round_seconds(layer.looper.fade_in_samples, layer.sample_rate)
         fade_out = _round_seconds(layer.looper.fade_out_samples, layer.sample_rate)
         self.append_log(f"loop fades: layer {layer.slot + 1} in {fade_in:.2f}s out {fade_out:.2f}s")
         return {"status": "ok", "target": layer.slot + 1, "fade_in_seconds": fade_in, "fade_out_seconds": fade_out}
 
+    @_control_change
     def set_inpaint_regions(self, target: int | str = "selected", regions=()) -> dict[str, Any]:
         layer, error = self._layer_or_error(target)
         if error:
@@ -932,8 +1109,10 @@ class OramRuntime:
             if hi - lo >= 0.1:
                 spans.append((int(lo / 100.0 * layer.length_samples), int(hi / 100.0 * layer.length_samples)))
         with self.mutate_lock:
-            self.history.push_layer("inpaint regions", layer)
-            self.layers.set_inpaint_regions(layer, spans)
+            if layer.state == LayerState.RECORDING:
+                return {"status": "error", "error": "busy", "message": "this layer is recording"}
+            with self.history.step("inpaint regions", layer):
+                self.layers.set_inpaint_regions(layer, spans)
         self.append_log(f"inpaint regions: layer {layer.slot + 1} × {len(layer.inpaint_regions)}")
         return {
             "status": "ok",
@@ -944,6 +1123,7 @@ class OramRuntime:
             ],
         }
 
+    @_control_change
     def set_playback_reverse(self, target: int | str = "selected", enabled: bool | None = None) -> dict[str, Any]:
         layer, error = self._layer_or_error(target)
         if error:
@@ -954,8 +1134,10 @@ class OramRuntime:
         enabled = (not current) if enabled is None else bool(enabled)
         if enabled != current:
             with self.mutate_lock:
-                self.history.push_layer("reverse playback", layer)
-                self.layers.set_playback_reverse(layer, enabled)
+                if layer.state == LayerState.RECORDING:
+                    return {"status": "error", "error": "busy", "message": "this layer is recording"}
+                with self.history.step("reverse playback", layer):
+                    self.layers.set_playback_reverse(layer, enabled)
         self.append_log(f"reverse playback {'on' if enabled else 'off'}: layer {layer.slot + 1}")
         return {"status": "ok", "target": layer.slot + 1, "enabled": enabled}
 
@@ -964,22 +1146,31 @@ class OramRuntime:
         layer, error = self._layer_or_error(target)
         if error:
             return {**error, "error": "invalid layer", "target": target}
-        key = (layer.id, layer.waveform_revision, layer.take_version, points)
-        with self._waveform_lock:
-            cached = self._waveform_cache.get(key)
-            if cached is not None:
-                self._waveform_cache.move_to_end(key)
-                return cached
-        result = waveform_peaks(layer, points)
-        with self._waveform_lock:
-            self._waveform_cache[key] = result
-            while len(self._waveform_cache) > _WAVEFORM_CACHE_MAX:
-                self._waveform_cache.popitem(last=False)
-        return result
+        # Coalesce repeated requests for a slot without blocking other slots.
+        with self._waveform_workers[layer.slot]:
+            key = (layer.id, layer.waveform_revision, layer.take_version, points)
+            with self._waveform_lock:
+                cached = self._waveform_cache.get(key)
+                if cached is not None:
+                    self._waveform_cache.move_to_end(key)
+                    return cached
+            result = waveform_peaks(layer, points)
+            if result["revision"] == key[1]:
+                with self._waveform_lock:
+                    self._waveform_cache[key] = result
+                    while len(self._waveform_cache) > _WAVEFORM_CACHE_MAX:
+                        self._waveform_cache.popitem(last=False)
+            return result
 
     # ── session settings (not undoable: they are UI state, not content) ──
 
+    @_control_change
     def set_input_mode(self, mode: str) -> dict[str, Any]:
+        previous = "listen" if self.session.auto_listen else self.session.input_mode
+        if mode in {"audio", "listen", "prompt"} and mode != previous:
+            if self.engine.is_command_capturing:
+                self.engine.stop_command_capture()
+            self.session.listening = False
         if mode == "listen":
             self.session.input_mode = "prompt"
             self.session.auto_listen = True
@@ -1030,6 +1221,7 @@ class OramRuntime:
             "current_bit_depth": self.config.bit_depth,
         }
 
+    @_control_change
     def update_settings(
         self,
         *,
@@ -1047,6 +1239,31 @@ class OramRuntime:
         requested_input = None if input_device == -1 else input_device
         requested_output = None if output_device == -1 else output_device
 
+        try:
+            validate_export_format(
+                self.config.rec_format if rec_format is None else rec_format,
+                self.config.bit_depth if bit_depth is None else bit_depth,
+            )
+        except ConfigError as exc:
+            return {"status": "error", "error": "invalid_format", "message": str(exc)}
+
+        changing_rate = sample_rate in SAMPLE_RATES and sample_rate != self.config.sample_rate
+        changing_stream = (
+            changing_rate
+            or (block_size in BLOCK_SIZES and block_size != self.config.block_size)
+            or ("input_device" in fields_set and requested_input != self.config.input_device)
+            or ("output_device" in fields_set and requested_output != self.config.output_device)
+        )
+        if changing_stream and self._capture_active():
+            return {"status": "error", "error": "busy", "message": "finish recording before changing audio devices, rate or block size"}
+        if changing_rate and (any(not layer.is_empty for layer in self.layers.layers) or self.history.held_bytes()):
+            return {"status": "error", "error": "rate_in_use",
+                    "message": "audio or undo history uses this rate — save and start a fresh session to change it"}
+        previous = {key: getattr(self.config, key) for key in (
+            "input_device", "output_device", "block_size", "sample_rate", "bit_depth", "rec_format"
+        )}
+        previous_names = self._device_names.copy()
+
         if "input_device" in fields_set and requested_input != self.config.input_device:
             if not _device_supports(requested_input, "max_input_channels"):
                 return {"status": "error", "error": "invalid_input_device", "message": "selected input has no input channels"}
@@ -1054,17 +1271,10 @@ class OramRuntime:
             if not _device_supports(requested_output, "max_output_channels"):
                 return {"status": "error", "error": "invalid_output_device", "message": "selected output has no output channels"}
 
-        if sample_rate in SAMPLE_RATES and sample_rate != self.config.sample_rate:
-            if any(not layer.is_empty for layer in self.layers.layers):
-                changes.append("sample rate unchanged — clear/export layers before changing it")
-            else:
-                self.config.sample_rate = sample_rate
-                self.session.sample_rate = sample_rate
-                self.layers.sample_rate = sample_rate
-                for layer in self.layers.layers:
-                    layer.sample_rate = sample_rate
-                changes.append(f"sample rate → {sample_rate} Hz")
-                restart = True
+        if changing_rate:
+            self._set_rate(sample_rate)
+            changes.append(f"sample rate → {sample_rate} Hz")
+            restart = True
         if block_size in BLOCK_SIZES and block_size != self.config.block_size:
             self.config.block_size = block_size
             changes.append(f"block size → {block_size}")
@@ -1087,11 +1297,33 @@ class OramRuntime:
             changes.append(f"format → {rec_format}")
 
         if restart:
-            changes.append(self.restart_audio_engine())
+            try:
+                changes.append(self.restart_audio_engine())
+                if not self.engine.is_running():
+                    raise RuntimeError("audio engine unavailable")
+            except Exception:
+                logger.exception("audio settings failed, restoring previous settings")
+                for key, value in previous.items():
+                    setattr(self.config, key, value)
+                self._device_names = previous_names
+                self._set_rate(previous["sample_rate"])
+                try:
+                    self.restart_audio_engine()
+                except Exception:
+                    logger.exception("could not reopen the previous audio device")
+                return {"status": "error", "error": "restart_failed",
+                        "message": "audio restart failed — previous settings restored",
+                        "audio_running": self.engine.is_running()}
         message = "settings: " + ", ".join(changes) if changes else "no changes"
         if changes:
             self.append_log(message)
         return {"status": "ok", "message": message, "changes": changes}
+
+    def _set_rate(self, rate: int) -> None:
+        self.config.sample_rate = self.session.sample_rate = self.layers.sample_rate = rate
+        for layer in self.layers.layers:
+            layer.sample_rate = rate
+            layer.take_version += 1
 
     # ── generation ──
 
@@ -1108,83 +1340,29 @@ class OramRuntime:
             target=target, route=route, engine=engine, duration=duration, provider=provider, intent=intent,
         )
         message = self.router.route(action, raw_text=f"api:generate-from {route}->{engine}")
-        return {"status": status_for_message(message), "message": message}
-
-    def _claim_target(self, target, *, source_layer=None):
-        if target is None or target == "none":
-            return None
-        if target == "source" and source_layer is not None:
-            return source_layer
-        if target == "first_empty":
-            return self.layers.find_empty_layer()
-        return self.layers.get_layer(target)
-
-    def _assign(self, target, expected_take, audio, *, label: str, audio_epoch: int, **metadata) -> int | None:
-        """Place generated audio unless a kill or a newer take intervened."""
-        with self.mutate_lock:
-            if not self.router.is_audio_epoch_current(audio_epoch):
-                return None
-            self.history.push_layer(label, target)
-            assigned = self.layers.assign_generated_buffer(target, audio, expected_take=expected_take, **metadata)
-            if assigned is None:
-                return None
-            self.session.generated_bed_id = target.slot
-            return target.slot + 1
+        return message.payload()
 
     def generate(
-        self,
-        prompt: str,
-        *,
-        duration: float = 8.0,
-        provider: str = "auto",
-        model: str = "auto",
-        target_layer: int | str | None = "first_empty",
-        tags=(),
-        assign: bool = True,
-        require_layer: bool = False,
+        self, prompt: str, *, duration: float = 8.0, provider: str = "auto", model: str = "auto",
+        target_layer: int | str | None = "first_empty", tags=(), assign: bool = True,
+        require_layer: bool = False, wait: bool = True, request_id: str = "",
     ) -> dict[str, Any]:
-        """Generate from a text prompt, store it in the library, optionally assign it.
-
-        With ``require_layer`` the request is refused up front when no layer
-        is free; otherwise the sound still reaches the library.
-        """
-        audio_epoch = self.router.audio_kill_epoch
+        """All callers use the same admission path, including library-only renders."""
         duration = self.config.validate_duration(duration, kind="generated")
-        engine = model or "auto"
-        wants_layer = assign and target_layer not in (None, "none")
-        target = self._claim_target(target_layer) if wants_layer else None
-        if require_layer and wants_layer and target is None:
-            return _no_free_layer()
-        expected_take = target.take_version if target is not None else None
-        provenance: dict[str, Any] = {}
-        audio = self.router._call_engine(engine, prompt, duration, provider=provider, provenance=provenance)
-        if audio is None:
-            return {"status": "error", "error": "generation_failed", "message": "generation failed: no audio returned"}
-        if not self.router.is_audio_epoch_current(audio_epoch):
-            self.append_log("generation discarded after kill")
-            return {"status": "cancelled", "message": "generation discarded after kill"}
-
-        provider = provenance.get("provider", stable_audio.provider_for_engine(engine, provider))
-        engine = provenance.get("model", engine)
-        record = self._store_generated(audio, prompt, provider, engine, tags)
-        layer_slot = None
-        if target is not None:
-            layer_slot = self._assign(
-                target, expected_take, audio, label="generate", audio_epoch=audio_epoch,
-                prompt=prompt, provider=provider, engine=engine,
-            )
-        self.session.mode = Mode.RECORD
-        self.append_log(f"generated {record.id} via {provider}/{engine}")
-        return {
-            "status": "ok",
-            "sound": record.as_dict(),
-            "layer": layer_slot,
-            "message": _placement_message(wants_layer, layer_slot),
-        }
+        target = target_layer if assign else None
+        jobs = self.router.jobs
+        job = jobs.admit(description=prompt, provider=provider, target=target, required=require_layer,
+                         payload=["text", prompt, duration, provider, model, target, tags, require_layer],
+                         key=request_id)
+        reply = jobs.start(job, lambda j: self.router.render_generation(
+            j, model or "auto", prompt, duration, provider=provider, tags=tags,
+        ), message="generation queued", wait=wait)
+        return reply.payload() if isinstance(reply, ActionResult) else reply
 
     def stable_audio_modes(self) -> dict[str, Any]:
         return {
             "modes": [dict(mode) for mode in stable_audio.MODES],
+            "providers": stable_audio.capabilities(self.config.max_generated_seconds),
             "default_model": stable_audio.select_engine(
                 self.engine_registry, "auto", "auto", available=self._available_engines,
             ),
@@ -1201,114 +1379,88 @@ class OramRuntime:
         *,
         plugin_owned: bool = False,
         require_layer: bool = False,
+        wait: bool = True,
+        request_id: str = "",
     ) -> dict[str, Any]:
-        """Render a Stable Audio mode, store every clip, optionally assign the first.
-
-        With ``require_layer`` a request that asks for a layer is refused
-        before the (possibly paid) render when none is free. Raises
-        ValueError when the request names an empty source layer.
-        """
-        audio_epoch = self.router.audio_kill_epoch
-        source_layer = self._stable_audio_source(req)
-        duration = self.config.validate_duration(req.duration, kind="generated")
-        if req.mode == "inpaint" and source_layer is not None:
-            source_duration = float(source_layer.duration_seconds)
-            if source_duration > self.config.max_generated_seconds:
-                return {
-                    "status": "error",
-                    "error": "duration_exceeded",
-                    "message": (
-                        f"Stable Audio inpaint source layer is {source_duration:.1f}s, "
-                        f"over the {float(self.config.max_generated_seconds):.1f}s generated-audio limit"
-                    ),
-                }
-            duration = max(duration, source_duration)
-        if req.mode == "continue" and source_layer is not None and duration <= source_layer.duration_seconds:
-            duration = self.config.validate_duration(source_layer.duration_seconds + req.duration, kind="generated")
-
-        wants_layer = req.assign_layer and not plugin_owned and req.target_layer not in (None, "none")
-        target = self._claim_target(req.target_layer, source_layer=source_layer) if wants_layer else None
-        if require_layer and wants_layer and target is None:
-            return _no_free_layer()
-        expected_take = target.take_version if target is not None else None
-
-        params = stable_audio.engine_params(req, source_layer=source_layer, duration=duration)
-        engine = stable_audio.select_engine(self.engine_registry, req.model, req.provider)
+        engine = stable_audio.select_engine(self.engine_registry, req.model, req.provider, available=self._available_engines)
+        try:
+            stable_audio.validate_controls(req, engine, self.config.max_generated_seconds)
+        except ValueError as exc:
+            return ActionResult.reject(str(exc), "invalid_request").payload()
         provider = stable_audio.provider_for_engine(engine, req.provider)
-        provenance: dict[str, Any] = {}
-        audio = self.router._call_engine(
-            engine,
-            req.prompt,
-            duration,
-            source_layer,
-            intent=stable_audio.intent_for_mode(req.mode),
-            provider=provider if req.provider != "auto" else "",
-            parameters=params,
-            allow_mock_fallback=False,
-            provenance=provenance,
-        )
-        if audio is None:
-            return {
-                "status": "error",
-                "error": "generation_failed",
-                "message": f"Stable Audio {req.mode} failed or no SA3 engine is available",
-            }
-        if not self.router.is_audio_epoch_current(audio_epoch):
-            self.append_log("stable audio generation discarded after kill")
-            return {"status": "cancelled", "message": "generation discarded after kill"}
+        jobs = self.router.jobs
+        with self.mutate_lock:
+            source = self._stable_audio_source(req)
+            if source is not None:
+                if source.state == LayerState.RECORDING:
+                    return ActionResult.reject("source is recording", "busy").payload()
+                source = copy_layer(source)
+            duration = self.config.validate_duration(req.duration, kind="generated")
+            if req.mode == "inpaint" and source is not None:
+                if source.duration_seconds > self.config.max_generated_seconds:
+                    return ActionResult.reject("inpaint source exceeds generation limit", "duration_exceeded").payload()
+                duration = max(duration, source.duration_seconds)
+            if req.mode == "continue" and source is not None and duration <= source.duration_seconds:
+                duration = self.config.validate_duration(source.duration_seconds + req.duration, kind="generated")
+                if duration <= source.duration_seconds:
+                    return ActionResult.reject("no room to extend this source", "duration_exceeded").payload()
+            params = stable_audio.engine_params(req, source_layer=source, duration=duration)
+            if req.mode == "inpaint" and (not params["inpaint_ranges"] or any(
+                not 0 <= v["start"] < v["end"] <= (source.duration_seconds + 0.00005 if source else self.config.max_generated_seconds)
+                for v in params["inpaint_ranges"]
+            )):
+                return ActionResult.reject("select a valid inpaint region inside the source", "invalid_request").payload()
+            target = req.target_layer if req.assign_layer and not plugin_owned else None
+            if target == "source" and source is None:
+                return ActionResult.reject("no source layer to replace", "invalid_request").payload()
+            job = jobs.admit(description=req.prompt, provider=provider, target=target, source=source,
+                             required=require_layer, payload=["stable", req.model_dump(), plugin_owned, require_layer],
+                             key=request_id)
 
-        provider = provenance.get("provider", provider)
-        engine = provenance.get("model", engine)
-        tags = stable_audio.library_tags(req)
-        records = [
-            self._store_generated(clip, req.prompt, provider, engine, tags)
-            for clip in (audio, *provenance.get("variations", []))
-        ]
-        layer_slot = None
-        if target is not None:
-            layer_slot = self._assign(
-                target, expected_take, audio, label=f"stable audio {req.mode}", audio_epoch=audio_epoch,
-                prompt=req.prompt, provider=provider, parent=source_layer, engine=engine,
-            )
-        self.session.mode = Mode.RECORD
-        self.append_log(f"stable audio {req.mode}: {records[0].id} → layer {layer_slot or '-'} via {provider}/{engine}")
-        return {
-            "status": "ok" if len(records) == req.variation_count else "partial",
-            "sounds": [record.as_dict() for record in records],
-            "requested": req.variation_count,
-            "returned": len(records),
-            "sound": records[0].as_dict(),
-            "layer": layer_slot,
-            "message": _placement_message(wants_layer, layer_slot),
-            "mode": req.mode,
-            "engine": engine,
-        }
+        render_source = source
+
+        def prepare_input(job):
+            # Decode a caller-owned file once, outside the control lock but
+            # within the admission limit. It may disappear after the receipt.
+            from types import SimpleNamespace
+
+            from oram.audio.importer import MAX_UPLOAD_BYTES
+
+            nonlocal render_source, duration
+            path = Path(params.pop("init_audio_path")).expanduser()
+            if not path.is_file():
+                raise ValueError("audio file not found")
+            with path.open("rb") as file:
+                data = file.read(MAX_UPLOAD_BYTES + 1)
+            audio, rate = decode_audio_bytes(data, target_sample_rate=job.rate,
+                                             normalize_peak=req.mode not in {"continue", "inpaint"})
+            audio.flags.writeable = False
+            render_source = SimpleNamespace(id=job.id, buffer=audio, sample_rate=rate)
+            length = len(audio) / rate
+            if req.mode == "inpaint":
+                if any(item["end"] > length + 0.00005 for item in params["inpaint_ranges"]):
+                    raise ValueError("inpaint range outside the source")
+                duration = max(duration, length)
+            if req.mode == "continue" and duration <= length:
+                duration += length
+            if duration > min(380, self.config.max_generated_seconds):
+                raise ValueError("source and requested duration exceed the generation limit")
+
+        reply = jobs.start(job, lambda j: self.router.render_generation(
+            j, engine, req.prompt, duration, source=render_source, parent=source, intent=stable_audio.intent_for_mode(req.mode),
+            provider=provider, params=params, tags=stable_audio.library_tags(req), label=f"stable audio {req.mode}",
+        ), message=f"Stable Audio {req.mode} queued", wait=wait, prepare=prepare_input if req.init_audio_path else None)
+        return reply.payload() if isinstance(reply, ActionResult) else reply
 
     def _stable_audio_source(self, req: stable_audio.StableAudioRenderRequest):
         if req.init_audio_path:
             return None
         if req.mode in {"generate", "lora_mixer"} and req.source_layer is None:
             return None
-        layer = self.layers.get_layer(req.source_layer or "selected")
+        layer = self.layers.get_layer(req.source_layer if req.source_layer is not None else "selected")
         if layer.is_empty:
             raise ValueError(f"source layer {layer.slot + 1} is empty")
         return layer
-
-
-def _no_free_layer() -> dict[str, Any]:
-    return {
-        "status": "error",
-        "error": "no_empty_layer",
-        "message": "all layers are full; clear a layer first",
-    }
-
-
-def _placement_message(wanted_layer: bool, layer_slot: int | None) -> str:
-    if layer_slot is not None:
-        return f"placed on layer {layer_slot}"
-    if wanted_layer:
-        return "saved to the library; no layer was free"
-    return "saved to the library"
 
 
 def _query_devices() -> list:

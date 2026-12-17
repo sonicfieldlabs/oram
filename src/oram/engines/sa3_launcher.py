@@ -100,12 +100,12 @@ def embedded_runtime_available() -> bool:
 _launch_lock = threading.Lock()
 
 
-def start_sa3_server() -> str:
+def start_sa3_server(*, decoder: str = "same-s") -> str:
     with _launch_lock:
-        return _start_server()
+        return _start_server(decoder)
 
 
-def _start_server() -> str:
+def _start_server(decoder: str) -> str:
     """Start ORAM's built-in Stable Audio 3 local server in the background.
 
     Returns the base URL of the started server (e.g. 'http://127.0.0.1:8766').
@@ -130,6 +130,7 @@ def _start_server() -> str:
     env["GERMINATOR_PORT"] = str(port)
     env["GERMINATOR_ACTIVE_PROVIDER"] = provider
     env["GERMINATOR_DEFAULT_MODEL"] = default_model
+    env.setdefault("GERMINATOR_MLX_DECODER", decoder)
     import tempfile
     env.setdefault("GERMINATOR_ALLOWED_INPUT_ROOTS", tempfile.gettempdir())
     env.setdefault("GERMINATOR_OFFICIAL_REPO_DIR", vendor_dir)

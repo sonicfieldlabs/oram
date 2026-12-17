@@ -112,6 +112,12 @@ class StopRecordingAction(BaseModel):
     action: Literal["stop_recording"] = "stop_recording"
 
 
+class RetriggerAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["retrigger"] = "retrigger"
+    target: int | Literal["selected"] = "selected"
+
+
 class KillAudioAction(BaseModel):
     """immediately silence all ORAM audio activity."""
 
@@ -353,6 +359,7 @@ class ListenAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["listen"] = "listen"
+    provider: str = ""
     target: int | str = "selected"
     route: str = "hybrid"  # technical(spectral) / descriptive(llm) / speculative / hybrid
 
@@ -394,6 +401,7 @@ class RegenerateAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["regenerate"] = "regenerate"
+    provider: str = ""
 
 
 class NameSessionAction(BaseModel):
@@ -439,6 +447,7 @@ class ListenAgainAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["listen_again"] = "listen_again"
+    provider: str = ""
     target: int | str = "selected"
     route: str = "hybrid"
     engine: str = "auto"
@@ -559,6 +568,7 @@ class UnknownAction(BaseModel):
 OramAction = Annotated[
     RecordAction
     | StopRecordingAction
+    | RetriggerAction
     | KillAudioAction
     | OverdubAction
     | SelectLayerAction

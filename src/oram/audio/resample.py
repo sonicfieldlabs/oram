@@ -66,10 +66,8 @@ def _resample(audio: np.ndarray, source_sr: int, target_sr: int) -> np.ndarray:
 
     from scipy.signal import resample_poly
 
-    ratio = target_sr / source_sr
-    new_length = int(audio.shape[0] * ratio)
-    if new_length <= 0:
-        return np.zeros((0, audio.shape[1]), dtype=np.float32)
+    # The shortest non-empty capture must survive a downsample.
+    new_length = max(1, audio.shape[0] * target_sr // source_sr)
 
     fraction = Fraction(target_sr, source_sr).limit_denominator(1000)
     resampled = resample_poly(audio, fraction.numerator, fraction.denominator, axis=0).astype(np.float32)

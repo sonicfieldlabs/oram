@@ -1,5 +1,4 @@
-# Portable checks on every PR and on main. macOS Python and the Swift app build
-# run on main (and on a full manual run) to keep macOS minutes low on PRs.
+# Portable checks on every PR. Run Mac client tests on affected PRs and main.
 name: CI
 
 on:
@@ -11,6 +10,11 @@ on:
     - main
   workflow_dispatch:
     inputs:
+      benchmarks:
+        description: Collect audio timing distributions separately from pass/fail tests
+        type: boolean
+        required: false
+        default: false
       full:
         description: Run complete platform and release qualification (prefer local execution)
         type: boolean
@@ -98,17 +102,56 @@ jobs:
       - run: uv sync --locked --extra dev
       - run: uv run --locked --extra dev pytest -q
 
+  client-changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      mac: ${{ steps.changes.outputs.mac }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -z "$BASE" ]] || ! git diff --quiet "$BASE" "$GITHUB_SHA" -- \
+            apps/macos src pyproject.toml uv.lock tests/fixtures \
+            tests/VerifiedDownloadTests.swift tests/DaemonReconnectTests.swift \
+            tests/daemon_reconnect.py tests/download_transfer.py .github/workflows/ci.yml; then
+            echo "mac=true" >> "$GITHUB_OUTPUT"
+          fi
+
   swift-app:
-    if: github.event_name == 'push' || inputs.full
+    needs: client-changes
+    if: needs.client-changes.outputs.mac == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
-      - name: Build the macOS app (debug)
+      - name: Swift client and fake daemon
         working-directory: apps/macos
-        run: swift build
+        run: |
+          sw_vers
+          swift --version
+          xcrun --show-sdk-version
+          swift test --disable-xctest
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          python-version: "3.12"
+      - name: Authenticated daemon restart and stale results
+        run: |
+          M=apps/macos/Sources/ORAMApp
+          swiftc "$M"/Services/{DaemonClient,DaemonManager,DeviceWatcher}.swift "$M"/Models/Models.swift \
+            "$M"/Stores/AppStore.swift tests/DaemonReconnectTests.swift -o "$RUNNER_TEMP/reconnect-tests"
+          uv run --locked --extra dev python tests/daemon_reconnect.py "$RUNNER_TEMP/reconnect-tests"
+      - name: Verify update staging and collision handling
+        run: |
+          swiftc apps/macos/Sources/ORAMApp/Services/VerifiedDownload.swift tests/VerifiedDownloadTests.swift -o "$RUNNER_TEMP/download-tests"
+          python3 tests/download_transfer.py "$RUNNER_TEMP/download-tests"
 
   dashboard-syntax:
     runs-on: ubuntu-24.04
@@ -121,3 +164,28 @@ jobs:
         with:
           node-version: "22"
       - run: node --check src/oram/web/static/app.js
+      - run: node --test tests/dashboard-transport.test.mjs
+      - name: Offline Chromium interaction checks
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save --ignore-scripts --no-audit playwright@1.66.0
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/dashboard-browser.cjs
+
+  audio-benchmarks:
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmarks
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+      - run: uv run --locked --extra dev python docs/audit/probes.py --benchmarks-only > timings.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audio-timings-${{ github.sha }}
+          path: timings.jsonl
+          retention-days: 7
+          if-no-files-found: error
