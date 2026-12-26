@@ -16,6 +16,7 @@ from oram.engines.capabilities import (
 from oram.engines.registry import EngineRegistry
 from oram.engines.router import (
     EngineRouter,
+    EngineUnavailableError,
     HealthStatus,
     RoutingDecision,
     infer_intent_from_analysis,
@@ -377,7 +378,7 @@ class TestLegacyBridge:
         )
         assert decision.engine_id == "test-sfx"
 
-    def test_select_engine_v2_voice_override_with_router(self):
+    def test_legacy_voice_alias_never_selects_unnamed_tts(self):
         tts = _MockEngine(
             EngineSpec(
                 id="test-tts", provider=EngineProvider.ELEVENLABS,
@@ -389,9 +390,6 @@ class TestLegacyBridge:
         reg.register(tts)
         router = EngineRouter(reg)
 
-        decision = select_engine_v2(
-            analysis={},
-            user_mode="voice",
-            router=router,
-        )
-        assert decision.engine_id == "test-tts"
+        with pytest.raises(EngineUnavailableError, match="sound_effect"):
+            select_engine_v2(analysis={}, user_mode="voice", router=router)
+        assert router.route(GenerationRequest(prompt="test", engine_id="test-tts")).engine_id == "test-tts"

@@ -136,8 +136,6 @@ class EngineRouter:
 
         if request.provider and adapter.spec.provider != request.provider:
             raise EngineUnavailableError("routing decision conflicts with requested provider")
-        self._record_decision(decision)
-
         if not adapter.is_available():
             if request.engine_id:
                 raise EngineUnavailableError(f"requested engine {request.engine_id} is unavailable")
@@ -145,15 +143,22 @@ class EngineRouter:
             # request from a local engine to a cloud one (or between clouds)
             for alt_id in decision.alternatives:
                 alt = self._registry.get(alt_id)
-                if alt and alt.spec.provider == adapter.spec.provider and alt.is_available():
+                if (alt and alt.spec.provider == adapter.spec.provider and self._eligible_for_auto(alt)
+                        and alt.spec.supports_intent(request.intent) and alt.is_available()):
                     log.info("falling back to alternative engine: %s", alt_id)
                     adapter = alt
+                    decision = RoutingDecision(
+                        engine_id=alt_id, provider=alt.spec.provider.value,
+                        reason=f"{decision.engine_id} became unavailable", confidence=decision.confidence,
+                        intent=request.intent.value,
+                    )
                     break
             else:
                 raise EngineUnavailableError(
                     f"engine {decision.engine_id} and all same-provider alternatives unavailable"
                 )
 
+        self._record_decision(decision)
         log.info(
             "executing: engine=%s provider=%s reason=%s",
             decision.engine_id,
@@ -198,7 +203,7 @@ class EngineRouter:
 
     def get_history(self, limit: int = 10) -> list[RoutingDecision]:
         """return last N routing decisions."""
-        return list(self._history[-limit:])
+        return list(self._history[-limit:]) if limit > 0 else []
 
     @property
     def registry(self) -> EngineRegistry:
@@ -214,32 +219,17 @@ class EngineRouter:
     ) -> RoutingDecision:
         """find the best engine from a specific provider for the given intent."""
         engines = self._registry.get_by_provider(provider)
-        available = [e for e in engines if self._eligible_for_auto(e) and e.is_available()]
-
-        if not available:
-            raise EngineUnavailableError(f"no {provider.value} engine is available")
-
-        # prefer engines that match the intent
-        matching = [e for e in available if e.spec.supports_intent(intent)]
-        if matching:
-            best = self._rank_engines(matching, intent)[0]
-            alternatives = [e.spec.id for e in matching if e.spec.id != best.spec.id]
-            return RoutingDecision(
-                engine_id=best.spec.id,
-                provider=provider.value,
-                reason=f"best {provider.value} engine for {intent.value}",
-                confidence=0.9,
-                alternatives=alternatives,
-            )
-
-        # no intent match — use first available from this provider
-        best = available[0]
+        matching = [e for e in engines if self._eligible_for_auto(e)
+                    and e.spec.supports_intent(intent) and e.is_available()]
+        if not matching:
+            raise EngineUnavailableError(f"no {provider.value} engine is available for {intent.value}")
+        best, *others = self._rank_engines(matching, intent)
         return RoutingDecision(
             engine_id=best.spec.id,
             provider=provider.value,
-            reason=f"only available {provider.value} engine",
-            confidence=0.5,
-            alternatives=[e.spec.id for e in available[1:]],
+            reason=f"best {provider.value} engine for {intent.value}",
+            confidence=0.9,
+            alternatives=[e.spec.id for e in others],
         )
 
     def _route_by_intent(
@@ -248,31 +238,21 @@ class EngineRouter:
         analysis: dict | None = None,
     ) -> RoutingDecision:
         """find the best engine for a sonic intent across all providers."""
-        required_caps = INTENT_CAPABILITY_MAP.get(intent, [])
-        if not required_caps:
-            # unknown intent — try SFX as default
-            required_caps = [AudioCapability.TEXT_TO_SOUND_EFFECT]
-
-        # find all engines that have at least one matching capability
+        # Probe a multi-capability engine only once. Falling back to an
+        # arbitrary registered engine can send a texture request to TTS or
+        # charge for a text render when an audio edit was requested.
         candidates = []
-        for cap in required_caps:
+        seen = set()
+        for cap in INTENT_CAPABILITY_MAP.get(intent, []):
             for adapter in self._registry.get_by_capability(cap):
-                if self._eligible_for_auto(adapter) and adapter.is_available() and adapter not in candidates:
+                if adapter.spec.id in seen:
+                    continue
+                seen.add(adapter.spec.id)
+                if self._eligible_for_auto(adapter) and adapter.is_available():
                     candidates.append(adapter)
 
         if not candidates:
-            # last resort: any available engine
-            all_available = [e for e in self._registry.get_available() if self._eligible_for_auto(e)]
-            if not all_available:
-                raise RuntimeError("no engines available")
-            best = all_available[0]
-            return RoutingDecision(
-                engine_id=best.spec.id,
-                provider=best.spec.provider.value,
-                reason="only available engine (no capability match)",
-                confidence=0.3,
-                alternatives=[e.spec.id for e in all_available[1:]],
-            )
+            raise EngineUnavailableError(f"no engines available for {intent.value}")
 
         # rank candidates
         ranked = self._rank_engines(candidates, intent, analysis)
