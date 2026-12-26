@@ -23,7 +23,6 @@ from oram.dsp.util import (
     allpass_diffuser,
     equal_power_mix,
     feedback_comb,
-    wrap_tail_into_loop,
 )
 
 # Freeverb delay sets, tuned at 44100 Hz and scaled to the session rate.
@@ -71,17 +70,21 @@ def render_reverb_tail(
     returns (wet_body, wet_tail) where body has the input length.
     """
     dry = sanitize_signal(buffer)
+    rendered = _render_wet(dry, decay, sample_rate, width, predelay_ms)
+    return rendered[:len(dry)], rendered[len(dry):]
+
+
+def _render_wet(dry: np.ndarray, decay: str, sample_rate: int, width: float,
+                predelay_ms: float, include_tail: bool = True) -> np.ndarray:
     feedback, damp, tail_seconds = _DECAY_PRESETS.get(decay, _DECAY_PRESETS["medium"])
-    tail_samples = int(tail_seconds * sample_rate)
+    tail_samples = int(tail_seconds * sample_rate) if include_tail else 0
     predelay = max(0, int(predelay_ms * sample_rate / 1000.0))
 
-    mono_input = dry if dry.ndim == 1 else dry
     padded_len = dry.shape[0] + tail_samples
     if dry.ndim == 1:
         x = np.zeros(padded_len, dtype=np.float32)
         x[predelay:predelay + dry.shape[0]] = dry[: max(0, padded_len - predelay)]
-        wet_sig = _reverb_channel(x, sample_rate, feedback, damp, 0)
-        return wet_sig[: dry.shape[0]], wet_sig[dry.shape[0]:]
+        return _reverb_channel(x, sample_rate, feedback, damp, 0)
 
     channels = dry.shape[1]
     x = np.zeros((padded_len, channels), dtype=np.float32)
@@ -100,8 +103,7 @@ def render_reverb_tail(
         wet_sig[:, 0] = mid + side
         wet_sig[:, 1] = mid - side
 
-    del mono_input
-    return wet_sig[: dry.shape[0]], wet_sig[dry.shape[0]:]
+    return wet_sig
 
 
 def reverb(
@@ -126,29 +128,15 @@ def reverb(
     if wet <= 0.0 or dry.shape[0] == 0:
         return dry.copy()
 
-    wet_body, wet_tail = render_reverb_tail(
-        dry,
-        wet=wet,
-        decay=decay,
-        sample_rate=sample_rate,
-        width=width,
-        predelay_ms=predelay_ms,
-    )
-
-    if tail == "extend":
-        pad = ((0, wet_tail.shape[0]),) + ((0, 0),) * (dry.ndim - 1)
-        dry_ext = np.pad(dry, pad)
-        wet_sig = np.concatenate([wet_body, wet_tail], axis=0)
-        return sanitize_signal(equal_power_mix(dry_ext, wet_sig, wet))
-    if tail == "wrap":
-        wet_body = wrap_tail_into_loop(wet_body, wet_tail)
-
-    return sanitize_signal(equal_power_mix(dry, wet_body, wet))
+    rendered = _render_wet(dry, decay, sample_rate, width, predelay_ms, include_tail=tail != "cut")
+    return sanitize_signal(equal_power_mix(dry, rendered, wet, tail=tail))
 
 
 def spatial_far(
     buffer: np.ndarray,
     sample_rate: int = 44100,
+    *,
+    tail: str = "wrap",
 ) -> np.ndarray:
     """make a sound feel far away: lower volume + reverb + slight lowpass."""
     from oram.dsp.filter import lowpass
@@ -156,6 +144,6 @@ def spatial_far(
     # lower volume
     quiet = buffer * 0.4
     # add reverb
-    reverbed = reverb(quiet, wet=0.6, decay="long", sample_rate=sample_rate)
+    reverbed = reverb(quiet, wet=0.6, decay="long", sample_rate=sample_rate, tail=tail)
     # slight lowpass (distance absorbs highs)
     return lowpass(reverbed, cutoff_hz=3000, sample_rate=sample_rate)

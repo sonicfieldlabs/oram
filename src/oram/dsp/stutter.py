@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from oram.dsp.safety import sanitize_signal
+from oram.dsp.safety import sanitize_signal, smoothstep
 
 
 def stutter(
@@ -43,28 +43,31 @@ def stutter(
     rng = np.random.default_rng(seed)
 
     out = audio.copy()
-    fade_len = min(96, slice_len // 8)
-    fade_in = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+    fade_len = min(max(2, round(0.002 * sample_rate)), slice_len // 8)
+    fade_in = smoothstep(fade_len)
     if audio.ndim > 1:
         fade_in = fade_in[:, np.newaxis]
     fade_out = fade_in[::-1]
 
-    i = 1
-    while i < n_slices:
-        if rng.random() < prob:
-            src_start = (i - 1) * slice_len
-            source = audio[src_start:src_start + slice_len]
-            span = min(repeats, n_slices - i)
-            for r in range(span):
-                dst = (i + r) * slice_len
-                seg = out[dst:dst + slice_len]
-                m = min(seg.shape[0], source.shape[0])
-                seg[:m] = source[:m]
-                if m > 2 * fade_len:
-                    seg[:fade_len] *= fade_in
-                    seg[m - fade_len:m] *= fade_out
-            i += span
+    source = 0
+    remaining = 0
+    for dst in range(slice_len, n, slice_len):
+        continuation = source + slice_len
+        if not remaining and dst + slice_len <= n and rng.random() < prob:
+            source = dst - slice_len
+            remaining = repeats
+        if remaining and dst + slice_len <= n:
+            out[dst:dst + slice_len] = audio[source:source + slice_len]
+            remaining -= 1
         else:
-            i += 1
+            source = dst
+
+        # Crossfade the outgoing slice's natural continuation into the new
+        # slice. This also covers the return to dry audio and partial tail.
+        if continuation != source:
+            count = min(fade_len, n - dst)
+            seg = out[dst:dst + count]
+            seg *= fade_in[:count]
+            seg += audio[continuation:continuation + count] * fade_out[:count]
 
     return sanitize_signal(out)

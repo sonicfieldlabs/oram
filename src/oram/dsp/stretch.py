@@ -40,7 +40,7 @@ def time_stretch(
     falls back to a plain copy for degenerate inputs.
     """
     ratio = float(max(0.25, min(4.0, ratio)))
-    if abs(ratio - 1.0) < 1e-4 or buffer.shape[0] == 0:
+    if ratio == 1.0 or buffer.shape[0] == 0:
         return buffer.astype(np.float32, copy=True)
 
     if n_fft is None:
@@ -154,17 +154,17 @@ def _stretch_linked(buffer, ratio, rate, size):
     if len(x) < 4:
         return x[np.minimum((np.arange(length) / ratio).astype(int), len(x) - 1)].reshape(
             (length,) + buffer.shape[1:])
-    half = size // 2
-    hop = max(1, int(size * min(ratio, 1) / 4))
-    win = np.hanning(size).astype(np.float32)
-    out = np.zeros((length + 2 * size, x.shape[1]), np.float32)
-    weights = np.zeros(len(out), np.float32)
     # Separate isolated attacks so overlap-add cannot repeat or smear
     # them. Both channels use the same detector, masks and insertion points.
     sustain, attacks = _split_attacks(x, rate)
     # A kick can have a modest crest factor. Preserve the entrance of
     # any new phrase after silence, tapering into the vocoder sustain.
     envelope = np.max(np.abs(sustain), axis=1)
+    if not envelope.any():
+        # Silence and isolated percussion need no spectral processing.
+        result = np.zeros((length, x.shape[1]), np.float32)
+        _restore_attacks(result, attacks, ratio)
+        return result.reshape((length,) + buffer.shape[1:])
     active = np.flatnonzero(envelope > max(1e-7, envelope.max() * 1e-5))
     gaps = np.flatnonzero(np.diff(active, prepend=-1) > round(rate * 0.01))
     entrances = []
@@ -178,14 +178,23 @@ def _stretch_linked(buffer, ratio, rate, size):
         attack = sustain[p:p + width] * weight[:, None]
         sustain[p:p + width] -= attack
         attacks.append((p, 0, attack))
+    del active, envelope
+    half = size // 2
+    hop = max(1, int(size * min(ratio, 1) / 4))
+    win = np.hanning(size).astype(np.float32)
+    out = np.zeros((length + 2 * size, x.shape[1]), np.float32)
+    weights = np.zeros(len(out), np.float32)
     padding = 3 * size
     padded = np.pad(sustain, ((padding, padding), (0, 0)), mode="reflect")
+    del sustain
     windows = np.lib.stride_tricks.sliding_window_view(padded, size, axis=0)
     omega = np.arange(half + 1) * (2 * np.pi / size)
     centres = np.arange(-half, length + half, hop)
     prev = None
     rotation = np.zeros(half + 1)
     prev_centre = 0
+    # Rounding input centres yields only a few distinct frame advances.
+    phase_correction = {}
     win_sq = win * win
     for first in range(0, len(centres), 64):
         batch = centres[first:first + 64]
@@ -194,8 +203,10 @@ def _stretch_linked(buffer, ratio, rate, size):
         for frame, current in zip(spectra, inputs, strict=True):
             if prev is not None:
                 step = current - prev_centre
+                if step not in phase_correction:
+                    phase_correction[step] = np.exp(-1j * omega * step)
                 cross = (frame * prev.conj()).sum(axis=0)
-                error = np.angle(cross * np.exp(-1j * omega * step))
+                error = np.angle(cross * phase_correction[step])
                 rotation += (omega + error / step) * (hop - step)
                 magnitude = np.abs(frame).sum(axis=0)
                 peaks = np.flatnonzero((magnitude[1:-1] > magnitude[:-2]) &
@@ -217,11 +228,16 @@ def _stretch_linked(buffer, ratio, rate, size):
         result[lo:hi] = 0
         count = min(length - hi, max(2, round(rate * 0.002)))
         result[hi:hi + count] *= np.linspace(0, 1, count, dtype=np.float32)[:, None]
+    _restore_attacks(result, attacks, ratio)
+    return result.reshape((length,) + buffer.shape[1:])
+
+
+def _restore_attacks(result, attacks, ratio):
+    length = len(result)
     for index, offset, attack in attacks:
         start = min(length - 1, round(index * ratio)) - offset
         lo, hi = max(0, start), min(length, start + len(attack))
         result[lo:hi] += attack[lo - start:hi - start]
-    return result.reshape((length,) + buffer.shape[1:])
 
 
 def _split_attacks(x, rate):

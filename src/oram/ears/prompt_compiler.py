@@ -12,6 +12,7 @@ structure of every prompt:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from oram.ears.routes import ListeningReport
@@ -141,7 +142,7 @@ def compile_music_prompt(
     # style inference from rhythm
     if tech.rhythm == "dense rhythmic" or tech.rhythm == "regular":
         parts.append("rhythmic piece")
-    elif tech.pitch_tendency and "tonal" in tech.pitch_tendency:
+    elif tech.pitch_confidence > 0.65:
         parts.append("ambient drone")
     else:
         parts.append("ambient loop")
@@ -188,6 +189,7 @@ def compile_prompt(
     report: ListeningReport,
     engine: str,
     mix_context: MixContext | None = None,
+    *, duration: float | None = None,
 ) -> str:
     """compile engine-specific prompt from a listening report.
 
@@ -200,4 +202,7 @@ def compile_prompt(
         "music": compile_music_prompt,
     }
     compiler = compilers.get(engine, compile_sfx_prompt)
+    if duration is not None:
+        # Keep the analysis unchanged while describing the requested render.
+        report = replace(report, technical=replace(report.technical, duration=round(duration, 4)))
     return compiler(report, mix_context)

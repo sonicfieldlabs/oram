@@ -85,7 +85,9 @@ def restore_layer(
             layer.waveform_revision += 1
             layer._aa_cache = prepared
             layer._gain = None
-            layer._ended = snapshot.get("_ended", False) and layer.one_shot
+            # An inverse for an effect owns only its changed fields. Keep a
+            # finished hit silent unless a full take restores its transport.
+            layer._ended = snapshot.get("_ended", layer._ended) and layer.one_shot
             layer._swap_fade = None
             if not 0 <= layer.playhead < layer.length_samples:
                 layer.playhead, layer._phase = 0, 0.0

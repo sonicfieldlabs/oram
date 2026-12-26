@@ -44,8 +44,8 @@ def granular(
     base_grain = max(64, int(grain_size_ms * sample_rate / 1000))
     length = audio.shape[0]
 
-    if length < base_grain * 2:
-        return audio.copy()
+    if length < base_grain * 2 or wet <= 0.0:
+        return audio
 
     is_stereo = audio.ndim > 1
     density = float(np.clip(density, 0.0, 1.0))
@@ -68,8 +68,12 @@ def granular(
         grain_samples = int(base_grain * rng.uniform(0.7, 1.3))
         grain_samples = max(64, min(grain_samples, length - 1))
 
+        # Only the audible portion needs to fit. Moving the entire last
+        # grain backwards replays earlier audio even with jitter disabled.
+        out_end = min(position + grain_samples, length)
+        out_len = out_end - position
         read_start = position + int(rng.integers(-spray, spray + 1)) if spray > 0 else position
-        read_start = max(0, min(read_start, length - grain_samples))
+        read_start = max(0, min(read_start, length - out_len))
         grain = audio[read_start:read_start + grain_samples].copy()
 
         if reverse_prob > 0.0 and rng.random() < reverse_prob:
@@ -77,16 +81,15 @@ def granular(
 
         # Hann without its zero end-points: every sample a grain covers gets
         # non-zero weight, so coverage can never collapse to silence
-        window = np.hanning(grain_samples + 2)[1:-1].astype(np.float32)
+        grain = grain[:out_len]
+        window = np.hanning(grain_samples + 2)[1:out_len + 1].astype(np.float32)
         if is_stereo:
             grain *= window[:, np.newaxis]
         else:
             grain *= window
 
-        out_end = min(position + grain_samples, length)
-        out_len = out_end - position
-        output[position:out_end] += grain[:out_len]
-        weight[position:out_end] += window[:out_len]
+        output[position:out_end] += grain
+        weight[position:out_end] += window
 
         position += hop
 
@@ -112,6 +115,8 @@ def granular(
 def stretch_breathe(
     buffer: np.ndarray,
     sample_rate: int = 44100,
+    *,
+    tail: str = "wrap",
 ) -> np.ndarray:
     """stretch until it breathes: phase-vocoder stretch + granular smear + reverb.
 
@@ -135,4 +140,4 @@ def stretch_breathe(
     )
 
     # add reverb
-    return reverb(granulated, wet=0.4, decay="long", sample_rate=sample_rate)
+    return reverb(granulated, wet=0.4, decay="long", sample_rate=sample_rate, tail=tail)

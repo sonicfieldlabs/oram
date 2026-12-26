@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from oram.audio.resample import ensure_stereo_float32
-from oram.dsp.safety import smoothstep
+from oram.dsp.safety import repair_loop_seam_inplace, smoothstep
 
 
 def oversampled_peak(audio):
@@ -17,7 +17,8 @@ def oversampled_peak(audio):
         stop = min(len(audio), start + 65536)
         lo = max(0, start - 16)
         samples = resample_poly(audio[lo:stop + 16], 4, 1, axis=0)
-        peak = max(peak, float(np.max(np.abs(samples[4 * (start - lo):4 * (stop - lo)]))))
+        core = samples[4 * (start - lo):4 * (stop - lo)]
+        peak = max(peak, float(core.max()), -float(core.min()))
     return peak
 
 
@@ -105,8 +106,11 @@ class AudioNormalizer:
             if self._trim_enabled:
                 audio = self._trim_silence(audio)
             audio = self._apply_fades(audio, target)
+        elif policy == "loop":
+            repair_loop_seam_inplace(audio, target)
         method = "rms"
-        rms = np.sqrt(np.mean(np.square(audio, dtype=np.float64)))
+        power = np.einsum("ij,ij->", audio, audio, dtype=np.float64)
+        rms = np.sqrt(power / audio.size)
         db = 20 * np.log10(max(1e-10, rms))
         if integrated and len(audio) >= 0.4 * target and target >= 8000:
             import pyloudnorm
@@ -135,7 +139,7 @@ class AudioNormalizer:
             return audio  # all silence — keep as-is
 
         start = max(0, above[0] - 64)    # keep tiny pre-onset padding
-        end = min(len(mono), above[-1] + 64)
+        end = min(len(mono), above[-1] + 1 + 64)
         return audio[start:end]
 
     def _apply_fades(self, audio: np.ndarray, sample_rate: int) -> np.ndarray:

@@ -65,125 +65,55 @@ class ListeningReport:
     observations: list[str] = field(default_factory=list)
     layer_analyses: list[LayerAnalysis] = field(default_factory=list)
 
-def _windowed_spectral_centroid(mono: np.ndarray, sample_rate: int,
-                                 window_size: int = 4096,
-                                 hop: int = 2048) -> float:
-    """compute spectral centroid averaged over overlapping windows."""
-    centroids = []
-    length = len(mono)
-    if length < window_size:
-        # short buffer: single window over what exists instead of returning 0
-        window_size = max(64, 1 << int(np.log2(length)))
-        hop = window_size
-    for start in range(0, length - window_size + 1, hop):
-        frame = mono[start:start + window_size]
-        # apply hann window to reduce spectral leakage
-        windowed = frame * np.hanning(window_size)
-        fft = np.fft.rfft(windowed)
-        magnitudes = np.abs(fft)
-        freqs = np.fft.rfftfreq(window_size, 1.0 / sample_rate)
-        total_mag = np.sum(magnitudes)
-        if total_mag > 1e-10:
-            centroids.append(float(np.sum(freqs * magnitudes) / total_mag))
-    if not centroids:
-        return 0.0
-    return float(np.mean(centroids))
 
-
-def _spectral_flatness(mono: np.ndarray, window_size: int = 4096,
-                        hop: int = 2048) -> float:
-    """compute spectral flatness (Wiener entropy).
-
-    ratio of geometric mean to arithmetic mean of the power spectrum.
-    0 = purely tonal, 1 = white noise.
-    """
-    flatness_values = []
-    length = len(mono)
-    if length < window_size:
-        window_size = max(64, 1 << int(np.log2(length)))
-        hop = window_size
-    for start in range(0, length - window_size + 1, hop):
-        frame = mono[start:start + window_size]
-        windowed = frame * np.hanning(window_size)
-        power = np.abs(np.fft.rfft(windowed)) ** 2
-        # skip DC and near-zero bins
-        power = power[1:]
-        power = np.maximum(power, 1e-20)  # prevent log(0)
-        geo_mean = np.exp(np.mean(np.log(power)))
-        arith_mean = np.mean(power)
-        if arith_mean > 1e-20:
-            flatness_values.append(float(geo_mean / arith_mean))
-    if not flatness_values:
-        return 0.0
-    return float(np.clip(np.mean(flatness_values), 0.0, 1.0))
+def _measure_spectrum(result: AnalysisResult, mono: np.ndarray, sample_rate: int) -> None:
+    """Share bounded Hann transforms across the spectral measurements."""
+    size = min(4096, 1 << (len(mono) - 1).bit_length())
+    hop = size // 2
+    window = np.hanning(size)
+    freqs = np.fft.rfftfreq(size, 1.0 / sample_rate)
+    energy = np.zeros_like(freqs)
+    centroid_sum = flatness_sum = 0.0
+    count = 0
+    # Centre the first and last windows on the edges so an isolated attack
+    # on the very first or last sample isn't multiplied by a Hann zero.
+    last = ((len(mono) + hop - 1) // hop) * hop
+    for start in range(-hop, last, 32 * hop):
+        end = min(start + 32 * hop, last)
+        stop = end + hop
+        tile = mono[max(0, start):stop]
+        if start < 0 or stop > len(mono):
+            tile = np.pad(tile, (max(0, -start), max(0, stop - len(mono))))
+        frames = np.lib.stride_tricks.sliding_window_view(tile, size)[::hop]
+        magnitudes = np.abs(np.fft.rfft(frames * window, axis=1))
+        totals = magnitudes.sum(axis=1)
+        audible = totals > 1e-10
+        if not audible.any():
+            continue
+        count += int(audible.sum())
+        centroid_sum += float(((magnitudes * freqs).sum(axis=1)[audible] / totals[audible]).sum())
+        np.square(magnitudes, out=magnitudes)
+        energy += magnitudes.sum(axis=0)
+        power = np.maximum(magnitudes[audible, 1:], 1e-20)
+        flatness_sum += float((np.exp(np.log(power).mean(axis=1)) / power.mean(axis=1)).sum())
+    total = energy.sum()
+    if not count or total <= 1e-20:
+        return
+    result.spectral_centroid_hz = centroid_sum / count
+    result.spectral_flatness = float(np.clip(flatness_sum / count, 0, 1))
+    low, mid, high, top = np.searchsorted(freqs, [20, 300, 4000, 20000])
+    result.low_energy = float(energy[low:mid].sum() / total)
+    result.mid_energy = float(energy[mid:high].sum() / total)
+    result.high_energy = float(energy[high:top].sum() / total)
+    index = np.searchsorted(energy.cumsum(), 0.85 * total)
+    result.spectral_rolloff_hz = float(freqs[index])
 
 
 def _zero_crossing_rate(mono: np.ndarray, sample_rate: int) -> float:
-    """compute zero-crossing rate (crossings per second)."""
-    if len(mono) < 2:
-        return 0.0
-    signs = np.sign(mono)
-    # count sign changes
-    crossings = int(np.sum(np.abs(np.diff(signs)) > 0))
-    duration = len(mono) / sample_rate
-    return crossings / max(duration, 0.001)
-
-
-def _spectral_rolloff(mono: np.ndarray, sample_rate: int,
-                       threshold: float = 0.85) -> float:
-    """compute spectral rolloff — freq below which threshold% of energy sits."""
-    if len(mono) < 256:
-        return 0.0
-    fft = np.fft.rfft(mono)
-    power = np.abs(fft) ** 2
-    freqs = np.fft.rfftfreq(len(mono), 1.0 / sample_rate)
-    cumulative = np.cumsum(power)
-    total = cumulative[-1]
-    if total < 1e-20:
-        return 0.0
-    idx = np.searchsorted(cumulative, threshold * total)
-    idx = min(idx, len(freqs) - 1)
-    return float(freqs[idx])
-
-
-def _spectral_flux_onsets(mono: np.ndarray, sample_rate: int,
-                           frame_size: int = 1024,
-                           hop: int = 512) -> float:
-    """count onsets using spectral flux — more accurate than energy diff.
-
-    spectral flux measures the change in spectral shape between frames,
-    which is more robust to noise than raw energy differences.
-    """
-    length = len(mono)
-    num_frames = max(1, (length - frame_size) // hop)
-    if num_frames < 2:
-        return 0.0
-
-    prev_spectrum = None
-    flux_values = []
-    for i in range(num_frames):
-        start = i * hop
-        frame = mono[start:start + frame_size]
-        windowed = frame * np.hanning(frame_size)
-        spectrum = np.abs(np.fft.rfft(windowed))
-
-        if prev_spectrum is not None:
-            # half-wave rectified spectral flux (only increases count)
-            diff = spectrum - prev_spectrum
-            flux = float(np.sum(np.maximum(diff, 0.0)))
-            flux_values.append(flux)
-
-        prev_spectrum = spectrum
-
-    if not flux_values:
-        return 0.0
-
-    flux_arr = np.array(flux_values)
-    # adaptive threshold: mean + 1.5 * std
-    threshold = np.mean(flux_arr) + 1.5 * np.std(flux_arr)
-    onsets = int(np.sum(flux_arr > threshold))
-    duration = length / sample_rate
-    return float(onsets / max(duration, 0.01))
+    """A run of exact zeros between opposite signs is one crossing."""
+    signs = np.signbit(mono[mono != 0])
+    crossings = np.count_nonzero(signs[1:] != signs[:-1])
+    return float(crossings / max(len(mono) / sample_rate, 0.001))
 
 
 def analysis_mono(buffer: np.ndarray) -> tuple[np.ndarray, float]:
@@ -191,11 +121,13 @@ def analysis_mono(buffer: np.ndarray) -> tuple[np.ndarray, float]:
     if buffer.ndim == 1:
         return buffer, 1.0
     mono = buffer.mean(axis=1)
-    energy = np.mean(np.square(buffer, dtype=np.float64), axis=0)
+    if not len(mono):
+        return mono, 1.0
+    energy = np.einsum("ij,ij->j", buffer, buffer, dtype=np.float64) / len(mono)
     power = float(energy.mean())
     if not power:
         return mono, 1.0
-    retention = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64)) / power))
+    retention = float(np.sqrt(np.einsum("i,i->", mono, mono, dtype=np.float64) / len(mono) / power))
     return (buffer[:, int(energy.argmax())] if retention < 0.1 else mono), retention
 
 
@@ -216,39 +148,13 @@ def analyze_buffer(buffer: np.ndarray, sample_rate: int = 44100) -> AnalysisResu
     else:
         result.crest_factor = 0.0
 
-    # spectral centroid — windowed average over the full buffer
     if len(mono) > 256:
-        result.spectral_centroid_hz = _windowed_spectral_centroid(mono, sample_rate)
-
-    # energy bands
-    if len(mono) > 256:
-        fft_full = np.fft.rfft(mono)
-        freqs_full = np.fft.rfftfreq(len(mono), 1.0 / sample_rate)
-        mags = np.abs(fft_full)
-
-        low_mask = (freqs_full >= 20) & (freqs_full < 300)
-        mid_mask = (freqs_full >= 300) & (freqs_full < 4000)
-        high_mask = (freqs_full >= 4000) & (freqs_full < 20000)
-
-        total = np.sum(mags) + 1e-10
-        result.low_energy = float(np.sum(mags[low_mask]) / total)
-        result.mid_energy = float(np.sum(mags[mid_mask]) / total)
-        result.high_energy = float(np.sum(mags[high_mask]) / total)
-
-    # spectral flatness — tonal vs noisy
-    if len(mono) > 256:
-        result.spectral_flatness = _spectral_flatness(mono)
-
-    # zero-crossing rate
+        _measure_spectrum(result, mono, sample_rate)
     result.zero_crossing_rate = _zero_crossing_rate(mono, sample_rate)
-
-    # spectral rolloff
-    if len(mono) > 256:
-        result.spectral_rolloff_hz = _spectral_rolloff(mono, sample_rate)
-
-    # onset density — spectral flux (replaces energy-diff method)
     if len(mono) > 1024:
-        result.onset_density = _spectral_flux_onsets(mono, sample_rate)
+        from oram.ears.musical_features import _detect_onsets
+
+        result.onset_density = len(_detect_onsets(mono, sample_rate)) * sample_rate / len(mono)
 
     # dynamic range
     if result.peak > 0 and result.rms > 0:
@@ -263,11 +169,9 @@ def analyze_buffer(buffer: np.ndarray, sample_rate: int = 44100) -> AnalysisResu
     if len(mono) > sample_rate * 2:
         # compare first and second halves
         half = len(mono) // 2
-        corr = np.corrcoef(
-            mono[:min(half, sample_rate * 4)],
-            mono[half:half + min(half, sample_rate * 4)]
-        )[0, 1]
-        if abs(corr) > 0.7:
+        width = min(half, sample_rate * 4)
+        first, second = mono[:width], mono[half:half + width]
+        if np.ptp(first) and np.ptp(second) and abs(np.corrcoef(first, second)[0, 1]) > 0.7:
             result.fatigue_seconds = float(len(mono) / sample_rate * 0.8)
 
     return result

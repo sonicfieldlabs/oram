@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from oram.audio.layer import copy_layer
-from oram.audio.transport import marker_frame
+from oram.audio.transport import marker_frame, playback_transport
 from oram.command.jobs import GenerationJobs
 from oram.command.result import ActionResult, Outcome
 from oram.command.schemas import (
@@ -326,12 +326,13 @@ class ActionRouter:
     # --- selection / mute / solo / clear ---
 
     def _handle_retrigger(self, action: RetriggerAction) -> str:
-        from oram.audio.transport import playback_transport
-
         layer = self.layers.get_layer(action.target)
         with layer._buf_lock:
             if layer.is_empty or layer.state == LayerState.RECORDING:
                 return ActionResult.reject("retrigger needs a finished take")
+            if layer._ended:
+                # Changes made while a hit was silent have no outgoing sound to ramp from.
+                layer._gain = None
             layer.playhead = playback_transport(layer).start
             layer._phase = float(layer.playhead)
             layer._ended = False
@@ -477,28 +478,35 @@ class ActionRouter:
         with self.layers.edit_lock:
             if any(layer.state == LayerState.RECORDING or layer._effect_epoch != epoch for layer, epoch in jobs):
                 return cancelled
-            sources = [(layer, layer.take_version, layer.buffer, layer.sample_rate) for layer, _ in jobs]
+            sources = [(layer, layer.take_version, layer.buffer, layer.sample_rate, layer.one_shot) for layer, _ in jobs]
+        if action.parameters.wet == 0 and action.effect in {
+            "delay", "reverb", "chorus", "flanger", "phaser", "distortion", "bitcrush", "granular",
+        }:
+            # A fully dry pass must not repair seams, change levels or consume undo.
+            return ActionResult(f"{action.effect} unchanged", Outcome.UNCHANGED)
         speed = action.effect == "speed"
         rendered = [] if speed else [
-            self._render_effect(buf, rate, action, layer.slot) for layer, _, buf, rate in sources
+            self._render_effect(buf, rate, action, layer.slot, hit) for layer, _, buf, rate, hit in sources
         ]
         prepared = [
             self.layers.prepare_effect_sampler(sources[i][0], audio)
             for i, (audio, _) in enumerate(rendered)
         ]
         with self.layers.edit_lock:
-            if any(layer.state == LayerState.RECORDING or layer.take_version != version or layer._effect_epoch != epoch
-                   for (layer, version, _, _), (_, epoch) in zip(sources, jobs, strict=True)):
+            if any(layer.state == LayerState.RECORDING or layer.take_version != version
+                   or layer._effect_epoch != epoch or layer.one_shot != hit
+                   for (layer, version, _, _, hit), (_, epoch) in zip(sources, jobs, strict=True)):
                 return cancelled
             slots = [layer.slot for layer, _ in jobs]
             with self.history.step(action.effect, slots=slots, effect=action.effect) as step:
-                for i, (layer, _, source, _) in enumerate(sources):
+                for i, (layer, _, source, _, hit) in enumerate(sources):
                     if speed:
                         self._apply_playback_speed(layer, action.parameters.speed or 1.0)
                     else:
                         audio, updates = rendered[i]
                         self.layers.swap_buffer(
                             layer, audio, source_length=len(source), crossfade_ms=8.0, prepared=prepared[i],
+                            appended_tail=hit and action.effect in {"delay", "reverb", "spatial_far"},
                             metadata_update=lambda target, changes=updates: self._commit_dsp_metadata(
                                 target, action.effect, changes
                             ),
@@ -507,7 +515,7 @@ class ActionRouter:
             return ActionResult(f"{action.effect} unchanged", Outcome.UNCHANGED)
         return ActionResult(f"applied {action.effect} to {action.target}", changed=step.changed)
 
-    def _render_effect(self, buf, sr, action, slot):
+    def _render_effect(self, buf, sr, action, slot, one_shot):
         from oram.dsp.bitcrush import bitcrush
         from oram.dsp.chorus import chorus
         from oram.dsp.delay import delay
@@ -526,6 +534,7 @@ class ActionRouter:
         from oram.dsp.stutter import stutter
 
         params = action.parameters
+        tail = "extend" if one_shot else "wrap"
         metadata_updates: list[tuple[str, object]] = []
 
         if action.effect == "reverse":
@@ -536,21 +545,21 @@ class ActionRouter:
             metadata_updates.append(("pitch", semitones))
         elif action.effect == "lowpass":
             cutoff = params.cutoff_hz or 2000.0
-            buf = lowpass(buf, cutoff, sr, q=params.q)
+            buf = lowpass(buf, cutoff, sr, q=params.q, loop=not one_shot)
             metadata_updates.extend([("filter_type", "lowpass"), ("filter_cutoff_hz", cutoff)])
         elif action.effect == "highpass":
             cutoff = params.cutoff_hz or 4000.0
-            buf = highpass(buf, cutoff, sr, q=params.q)
+            buf = highpass(buf, cutoff, sr, q=params.q, loop=not one_shot)
             metadata_updates.extend([("filter_type", "highpass"), ("filter_cutoff_hz", cutoff)])
         elif action.effect == "bandpass":
             cutoff = params.cutoff_hz or 800.0
-            buf = bandpass(buf, center_hz=cutoff, q=params.q or 1.2, sample_rate=sr)
+            buf = bandpass(buf, center_hz=cutoff, q=params.q or 1.2, sample_rate=sr, loop=not one_shot)
             metadata_updates.extend([("filter_type", "bandpass"), ("filter_cutoff_hz", cutoff)])
         elif action.effect == "reverb":
             wet = params.wet if params.wet is not None else 0.4
             decay = params.decay or "medium"
             width = params.width if params.width is not None else (0.3 if params.narrow else 1.0)
-            buf = reverb(buf, wet=wet, decay=decay, sample_rate=sr, width=width)
+            buf = reverb(buf, wet=wet, decay=decay, sample_rate=sr, width=width, tail=tail)
             metadata_updates.append(("reverb_amount", wet))
         elif action.effect == "delay":
             buf = delay(
@@ -560,6 +569,7 @@ class ActionRouter:
                 wet=params.wet if params.wet is not None else 0.35,
                 pingpong=bool(params.pingpong),
                 sample_rate=sr,
+                tail=tail,
             )
         elif action.effect == "chorus":
             buf = chorus(
@@ -617,7 +627,7 @@ class ActionRouter:
             grain_ms = params.grain_size_ms or 120.0
             jitter = params.jitter if params.jitter is not None else 0.15
             buf = granular(buf, density=density, grain_size_ms=grain_ms,
-                           jitter=jitter, sample_rate=sr)
+                           jitter=jitter, sample_rate=sr, wet=params.wet if params.wet is not None else 0.6)
             metadata_updates.extend([
                 ("grain_density", density),
                 ("grain_size_ms", grain_ms),
@@ -636,14 +646,14 @@ class ActionRouter:
         elif action.effect == "spatial_near":
             buf = spatial_near(buf, sr)
         elif action.effect == "spatial_far":
-            buf = spatial_far(buf, sr)
+            buf = spatial_far(buf, sr, tail=tail)
         elif action.effect == "spatial_wide":
             buf = spatial_wide(buf, sr, width=params.width if params.width is not None else 1.5)
         elif action.effect == "stretch_breathe":
-            buf = stretch_breathe(buf, sr)
+            buf = stretch_breathe(buf, sr, tail=tail)
         else:
             raise ValueError(f"effect {action.effect} has no implementation")
-        blend = not self.layers.layers[slot].one_shot and action.effect not in {"fade_in", "fade_out"}
+        blend = not one_shot and action.effect not in {"fade_in", "fade_out"}
         buf = prepare_dsp_output(buf, sample_rate=sr, fade_edges=blend)
         if not len(buf):
             raise ValueError(f"{action.effect} returned no audio")
@@ -718,7 +728,10 @@ class ActionRouter:
             route = create_route(route_name, llm_adapter=None if provider == "local" else self.llm_adapter)
             snapshot = self._snapshot_layer_for_generation(layer)
             report = route.listen(snapshot.buffer, snapshot.sample_rate)
-            self._listening_reports[layer.id] = report
+            with self.layers.edit_lock:
+                if layer.take_version != snapshot.take_version:
+                    return
+                self._listening_reports[layer.id] = report
 
             # format observations
             tech = report.technical
@@ -819,6 +832,9 @@ class ActionRouter:
         with self.layers.edit_lock:
             if job.done.is_set() or job.detached:
                 return
+            if self.layers.layers[source_layer.slot].take_version != source_layer.take_version:
+                self.jobs.finish(job, "cancelled", "source changed while listening")
+                return
             self._listening_reports[source_layer.id] = report
 
         # 2. select engine
@@ -838,21 +854,19 @@ class ActionRouter:
         mix_ctx = None
         try:
             from oram.ears.mix_context import build_mix_context
-            active_layers = [
-                self._snapshot_layer_for_generation(l)
-                for l in self.layers.layers
-                if not l.is_empty
-            ]
+            with self.layers.edit_lock:
+                audible = [copy_layer(layer) for layer in self.layers.get_active_layers()
+                           if not layer._ended and layer.volume > 0]
+            active_layers = [self._snapshot_layer_for_generation(layer) for layer in audible]
             if active_layers:
                 mix_ctx = build_mix_context(active_layers, source_snapshot.sample_rate)
         except Exception:  # mix context is optional
             logger.debug("mix context unavailable", exc_info=True)
 
-        prompt = compile_prompt(report, decision.engine, mix_context=mix_ctx)
-        self._on_status(f"prompt: {prompt[:100]}...")
-
         duration = self._clamp_duration(action.duration or min(source_snapshot.duration_seconds * 1.2, 30.0),
                                         kind="generated")
+        prompt = compile_prompt(report, decision.engine, mix_context=mix_ctx, duration=duration)
+        self._on_status(f"prompt: {prompt[:100]}...")
         engine = action.engine if action.engine not in ("auto", "", "sfx", "voice", "music") else decision.engine
         self.render_generation(job, engine, prompt, duration, source=source_snapshot, parent=source_layer,
                                intent=action.intent, provider=provider, route=route_name, label="generate from layer")
@@ -1001,7 +1015,9 @@ class ActionRouter:
                         if source_audio.flags.writeable:
                             source_audio = source_audio.copy()
                     else:
-                        source_audio = np.asarray(source_layer.buffer, dtype=np.float32).copy()
+                        source_audio = np.asarray(source_layer.buffer, dtype=np.float32)
+                        if source_audio.flags.writeable:
+                            source_audio = source_audio.copy()
                         source_sample_rate = int(source_layer.sample_rate)
 
                 # build request
@@ -1058,8 +1074,11 @@ class ActionRouter:
 
                     if source_audio is None:
                         raise ValueError("edit requires source audio")
-                    rendered = ensure_stereo_float32(audio, rate, target_rate, normalize_peak=False)
                     original = ensure_stereo_float32(source_audio, source_sample_rate, target_rate, normalize_peak=False)
+                    rendered = ensure_stereo_float32(
+                        audio, rate, target_rate, normalize_peak=False,
+                        match_frames=len(original) if mode == "inpaint" else None,
+                    )
                     return splice_render(original, rendered, target_rate, mode,
                                          request.parameters.get("inpaint_ranges", []),
                                          result.metadata.get("continuation_format", "full"))
@@ -1348,80 +1367,51 @@ class ActionRouter:
             self._on_status(redact_text(f"history warning: {exc}"))
 
     def _snapshot_layer_for_generation(self, layer, max_seconds: float = 12.0):
-        """Copy a bounded layer window for listening, mix context, and source conditioning."""
-        with layer._buf_lock:
-            buffer = layer.buffer
-            sample_rate = int(layer.sample_rate)
-            channels = int(layer.channels)
-            playhead = int(layer.playhead)
-            duration_seconds = float(layer.duration_seconds)
-            loop_enabled = bool(layer.looper.enabled)
-            loop_start = int(layer.looper.start_offset)
-            loop_end = int(layer.looper.end_offset)
-            muted = bool(layer.muted)
-            solo = bool(layer.solo)
-            volume = float(layer.volume)
-            take_version = layer.take_version
-            is_empty = bool(layer.is_empty)
-            layer_id = layer.id
-            slot = layer.slot
+        """Listen to one bounded cycle at the actual playback pitch and direction.
 
-        audio = self._copy_generation_window(
-            buffer,
-            sample_rate=sample_rate,
-            channels=channels,
-            playhead=playhead,
-            loop_enabled=loop_enabled,
-            loop_start=loop_start,
-            loop_end=loop_end,
-            max_seconds=max_seconds,
-        )
+        Work on a private cursor. Explicit Stable Audio timeline edits take a
+        separate path that always uses the original, untransformed samples.
+        """
+        from oram.audio.mixer import Mixer, MixerWorkspace
+
+        voice = copy_layer(layer)
+        playback = playback_transport(voice)
+        limit = max(1, int(voice.sample_rate * max_seconds))
+        cycle = playback._replace(phase=0.0).remaining()
+        frames = 0 if voice.is_empty else min(limit, cycle)
+        # Keep the playhead window for long untrimmed recordings. Region
+        # selections and one-shots always start at their intended onset.
+        if cycle <= limit or voice.one_shot or voice.looper.enabled or voice.layer_mode == LayerMode.SAMPLER:
+            voice.playhead = playback.start
+            voice._phase = float(playback.start)
+            playback = playback._replace(phase=0.0)
+        voice._ended = False
+        first = playback.start + int(playback.phase)
+        _, _, fades = Mixer._source(voice, playback)
+        # Copy a contiguous window directly. A view would retain the entire
+        # recording for the lifetime of a potentially long generation job.
+        if (playback.speed == 1 and not playback.reverse and int(playback.phase) == playback.phase
+                and first + frames <= playback.end and not fades):
+            audio = voice.buffer[first:first + frames].copy()
+        elif frames:
+            if playback.speed > 1.001:
+                self.layers.refresh_antialias_cache(voice)
+            mixer = Mixer(voice.sample_rate)
+            block_size = min(2048, frames)
+            audio = np.empty((frames, voice.buffer.shape[1]), dtype=np.float32)
+            workspace = MixerWorkspace.create(block_size, channels=audio.shape[1])
+            for start in range(0, frames, block_size):
+                n = min(block_size, frames - start)
+                audio[start:start + n] = mixer._pull_block(voice, n, workspace)
+                mixer.advance_playhead(voice, n)
+        else:
+            audio = voice.buffer[:0]
+        audio.setflags(write=False)
         return SimpleNamespace(
-            id=layer_id,
-            slot=slot,
-            sample_rate=sample_rate,
-            channels=channels,
-            buffer=audio,
-            duration_seconds=float(audio.shape[0]) / sample_rate if sample_rate > 0 else duration_seconds,
-            muted=muted, solo=solo, volume=volume, take_version=take_version,
-            is_empty=is_empty or audio.shape[0] == 0,
+            id=voice.id, slot=voice.slot, sample_rate=voice.sample_rate, channels=voice.channels, buffer=audio,
+            duration_seconds=frames / voice.sample_rate, muted=voice.muted, solo=voice.solo,
+            volume=voice.volume, take_version=voice.take_version, is_empty=not frames,
         )
-
-    @staticmethod
-    def _copy_generation_window(
-        buffer: np.ndarray,
-        *,
-        sample_rate: int,
-        channels: int,
-        playhead: int,
-        loop_enabled: bool,
-        loop_start: int,
-        loop_end: int,
-        max_seconds: float,
-    ) -> np.ndarray:
-        length = int(buffer.shape[0])
-        if length <= 0:
-            return np.zeros((0, max(1, channels)), dtype=np.float32)
-
-        max_samples = max(1, int(max(1, sample_rate) * max_seconds))
-        if loop_enabled:
-            start = max(0, min(loop_start, length - 1))
-            end = loop_end if loop_end > start else length
-            end = max(start + 1, min(end, length))
-            segment = buffer[start:end]
-            if segment.shape[0] > max_samples:
-                segment = segment[:max_samples]
-            return np.asarray(segment, dtype=np.float32).copy()
-
-        if length <= max_samples:
-            return np.asarray(buffer, dtype=np.float32).copy()
-
-        start = int(playhead) % length
-        end = start + max_samples
-        if end <= length:
-            return np.asarray(buffer[start:end], dtype=np.float32).copy()
-
-        return np.concatenate((buffer[start:], buffer[:end - length]), axis=0).astype(np.float32, copy=False)
 
     def _target_for_recording(self, target: int | str) -> int | None:
         if target == "selected":

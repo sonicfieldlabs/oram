@@ -258,6 +258,7 @@ class LayerManager:
         expected_revision: int | None = None,
         prepared: FilteredRegion | None = None,
         crossfade_ms: float = 0.0,
+        appended_tail: bool = False,
     ) -> None:
         """atomically swap a layer's buffer + metadata under its lock.
 
@@ -283,8 +284,9 @@ class LayerManager:
             if crossfade_ms > 0.0 and old_buf.shape[0] > 0 and layer.sample_rate > 0:
                 fade = int(layer.sample_rate * crossfade_ms / 1000.0)
                 fade = min(fade, old_buf.shape[0], new_buf.shape[0])
-            if fade >= 2 and waiting_for_filter(layer, playback_transport(layer)):
-                fade = 0  # the pending sampler has no outgoing audio
+            playback = playback_transport(layer)
+            if fade >= 2 and (layer._ended or waiting_for_filter(layer, playback)):
+                fade = 0  # no outgoing audio
             swap_fade = self._capture_swap_fade(layer, fade) if fade >= 2 else None
             layer.buffer = new_buf
             if layer.sample_rate > 0:
@@ -292,7 +294,13 @@ class LayerManager:
             else:
                 layer.duration_seconds = 0.0
             layer._clock = None
-            if preserve_playhead and old_length:
+            if preserve_playhead and appended_tail and old_length:
+                # Adding echoes does not stretch the dry signal. In reverse the
+                # new tail precedes the old samples in playback coordinates.
+                extra = playback_transport(layer).end - playback.end if playback.reverse else 0
+                layer._phase = old_playhead + extra
+                layer.playhead = int(layer._phase)
+            elif preserve_playhead and old_length:
                 layer._phase = (old_playhead % old_length) * (len(new_buf) / old_length)
                 layer.playhead = int(layer._phase)
             else:
@@ -636,6 +644,7 @@ class LayerManager:
             layer.playhead = layer.looper.start_offset
             layer._phase = float(layer.playhead)
             layer._clock = None
+            layer._gain = None
         layer.one_shot = layer._ended = False
         layer.layer_mode = LayerMode.LOOPER
         layer.looper.enabled = True
@@ -962,13 +971,33 @@ def _mix_take_into(
     if count <= 0:
         count = 1
         first = int(round(phase))
-    source_times = np.arange(frames, dtype=np.float64)
-    for offset in range(0, count, 65536):
-        positions = first + offset + np.arange(min(65536, count - offset), dtype=np.float64)
-        times = np.clip((positions - phase) / speed, 0.0, frames - 1)
-        values = np.empty((positions.shape[0], buf.shape[1]), dtype=np.float32)
-        for channel in range(buf.shape[1]):
-            values[:, channel] = np.interp(times, source_times, take[:, min(channel, take.shape[1] - 1)])
-        steps = positions.astype(np.int64) % span
-        indices = end - 1 - steps if reverse else start + steps
-        np.add.at(buf, indices, values * gain)
+    region = buf[start:end]
+    if reverse:
+        region = region[::-1]
+    direct = speed == 1.0 and phase == first
+    # Bound both sides of the interpolation. np.interp converts its entire
+    # source channel to contiguous doubles, even for a tiny output window.
+    tile = max(1, int(65536 * min(speed, 1.0)))
+    for offset in range(0, count, tile):
+        n = min(tile, count - offset)
+        if direct:
+            values = take[offset:offset + n, :buf.shape[1]] * gain
+        else:
+            positions = first + offset + np.arange(n, dtype=np.float64)
+            times = np.clip((positions - phase) / speed, 0.0, frames - 1)
+            lo, hi = int(times[0]), min(frames, int(times[-1]) + 2)
+            source_times = np.arange(lo, hi, dtype=np.float64)
+            values = np.empty((n, buf.shape[1]), dtype=np.float32)
+            for channel in range(buf.shape[1]):
+                source = take[lo:hi, min(channel, take.shape[1] - 1)]
+                values[:, channel] = np.interp(times, source_times, source)
+            values *= gain
+        base = (first + offset) % span
+        if n > span:
+            # A short loop can revisit the same destination many times.
+            np.add.at(region, (base + np.arange(n)) % span, values)
+        else:
+            split = min(n, span - base)
+            region[base:base + split] += values[:split]
+            if split < n:
+                region[:n - split] += values[split:]

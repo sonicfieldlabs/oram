@@ -17,9 +17,10 @@ def sanitize_signal(buffer: np.ndarray, peak: float = 0.98) -> np.ndarray:
         return arr
 
     np.nan_to_num(arr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-    max_peak = float(np.max(np.abs(arr)))
-    if peak > 0.0 and max_peak > peak:
-        arr *= peak / max_peak
+    if peak > 0.0:
+        max_peak = max(float(arr.max()), -float(arr.min()))
+        if max_peak > peak:
+            arr *= peak / max_peak
     return arr
 
 
@@ -65,9 +66,15 @@ def join_loop_seam(
     length never changes.
     """
     arr = coerce_audio_buffer(buffer)
+    repair_loop_seam_inplace(arr, sample_rate, blend_ms)
+    return arr
+
+
+def repair_loop_seam_inplace(arr: np.ndarray, sample_rate: int, blend_ms: float = 4.0) -> None:
+    """Repair a private, finite stereo working copy before measuring gain."""
     length = arr.shape[0]
     if length < 8 or sample_rate <= 0 or blend_ms <= 0.0:
-        return arr
+        return
     blend = min(max(2, int(sample_rate * blend_ms / 1000.0)), length // 2)
     jump = arr[0] - arr[-1]  # per channel
     # Adjacent samples of a perfectly periodic bright tone need not
@@ -77,12 +84,25 @@ def join_loop_seam(
     slopes = np.percentile(np.abs(neighbours), 95, axis=0)
     jump = np.where(np.abs(jump) > 1.25 * slopes, jump, 0.0)
     if not np.any(np.abs(jump) > 1e-6):
-        return arr
-    ramp = smoothstep(blend)[:, np.newaxis]
-    half = (jump * 0.5)[np.newaxis, :]
-    arr[-blend:] += half * ramp           # tail rises/falls toward the midpoint
-    arr[:blend] -= half * (1.0 - ramp)    # head starts at the midpoint
-    return arr
+        return
+    ramp = smoothstep(blend)
+    # Never smear a nonzero edge into an intentionally silent lead or tail.
+    # For two active edges, split the correction symmetrically.
+    for channel, delta in enumerate(jump):
+        if not delta:
+            continue
+        head, tail = arr[:blend, channel], arr[-blend:, channel]
+        if not tail.any() or not head.any():
+            # Measure inward from the active edge. A fixed fade can erase
+            # the entire attack of an isolated impulse or a short click.
+            active = head if head.any() else tail[::-1]
+            extent = np.flatnonzero(np.abs(active) > abs(delta) * 0.01)[-1] + 1
+            count = blend if extent == blend else (extent + 1) // 2
+            if count > 1:
+                active[:count] *= ramp if count == blend else smoothstep(count)
+        else:
+            tail += delta * 0.5 * ramp
+            head -= delta * 0.5 * (1.0 - ramp)
 
 
 def smooth_edges(

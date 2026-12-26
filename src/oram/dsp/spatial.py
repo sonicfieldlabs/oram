@@ -37,7 +37,8 @@ def spatial_near(buffer: np.ndarray, sample_rate: int = 44100) -> np.ndarray:
     if audio.shape[0] < 32:
         return audio
 
-    sos = _high_shelf_sos(2.5, 3200.0, sample_rate)
+    # Forward/backward filtering applies the shelf twice.
+    sos = _high_shelf_sos(2.5 / 2, 3200.0, sample_rate)
     bright = np.empty_like(audio)
     for ch in range(audio.shape[1]):
         bright[:, ch] = sosfiltfilt(sos, audio[:, ch]).astype(np.float32)
