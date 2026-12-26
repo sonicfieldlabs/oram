@@ -33,7 +33,16 @@ float readSample (const float* sample) noexcept
 
 void writeSample (float* sample, float value) noexcept
 {
+    if (! std::isfinite (value))
+        value = 0.0f;
     __atomic_store (sample, &value, __ATOMIC_RELEASE);
+}
+
+void cleanSamples (float* samples, int count) noexcept
+{
+    for (int i = 0; i < count; ++i)
+        if (! std::isfinite (samples[i]))
+            samples[i] = 0.0f;
 }
 
 int markerFrame (double percent, int length)
@@ -243,7 +252,7 @@ void copyScalars (LayerType& dst, const LayerType& src) noexcept
 int convertedLength (int sourceLength, double ratio, int maxSamples, double& step)
 {
     const double exact = (double) sourceLength * ratio;
-    const int wanted = juce::jmax (1, juce::roundToInt (exact));
+    const int wanted = juce::jmax (1, juce::roundToInt (std::min (exact, maxSamples + 1.0)));
     const int frames = juce::jmin (wanted, juce::jmax (1, maxSamples));
     step = frames == wanted ? (double) sourceLength / (double) frames : 1.0 / ratio;
     return frames;
@@ -269,6 +278,7 @@ void OramAudioCore::resample (const float* source, int sourceLength, float* dest
     {
         for (int i = 0; i < destLength; ++i)
             dest[i] = i < sourceLength ? source[i] : (circular ? source[i % sourceLength] : 0.0f);
+        cleanSamples (dest, destLength);
         return;
     }
 
@@ -282,13 +292,12 @@ void OramAudioCore::resample (const float* source, int sourceLength, float* dest
     const int reach = (int) std::ceil (halfWidth);
     const int taps = 2 * reach + 1;
 
-    // Polyphase kernels: one row per fractional source position (phases + 1
-    // rows, so row p + 1 always exists), each normalised to unit DC gain. An
-    // output is the blend of two adjacent rows, i.e. two contiguous dot
-    // products instead of a table lookup per tap.
+    // Each polyphase kernel has unit DC gain. An exact integer step
+    // (e.g. 2x playback) uses only row zero, with no interpolation.
     constexpr int phases = 256;
-    std::vector<float> kernels ((size_t) (phases + 1) * (size_t) taps);
-    for (int p = 0; p <= phases; ++p)
+    const int rows = juce::exactlyEqual (step, std::floor (step)) ? 1 : phases + 1;
+    std::vector<float> kernels ((size_t) rows * (size_t) taps);
+    for (int p = 0; p < rows; ++p)
     {
         auto* row = kernels.data() + (size_t) p * (size_t) taps;
         const double fraction = (double) p / phases;
@@ -311,16 +320,17 @@ void OramAudioCore::resample (const float* source, int sourceLength, float* dest
     // the source with `reach` samples of halo on both sides (wrapped for a
     // loop, silent otherwise), so every window is contiguous
     std::vector<float> padded ((size_t) sourceLength + 2u * (size_t) reach + 1u, 0.0f);
-    std::copy (source, source + sourceLength, padded.begin() + reach);
+    std::transform (source, source + sourceLength, padded.begin() + reach,
+                    [] (float x) { return std::isfinite (x) ? x : 0.0f; });
     if (circular)
     {
         for (int k = 0; k < reach; ++k)
         {
             const int before = ((-reach + k) % sourceLength + sourceLength) % sourceLength;
-            padded[(size_t) k] = source[before];
+            padded[(size_t) k] = padded[(size_t) (reach + before)];
         }
         for (int k = 0; k <= reach; ++k)
-            padded[(size_t) (sourceLength + reach + k)] = source[k % sourceLength];
+            padded[(size_t) (sourceLength + reach + k)] = padded[(size_t) (reach + k % sourceLength)];
     }
 
     auto dot = [taps] (const float* x, const float* w)
@@ -357,8 +367,7 @@ void OramAudioCore::resample (const float* source, int sourceLength, float* dest
         const float* window = padded.data() + base; // padded[base] is source[base - reach]
         const float* lower = kernels.data() + (size_t) row * (size_t) taps;
         const float lowerSum = dot (window, lower);
-        const float upperSum = dot (window, lower + taps);
-        dest[i] = lowerSum + (upperSum - lowerSum) * blend;
+        dest[i] = blend > 0.0f ? lowerSum + (dot (window, lower + taps) - lowerSum) * blend : lowerSum;
     }
 }
 
@@ -367,7 +376,7 @@ void OramAudioCore::prepare (double newSampleRate, int, int channelCount)
 {
     const juce::ScopedLock edit (editLock);
 
-    const double rate = newSampleRate > 0.0 && std::isfinite (newSampleRate) ? newSampleRate : 44100.0;
+    const double rate = newSampleRate > 0.0 && newSampleRate <= 768000.0 ? newSampleRate : 44100.0;
     const int newMax = maxSamplesFor (rate);
     const bool rateChanged = ! juce::exactlyEqual (rate, sampleRate);
 
@@ -481,6 +490,7 @@ void OramAudioCore::receive() const noexcept
             continue;
         auto& layer = layers[i];
         layer.playhead = voice.playhead;
+        layer.awaitingPlayback = voice.awaitingPlayback;
         layer.smoothedLeftGain = voice.smoothedLeftGain;
         layer.smoothedRightGain = voice.smoothedRightGain;
         peaks[i] = voice.peak;
@@ -504,20 +514,6 @@ void OramAudioCore::sendProgress() noexcept
     writing = middle.exchange (writing | dirty) & ~dirty;
 }
 
-template <typename Voices>
-void OramAudioCore::prime (Voices& voices, int index) noexcept
-{
-    auto& layer = voices[(size_t) index];
-    layer.playhead = regionStart (layer);
-    const auto anySolo = std::any_of (voices.begin(), voices.end(), [] (const auto& other)
-    {
-        return other.solo && other.lengthSamples > 0;
-    });
-    const auto audible = anySolo ? layer.solo : ! layer.muted;
-    layer.smoothedLeftGain = audible ? panLeftGain (layer.pan) * layer.volume : 0.0f;
-    layer.smoothedRightGain = audible ? panRightGain (layer.pan) * layer.volume : 0.0f;
-}
-
 void OramAudioCore::adopt (const BlockState& command) noexcept
 {
     if (command.serial == render.serial)
@@ -529,7 +525,7 @@ void OramAudioCore::adopt (const BlockState& command) noexcept
         const auto& live = render.voices[i];
         const bool same = voice.revision == live.revision && command.reset == render.reset;
         // Stop and Overdub can both arrive before the next block. The
-        // first take was never audible, so preserve its primed onset gain.
+        // fresh take still needs its own onset and start cursor.
         const bool fresh = render.recording == (int) i && ! render.dub;
         const bool continueDub = ! fresh && command.recording == (int) i && command.dub
             && command.reset == render.reset && voice.revision == live.revision + 1
@@ -537,6 +533,7 @@ void OramAudioCore::adopt (const BlockState& command) noexcept
         if (same || continueDub)
         {
             voice.playhead = live.playhead;
+            voice.awaitingPlayback = live.awaitingPlayback;
             voice.smoothedLeftGain = live.smoothedLeftGain;
             voice.smoothedRightGain = live.smoothedRightGain;
             if (same)
@@ -550,7 +547,7 @@ void OramAudioCore::adopt (const BlockState& command) noexcept
             next.remaining = render.remaining;
         }
         if (same && render.recording == (int) i && command.recording != (int) i && ! render.dub)
-            prime (next.voices, (int) i);
+            voice.playhead = regionStart (voice);
     }
     render = next;
 }
@@ -566,7 +563,7 @@ public:
           left (owner.layers[(size_t) slot].audio.getReadPointer (0)),
           right (owner.layers[(size_t) slot].audio.getReadPointer (1)),
           saved (new float[2 * (size_t) frames]),
-          copied (new std::atomic<bool>[(frames + group - 1) / group] {})
+          copied (new std::atomic<bool>[(size_t) ((frames + group - 1) / group)] {})
     {
         static_assert (std::atomic<bool>::is_always_lock_free && std::atomic<FrozenOverdub*>::is_always_lock_free);
     }
@@ -616,13 +613,13 @@ public:
     void preserve (int position) noexcept
     {
         const auto index = position / group;
-        if (copied[index].load (std::memory_order_relaxed))
+        if (copied[(size_t) index].load (std::memory_order_relaxed))
             return;
         const auto start = index * group;
         const auto count = std::min (group, length - start);
         std::copy_n (left + start, count, saved.get() + start);
         std::copy_n (right + start, count, saved.get() + length + start);
-        copied[index].store (true, std::memory_order_release);
+        copied[(size_t) index].store (true, std::memory_order_release);
     }
 
     void copy (juce::AudioBuffer<float>& dest, int start, int count) const
@@ -641,7 +638,7 @@ public:
                 l[offset + j] = readSample (left + first + j);
                 r[offset + j] = readSample (right + first + j);
             }
-            if (copied[first / group].load (std::memory_order_acquire))
+            if (copied[(size_t) (first / group)].load (std::memory_order_acquire))
             {
                 std::copy_n (saved.get() + first, size, l + offset);
                 std::copy_n (saved.get() + length + first, size, r + offset);
@@ -677,6 +674,10 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
         snapshot->beginBlock (render);
     auto* left = buffer.getWritePointer (0);
     auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : left;
+    // Invalid samples must not reach the monitor or persist on every lap.
+    cleanSamples (left, numSamples);
+    if (right != left)
+        cleanSamples (right, numSamples);
 
     const float smoothing = (float) std::exp (-1.0 / (0.005 * juce::jmax (1.0, render.rate)));
 
@@ -708,9 +709,17 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
             const auto length = regionLength (layer);
             const auto phase = layer.playhead - start;
             const auto audible = anySolo ? layer.solo : ! layer.muted;
-            voices[count++] = { &layer, start, length, phase >= 0 && phase < length ? phase : 0,
-                                audible ? panLeftGain (layer.pan) * layer.volume : 0.0f,
-                                audible ? panRightGain (layer.pan) * layer.volume : 0.0f };
+            const float targetLeft = audible ? panLeftGain (layer.pan) * layer.volume : 0.0f;
+            const float targetRight = audible ? panRightGain (layer.pan) * layer.volume : 0.0f;
+            // Only the first rendered range knows the final mix, including
+            // mute, solo or gain edits made after import, recall or Stop.
+            if (layer.awaitingPlayback)
+            {
+                layer.smoothedLeftGain = targetLeft;
+                layer.smoothedRightGain = targetRight;
+                layer.awaitingPlayback = false;
+            }
+            voices[count++] = { &layer, start, length, phase >= 0 && phase < length ? phase : 0, targetLeft, targetRight };
         }
 
         for (int sample = offset; sample < offset + frames; ++sample)
@@ -783,7 +792,7 @@ void OramAudioCore::process (juce::AudioBuffer<float>& buffer, float inputMonito
         if (render.remaining == 0)
         {
             if (! render.dub)
-                prime (voicesForBlock, render.recording);
+                layer.playhead = regionStart (layer);
             render.recording = -1;
         }
     }
@@ -888,9 +897,9 @@ bool OramAudioCore::startRecordingSelected (bool shouldOverdub, double duration,
                 saved.copyFrom (ch, 0, layers[(size_t) slot].audio, ch, 0, length);
         }
     }
-    else if (history != nullptr || capacity < maxSamples)
+    else if (history != nullptr || capacity < frames)
     {
-        fresh.setSize (2, maxSamples);
+        fresh.setSize (2, frames);
     }
 
     {
@@ -948,7 +957,10 @@ void OramAudioCore::finishRecording() noexcept
     publish (true);
     receive();
     if (recordingLayerIndex >= 0 && ! overdub)
-        prime (layers, recordingLayerIndex);
+    {
+        auto& layer = layers[(size_t) recordingLayerIndex];
+        layer.playhead = regionStart (layer);
+    }
     recordingLayerIndex = -1;
     recordFramesRemaining = 0;
     overdub = false;
@@ -1106,141 +1118,200 @@ bool OramAudioCore::changeSelectedSpeed (float speed, HistoryEntry* history)
     return writeBackSelectedAudio (resampled, newLength, target, true, history);
 }
 
-bool OramAudioCore::filterSelected (bool highpass, float cutoffHz, HistoryEntry* history)
+namespace
 {
-    juce::AudioBuffer<float> work;
-    int length = 0;
-    EditTarget target {};
-    if (! snapshotSelectedAudio (work, length, target))
-        return false;
-    const double sr = target.rate;
+using Filter = OramAudioCore::Filter;
 
-    // second-order Butterworth biquad (RBJ) run forward then backward for zero
-    // phase. Two passes square the magnitude, which would put the requested
-    // cutoff at -6 dB; designing each pass with its corner moved by
-    // (sqrt2 - 1)^(1/4) in the prewarped domain puts the combined -3 dB point
-    // back on the requested frequency (24 dB/oct overall).
-    cutoffHz = std::isfinite (cutoffHz) ? juce::jlimit (20.0f, (float) sr * 0.45f, cutoffHz) : 1000.0f;
-    const double cornerShift = std::pow (juce::MathConstants<double>::sqrt2 - 1.0, 0.25);
-    const double warped = std::tan (juce::MathConstants<double>::pi * (double) cutoffHz / sr);
-    const double perPass = highpass ? warped * cornerShift : warped / cornerShift;
-    const double w0 = 2.0 * std::atan (perPass);
-    const double cosw0 = std::cos (w0);
-    const double sinw0 = std::sin (w0);
-    const double q = juce::MathConstants<double>::sqrt2 * 0.5; // Butterworth Q
-    const double alpha = sinw0 / (2.0 * q);
+void filterLoop (juce::AudioBuffer<float>& audio, Filter type, double cutoffHz, double resonance, double rate)
+{
+    // Default low/high passes are zero phase. A requested Q is the peak
+    // of a single RBJ section, so running it twice would exaggerate it.
+    const bool highpass = type == Filter::highpass;
+    const bool bandpass = type == Filter::bandpass;
+    const bool zeroPhase = ! bandpass && ! (resonance > 0.0);
+    const double q = zeroPhase ? std::sqrt (0.5)
+                    : resonance > 0.0 ? juce::jlimit (0.1, 12.0, resonance) : 1.2;
+    const double cutoff = std::min (std::max (20.0, cutoffHz), 0.49 * rate);
+    auto w0 = juce::MathConstants<double>::twoPi * cutoff / rate;
+    if (zeroPhase)
+    {
+        // Compensate for squaring the magnitude so the combined corner
+        // stays at -3 dB in the bilinear-prewarped domain.
+        const double shift = std::pow (std::sqrt (2.0) - 1.0, 0.25);
+        w0 = 2.0 * std::atan (std::tan (w0 * 0.5) * (highpass ? shift : 1.0 / shift));
+    }
 
-    double b0, b1, b2;
-    if (highpass)
-    {
-        b0 = (1.0 + cosw0) * 0.5;
-        b1 = -(1.0 + cosw0);
-        b2 = (1.0 + cosw0) * 0.5;
-    }
-    else
-    {
-        b0 = (1.0 - cosw0) * 0.5;
-        b1 = 1.0 - cosw0;
-        b2 = (1.0 - cosw0) * 0.5;
-    }
+    const double cosine = std::cos (w0);
+    const double alpha = std::sin (w0) / (2.0 * q);
     const double a0 = 1.0 + alpha;
-    const double a1 = -2.0 * cosw0;
-    const double a2 = 1.0 - alpha;
-    const float nb0 = (float) (b0 / a0), nb1 = (float) (b1 / a0), nb2 = (float) (b2 / a0);
-    const float na1 = (float) (a1 / a0), na2 = (float) (a2 / a0);
-    const float gainComp = highpass ? 0.85f : 1.0f;
+    const double a1 = -2.0 * cosine / a0;
+    const double a2 = (1.0 - alpha) / a0;
+    const double b0 = (bandpass ? alpha : 0.5 * (1.0 + (highpass ? cosine : -cosine))) / a0;
+    const double b1 = bandpass ? 0.0 : (highpass ? -2.0 : 2.0) * b0;
+    const double b2 = bandpass ? -b0 : b0;
 
-    auto biquadPass = [&] (float* data, int n)
+    // Each pass begins in the loop's steady state, even for a single
+    // frame. Let the slowest pole decay for 20 time constants. Keep the
+    // coefficients and delay registers in double precision at low corners.
+    const auto discriminant = a1 * a1 - 4.0 * a2;
+    const auto radius = discriminant < 0.0 ? std::sqrt (a2) : 0.5 * (std::abs (a1) + std::sqrt (discriminant));
+    const int warmup = (int) std::ceil (-20.0 / std::log (juce::jlimit (1.0e-9, 1.0 - 1.0e-7, radius)));
+    const int length = audio.getNumSamples();
+    auto pass = [=] (float* data, bool backwards)
     {
-        float x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-        for (int i = 0; i < n; ++i)
+        double z1 = 0, z2 = 0;
+        auto tick = [&] (double x)
         {
-            const float x0 = data[i];
-            const float y0 = nb0 * x0 + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2;
-            x2 = x1; x1 = x0; y2 = y1; y1 = y0;
-            data[i] = y0;
+            const double y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
+        };
+        for (int i = warmup; i > 0; --i)
+        {
+            const auto index = (i - 1) % length;
+            tick (data[backwards ? index : length - 1 - index]);
+        }
+        for (int i = 0; i < length; ++i)
+        {
+            auto& sample = data[backwards ? length - 1 - i : i];
+            sample = (float) tick (sample);
         }
     };
 
     for (int channel = 0; channel < 2; ++channel)
     {
-        auto* data = work.getWritePointer (channel);
-        biquadPass (data, length);
-        std::reverse (data, data + length);
-        biquadPass (data, length);
-        std::reverse (data, data + length);
-        if (gainComp != 1.0f)
-            juce::FloatVectorOperations::multiply (data, gainComp, length);
+        auto* data = audio.getWritePointer (channel);
+        pass (data, false);
+        if (zeroPhase)
+            pass (data, true);
     }
-
-    return writeBackSelectedAudio (work, length, target, false, history);
+    if (highpass)
+        audio.applyGain (0.85f);
 }
 
-bool OramAudioCore::reverbSelected (float wet, HistoryEntry* history)
+void guardEffectPeak (juce::AudioBuffer<float>& audio)
+{
+    for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+        cleanSamples (audio.getWritePointer (ch), audio.getNumSamples());
+    // One gain for both channels. Resonant peaks and overlapping reverb
+    // tails can otherwise grow without bound across successive edits.
+    const auto peak = audio.getMagnitude (0, audio.getNumSamples());
+    if (peak > 1.0f)
+        audio.applyGain (1.0f / peak);
+}
+}
+
+bool OramAudioCore::filterSelected (Filter type, float cutoffHz, float resonance, HistoryEntry* history)
 {
     juce::AudioBuffer<float> work;
     int length = 0;
     EditTarget target {};
     if (! snapshotSelectedAudio (work, length, target))
         return false;
-    const double sr = target.rate;
+    const juce::ScopedNoDenormals noDenormals;
+    filterLoop (work, type, cutoffHz, resonance, target.rate);
+    guardEffectPeak (work);
+    return writeBackSelectedAudio (work, length, target, false, history);
+}
+
+bool OramAudioCore::reverbSelected (float wet, HistoryEntry* history, Decay decay, float width, bool distant)
+{
+    juce::AudioBuffer<float> work;
+    int length = 0;
+    EditTarget target {};
+    if (! snapshotSelectedAudio (work, length, target))
+        return false;
 
     wet = std::isfinite (wet) ? juce::jlimit (0.0f, 1.0f, wet) : 0.0f;
+    if (wet == 0.0f && ! distant)
+        return true;
+    width = std::isfinite (width) ? juce::jlimit (0.0f, 2.0f, width) : 1.0f;
 
-    // Schroeder network: 4 parallel feedback combs + 2 series allpasses,
-    // per channel, right channel detuned for stereo width. A real tail
-    // instead of a single slapback echo.
-    const double scale = sr / 44100.0;
-    const int combBase[4] = { 1116, 1188, 1277, 1356 };
-    const int apBase[2] = { 556, 441 };
-    const float combFb = 0.78f;
-    const float apGain = 0.5f;
-
-    std::vector<float> line;
+    // Match the daemon's damped combs, diffusion, predelay and decay
+    // presets. Render past the end and fold the tail into the next laps.
+    const juce::ScopedNoDenormals noDenormals;
+    const double scale = target.rate / 44100.0;
+    constexpr int combBase[] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+    constexpr int apBase[] = { 556, 441, 341, 225 };
+    struct Room { float feedback, damping; double tail; };
+    const auto room = decay == Decay::shortRoom ? Room { 0.72f, 0.45f, 0.8 }
+                    : decay == Decay::longRoom ? Room { 0.86f, 0.22f, 3.2 }
+                    : Room { 0.80f, 0.32f, 1.6 };
+    const int predelay = (int) (0.012 * target.rate);
+    const int total = length + (int) (room.tail * target.rate);
+    const auto theta = wet * juce::MathConstants<float>::halfPi;
+    const float dryGain = wet >= 1.0f ? 0.0f : std::cos (theta);
+    const float wetGain = std::sin (theta);
+    // Reuse one plane for the usual full-width wash. Only a width change
+    // needs both wet channels at once for the mid/side mix.
+    const bool adjustWidth = ! juce::exactlyEqual (width, 1.0f);
+    std::vector<float> line, sum, wetLeft;
     for (int channel = 0; channel < 2; ++channel)
     {
-        auto* data = work.getWritePointer (channel);
+        const auto* data = work.getReadPointer (channel);
+        sum.assign ((size_t) total, 0.0f);
         const int spread = channel == 1 ? 23 : 0;
-
-        std::vector<float> combSum ((size_t) length, 0.0f);
-        for (int c = 0; c < 4; ++c)
+        for (int base : combBase)
         {
-            const int d = juce::jmax (1, (int) std::lround ((combBase[c] + spread) * scale));
-            line.assign ((size_t) d, 0.0f);
-            int idx = 0;
-            for (int i = 0; i < length; ++i)
+            const int delay = juce::jmax (1, juce::roundToInt ((base + spread) * scale));
+            line.assign ((size_t) delay, 0.0f);
+            int index = 0;
+            float damped = 0;
+            for (int i = predelay; i < total; ++i)
             {
-                const float y = data[i] + combFb * line[(size_t) idx];
-                line[(size_t) idx] = y;
-                combSum[(size_t) i] += y * 0.25f;
-                if (++idx >= d) idx = 0;
+                auto& cell = line[(size_t) index];
+                damped = (1.0f - room.damping) * cell + room.damping * damped;
+                const auto input = i < predelay + length ? data[i - predelay] : 0.0f;
+                cell = input + room.feedback * damped;
+                sum[(size_t) i] += cell / (float) std::size (combBase);
+                if (++index == delay) index = 0;
             }
         }
-
-        for (int a = 0; a < 2; ++a)
+        for (int base : apBase)
         {
-            const int d = juce::jmax (1, (int) std::lround ((apBase[a] + spread) * scale));
-            line.assign ((size_t) d, 0.0f);
-            int idx = 0;
-            for (int i = 0; i < length; ++i)
+            const int delay = juce::jmax (1, juce::roundToInt ((base + spread) * scale));
+            line.assign ((size_t) delay, 0.0f);
+            int index = 0;
+            for (int i = predelay; i < total; ++i)
             {
-                const float bufOut = line[(size_t) idx];
-                const float in = combSum[(size_t) i];
-                const float y = -apGain * in + bufOut;
-                line[(size_t) idx] = in + apGain * y;
-                combSum[(size_t) i] = y;
-                if (++idx >= d) idx = 0;
+                auto& cell = line[(size_t) index];
+                auto& sample = sum[(size_t) i];
+                const float y = cell - 0.5f * sample;
+                cell = sample + 0.5f * y;
+                sample = y;
+                if (++index == delay) index = 0;
             }
         }
-
-        // equal-power dry/wet
-        const float theta = wet * juce::MathConstants<float>::halfPi;
-        const float dryGain = std::cos (theta);
-        const float wetGain = std::sin (theta);
-        for (int i = 0; i < length; ++i)
-            data[i] = data[i] * dryGain + combSum[(size_t) i] * wetGain;
+        for (int start = length; start < total; start += length)
+            juce::FloatVectorOperations::add (sum.data(), sum.data() + start, std::min (length, total - start));
+        if (! adjustWidth)
+        {
+            work.applyGain (channel, 0, length, dryGain);
+            work.addFrom (channel, 0, sum.data(), length, wetGain);
+        }
+        else if (channel == 0)
+            wetLeft.assign (sum.begin(), sum.begin() + length);
     }
 
+    if (adjustWidth)
+    {
+        auto* left = work.getWritePointer (0);
+        auto* right = work.getWritePointer (1);
+        for (size_t i = 0; i < wetLeft.size(); ++i)
+        {
+            const auto mid = (wetLeft[i] + sum[i]) * 0.5f;
+            const auto side = (wetLeft[i] - sum[i]) * (0.5f * width);
+            left[i] = left[i] * dryGain + (mid + side) * wetGain;
+            right[i] = right[i] * dryGain + (mid - side) * wetGain;
+        }
+    }
+    if (distant)
+    {
+        work.applyGain (0.4f);
+        filterLoop (work, Filter::lowpass, 3000.0, 0.0, target.rate);
+    }
+    guardEffectPeak (work);
     return writeBackSelectedAudio (work, length, target, false, history);
 }
 
@@ -1252,12 +1323,15 @@ bool OramAudioCore::fadeSelected (bool fadeIn, double seconds, HistoryEntry* his
     if (! snapshotSelectedAudio (work, length, target))
         return false;
 
-    const auto fadeSamples = juce::jlimit (1, length, juce::roundToInt (std::isfinite (seconds) ? seconds * target.rate : 0.0));
+    if (! std::isfinite (seconds) || seconds <= 0.0)
+        return true;
+    const int fadeSamples = (int) std::min ((double) length, seconds * target.rate);
+    if (fadeSamples == 0)
+        return true;
     for (int sample = 0; sample < fadeSamples; ++sample)
     {
-        const auto gain = fadeIn
-            ? (float) sample / (float) juce::jmax (1, fadeSamples - 1)
-            : 1.0f - ((float) sample / (float) juce::jmax (1, fadeSamples - 1));
+        const auto x = (float) (fadeIn ? sample : fadeSamples - 1 - sample) / (float) juce::jmax (1, fadeSamples - 1);
+        const auto gain = x * x * (3.0f - 2.0f * x);
         const auto position = fadeIn ? sample : length - fadeSamples + sample;
         work.setSample (0, position, work.getSample (0, position) * gain);
         work.setSample (1, position, work.getSample (1, position) * gain);
@@ -1265,7 +1339,7 @@ bool OramAudioCore::fadeSelected (bool fadeIn, double seconds, HistoryEntry* his
     return writeBackSelectedAudio (work, length, target, false, history);
 }
 
-bool OramAudioCore::trimSelected (bool trimStart, double seconds, HistoryEntry* history)
+bool OramAudioCore::trimSelected (bool trimStart, std::optional<double> seconds, HistoryEntry* history)
 {
     juce::AudioBuffer<float> work;
     EditTarget target {};
@@ -1273,12 +1347,38 @@ bool OramAudioCore::trimSelected (bool trimStart, double seconds, HistoryEntry* 
     if (! snapshotSelectedAudio (work, length, target))
         return false;
 
-    const auto trimSamples = juce::jlimit (1, length, juce::roundToInt (std::isfinite (seconds) ? seconds * target.rate : 0.0));
+    int trimSamples = 0;
+    if (seconds)
+    {
+        if (! std::isfinite (*seconds) || *seconds < 0.0 || *seconds * target.rate >= length)
+            return false;
+        trimSamples = juce::roundToInt (*seconds * target.rate);
+        if (trimSamples >= length)
+            return false;
+    }
+    else
+    {
+        // The daemon's unqualified trim means silence removal. Preserve a
+        // 100-frame margin and avoid erasing a quiet or very short take.
+        const auto* left = work.getReadPointer (0);
+        const auto* right = work.getReadPointer (1);
+        while (trimSamples < length)
+        {
+            const int at = trimStart ? trimSamples : length - 1 - trimSamples;
+            if (std::max (std::abs (left[at]), std::abs (right[at])) > 0.01f)
+                break;
+            ++trimSamples;
+        }
+        if (trimSamples == length)
+            return true;
+        trimSamples = std::max (0, trimSamples - 100);
+    }
+    if (trimSamples == 0)
+        return true;
     const auto newLength = length - trimSamples;
     juce::AudioBuffer<float> trimmed (2, newLength);
-    if (newLength > 0)
-        for (int channel = 0; channel < 2; ++channel)
-            trimmed.copyFrom (channel, 0, work, channel, trimStart ? trimSamples : 0, newLength);
+    for (int channel = 0; channel < 2; ++channel)
+        trimmed.copyFrom (channel, 0, work, channel, trimStart ? trimSamples : 0, newLength);
     return writeBackSelectedAudio (trimmed, newLength, target, true, history);
 }
 
@@ -1356,7 +1456,9 @@ int OramAudioCore::loadAudioToFirstEmpty (const juce::AudioBuffer<float>& source
     // sampleRate only changes in prepare(), which needs editLock
     const double rate = sampleRate;
     const int maxSamples = maxRecordSamples > 0 ? maxRecordSamples : maxSamplesFor (rate);
-    const bool needsResample = sourceSampleRate > 0.0 && std::abs (sourceSampleRate - rate) > 1.0e-6;
+    if (! std::isfinite (sourceSampleRate) || sourceSampleRate < 1.0 || sourceSampleRate > 768000.0)
+        return 0;
+    const bool needsResample = std::abs (sourceSampleRate - rate) > 1.0e-6;
     double step = 1.0;
     const auto targetSamples = needsResample
         ? convertedLength (sourceSamples, rate / sourceSampleRate, maxSamples, step)
@@ -1370,6 +1472,7 @@ int OramAudioCore::loadAudioToFirstEmpty (const juce::AudioBuffer<float>& source
             resample (source.getReadPointer (sourceChannel), sourceSamples, loaded.getWritePointer (ch), targetSamples, step, true);
         else
             loaded.copyFrom (ch, 0, source, sourceChannel, 0, targetSamples);
+        cleanSamples (loaded.getWritePointer (ch), targetSamples);
     }
 
     beginHistory (history, true, 1);
@@ -1393,6 +1496,8 @@ int OramAudioCore::loadAudioToFirstEmpty (const juce::AudioBuffer<float>& source
         layer.loopFadeIn = 0;
         layer.loopFadeOut = 0;
         layer.playbackReverse = false;
+        layer.awaitingPlayback = true;
+        peaks[(size_t) targetIndex] = 0;
     }
     compactHistory (history);
     return targetIndex + 1;
@@ -1455,6 +1560,8 @@ bool OramAudioCore::applyHistory (HistoryEntry& entry)
             auto& live = layers[(size_t) slot.index];
             if (entry.includesAudio)
             {
+                if (live.lengthSamples == 0)
+                    live.awaitingPlayback = true;
                 std::swap (live.audio, slot.layer.audio);
                 std::swap (live.lengthSamples, slot.layer.lengthSamples);
                 ++revisions[(size_t) slot.index];
@@ -1637,7 +1744,7 @@ void OramAudioCore::writeStateToStream (juce::OutputStream& stream) const
             for (int ch = 0; ch < 2; ++ch)
             {
                 if (memory != nullptr)
-                    memory->setPosition (start + ((juce::int64) ch * layer.lengthSamples + offset) * sizeof (float));
+                    memory->setPosition (start + ((juce::int64) ch * layer.lengthSamples + offset) * (juce::int64) sizeof (float));
                 stream.write (scratch.getReadPointer (ch), (size_t) count * sizeof (float));
             }
         }
@@ -1689,12 +1796,13 @@ bool OramAudioCore::readStateFromStream (juce::InputStream& stream)
             layer.playbackReverse = stream.readBool();
         }
 
-        for (int channel = 0; channel < 2; ++channel)
+        for (int channel = 0; channel < 2 && length > 0; ++channel)
         {
             auto* dest = layer.audio.getWritePointer (channel);
             const auto got = stream.read (dest, (size_t) length * sizeof (float));
             if (got < (int) ((size_t) length * sizeof (float)))
                 return false;
+            cleanSamples (dest, length);
         }
         sanitizeLayer (layer, savedMax);
     }
@@ -1711,11 +1819,8 @@ bool OramAudioCore::readStateFromStream (juce::InputStream& stream)
     sampleRate = targetRate;
     for (size_t i = 0; i < layers.size(); ++i)
     {
-        const auto smoothedLeft = layers[i].smoothedLeftGain;
-        const auto smoothedRight = layers[i].smoothedRightGain;
         std::swap (layers[i], restored[i]);
-        layers[i].smoothedLeftGain = smoothedLeft;
-        layers[i].smoothedRightGain = smoothedRight;
+        peaks[i] = 0;
         ++revisions[i];
     }
     selectedLayerIndex = selected;
@@ -1798,8 +1903,7 @@ void OramAudioCore::keepPlayheadInRegion (Parameters& layer) noexcept
     }
     const auto start = regionStart (layer);
     const auto length = regionLength (layer);
-    const auto offset = layer.playhead - start;
-    if (offset < 0 || offset >= length)
+    if (layer.playhead < start || layer.playhead >= start + length)
         layer.playhead = start;
 }
 
@@ -1897,6 +2001,7 @@ void OramAudioCore::clampLoopFades (Layer& layer) noexcept
 
 void OramAudioCore::resetLayerMetadata (Layer& layer) noexcept
 {
+    layer.awaitingPlayback = true;
     layer.muted = false;
     layer.solo = false;
     layer.loopEnabled = false;

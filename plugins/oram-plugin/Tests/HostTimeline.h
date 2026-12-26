@@ -20,9 +20,8 @@ inline bool verify (const float* samples, int offset, int frames)
     for (int i = 0; i < frames; ++i)
     {
         const auto marker = input ((offset + i) % length);
-        // Restored voices smooth their gains. Test timing, polarity and
-        // silence independently of that envelope.
-        if (! std::isfinite (samples[i]) || (marker == 0.0f ? samples[i] != 0.0f : samples[i] * marker <= 0.0f))
+        // The first transient must already have the saved centre-pan gain.
+        if (! std::isfinite (samples[i]) || std::abs (samples[i] - marker / std::sqrt (2.0f)) > 1.0e-6f)
         {
             std::cerr << "Unexpected sample " << samples[i] << " at host frame " << offset + i << '\n';
             return false;

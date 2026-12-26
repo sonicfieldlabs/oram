@@ -41,7 +41,8 @@ plugins/oram-plugin/scripts/validate_macos.sh
 The native regression tests cover the audio core, processor undo and recall,
 and the staged AU and VST3 bundles. CTest records a 197-frame take through
 the processor. AudioToolbox and a JUCE VST3 host each restore it and check
-the marker positions across irregular buffers. Neither host installs a plug-in.
+the marker positions and levels from the first frame across irregular buffers.
+Neither host installs a plug-in.
 
 ```bash
 cmake -S plugins/oram-plugin -B plugins/oram-plugin/build -DORAM_BUILD_TESTS=ON
@@ -78,10 +79,16 @@ notarytool keychain profile when making distributable builds.
 - Generation through Local SA3, ElevenLabs, or Stability routing, with returned
   WAV files imported into native layers.
 - State serialization for parameters and layer audio.
-- Basic plugin-side DSP actions: reverse, varispeed, lowpass/highpass,
-  reverb/spatial-far, fade in/out, and trim. Varispeed, imports and host
-  sample-rate changes share one band-limited windowed-sinc resampler that wraps
-  at the loop boundary, and the lowpass/highpass cutoff is the -3 dB point.
+- Reverse, varispeed, smooth fades and silence trimming. Trim checks both
+  channels and retains 100 frames of margin where available. Varispeed, imports
+  and host sample-rate changes use a band-limited windowed-sinc resampler.
+- Lowpass and highpass use the requested cutoff as the −3 dB point relative
+  to the passband. Specifying Q selects a resonant filter. Bandpass accepts Q
+  as well. The filter starts with the loop's own history.
+- Reverb uses damped stereo reflections, a 12 ms predelay and the daemon's
+  room and width settings. The tail wraps into the take to preserve its length.
+  Spatial-far also reduces level and filters the highs. These effects run
+  offline and can take longer on long or high-rate recordings.
 
 ## Runtime Boundary
 
