@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from typing import Any
+
+import numpy as np
+import soundfile as sf
 
 from oram_sa3_server.providers.base import AudioGenerationProvider
 from oram_sa3_server.schemas import (
@@ -150,8 +154,6 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             if lora.strength is not None:
                 self.set_lora_strength(lora.strength)
 
-        import torchaudio
-
         job_id = request.job_id or self.storage.new_job(
             mode, request.model_dump(exclude={"job_id"})
         )
@@ -161,7 +163,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
 
         kwargs = {
             "prompt": request.prompt,
-            "negative_prompt": request.negative_prompt,
+            "negative_prompt": request.negative_prompt or None,
             "duration": request.duration,
             "steps": request.steps,
             "cfg_scale": request.cfg_scale,
@@ -169,6 +171,13 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             "batch_size": count,
             "chunked_decode": request.chunked_decode,
         }
+        # The pinned model adapts to duration + six seconds of context but
+        # clamps to sample_size (default ~120 s). Give long renders an aligned
+        # upper bound. The model computes its own smaller, chunk-aligned size.
+        sample_rate = self._model_sample_rate()
+        required = math.ceil((request.duration + 6.0) * sample_rate)
+        if required > 5_292_032:
+            kwargs["sample_size"] = 1 << (required - 1).bit_length()
         if isinstance(request, AudioToAudioRequest):
             kwargs["init_audio"] = self._load_stable_audio_input(request.input_audio_path)
             kwargs["init_noise_level"] = request.init_noise_level
@@ -183,10 +192,11 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         audio_files: list[str] = []
         metadata_files: list[str] = []
 
-        sample_rate = self._model_sample_rate()
         for index, (audio_path, metadata_path) in enumerate(paths):
             waveform = self._select_batch(audio, index)
-            torchaudio.save(str(audio_path), waveform, sample_rate)
+            # 24-bit stereo at 44.1 kHz still fits the 96 MiB transfer
+            # limit at 380 s, and keeps quiet details below the 16-bit floor.
+            sf.write(audio_path, waveform.T, sample_rate, subtype="PCM_24")
             self.storage.write_metadata(
                 metadata_path=metadata_path,
                 request=request,
@@ -237,28 +247,28 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         return int(getattr(model, "sample_rate", self.sample_rate))
 
     def _load_stable_audio_input(self, path: str):
-        import torchaudio
-
         expanded = self.storage.resolve_existing_input_audio_path(path, label="input audio")
-        waveform, sample_rate = torchaudio.load(str(expanded))
+        # StableAudioModel accepts frame-major float32 NumPy input directly.
+        waveform, sample_rate = sf.read(expanded, dtype="float32", always_2d=True)
+        if not len(waveform) or not np.isfinite(waveform).all():
+            raise ValueError("invalid Stable Audio input samples")
         return (sample_rate, waveform)
 
     @staticmethod
     def _select_batch(audio, index: int):
-        import torch
-
-        if isinstance(audio, (list, tuple)):
+        # Slice on the device first. Moving the whole batch to the CPU for
+        # each variation made the transfer cost quadratic in batch size.
+        if isinstance(audio, (list, tuple)) or audio.ndim == 3:
             audio = audio[index]
+        elif index:
+            raise ValueError("Stable Audio returned fewer variations than requested")
         if hasattr(audio, "detach"):
-            audio = audio.detach().cpu()
-        if not isinstance(audio, torch.Tensor):
-            audio = torch.as_tensor(audio)
-        if audio.ndim == 3:
-            audio = audio[index]
+            audio = audio.detach().float().cpu().numpy()
+        audio = np.asarray(audio, dtype=np.float32)
         if audio.ndim == 1:
-            audio = audio.unsqueeze(0)
-        if audio.shape[0] > 2:
-            audio = audio[:2]
+            audio = audio[None, :]
+        if audio.ndim != 2 or not audio.size or not np.isfinite(audio).all():
+            raise ValueError("empty, malformed or non-finite Stable Audio output")
         if audio.shape[0] == 1:
-            audio = audio.repeat(2, 1)
-        return audio.float()
+            return np.repeat(audio, 2, axis=0)
+        return audio[:2]

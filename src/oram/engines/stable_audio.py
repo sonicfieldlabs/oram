@@ -1,26 +1,16 @@
-"""Stable Audio adapters for ORAM.
-
-This module contains two adapters:
-- StabilityStableAudioEngine: direct Stability AI Stable Audio API.
-- FalStableAudioEngine: Stable Audio through fal.ai, kept for compatibility.
-
-supports:
-- text-to-music: generate music from text descriptions
-- text-to-sound-effect: generate SFX from text descriptions
-- seed control for reproducible outputs
-- negative prompts for exclusion control
-"""
+"""Stable Audio adapters for Stability, ORAM's local sidecar and fal.ai."""
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import secrets
 import tempfile
 import threading
 import time
-from base64 import b64decode, b64encode
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -118,9 +108,17 @@ class StabilityStableAudioEngine:
             raise RuntimeError(f"Stable Audio host is not in ORAM_NETWORK_ALLOWLIST: {host}")
 
         duration = min(max(float(request.duration_seconds), 1.0), self.spec.max_duration_seconds)
-        steps = int(request.parameters.get("steps", 50))
-        cfg_scale = float(request.guidance_scale or request.parameters.get("cfg_scale", 7.0))
         model = request.model_id or request.parameters.get("model", self._model)
+        if model not in {"stable-audio-2", "stable-audio-2.5"}:
+            raise ValueError("unsupported Stable Audio 2 model")
+        legacy = model == "stable-audio-2"
+        steps = int(request.parameters.get("steps", 50 if legacy else 8))
+        cfg_scale = float(request.guidance_scale if request.guidance_scale is not None
+                          else request.parameters.get("cfg_scale", 7.0 if legacy else 1.0))
+        if not (30 <= steps <= 100 if legacy else 4 <= steps <= 8) or not 1 <= cfg_scale <= 25:
+            raise ValueError(f"unsupported steps or CFG scale for {model}")
+        if request.negative_prompt or request.parameters.get("negative_prompt"):
+            raise ValueError("Stability does not support negative prompts")
 
         data: dict[str, str] = {
             "prompt": request.prompt,
@@ -130,10 +128,8 @@ class StabilityStableAudioEngine:
             "model": str(model),
             "output_format": "wav",
         }
-        if request.seed is not None:
+        if request.seed is not None and request.seed >= 0:
             data["seed"] = str(request.seed)
-        if request.negative_prompt:
-            data["negative_prompt"] = request.negative_prompt
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -142,12 +138,11 @@ class StabilityStableAudioEngine:
 
         try:
             with httpx.Client(timeout=240.0) as client:
-                # Pass form fields via `data=` — httpx encodes as
-                # multipart/form-data automatically when `data` is a dict.
+                # A data dict alone would be application/x-www-form-urlencoded.
                 response = bounded_request(client, "POST",
                     self.API_URL,
                     headers=headers,
-                    data=data,
+                    files={key: (None, value) for key, value in data.items()},
                 )
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
@@ -159,6 +154,10 @@ class StabilityStableAudioEngine:
             raise RuntimeError(f"Stable Audio generation failed: {redact_text(exc)}") from exc
 
         audio, sample_rate = self._parse_response(response)
+        effective = {
+            "duration": duration, "steps": steps, "cfg_scale": cfg_scale,
+            "seed": _response_seed(response, request.seed), "model": model, "output_format": "wav",
+        }
 
         return GenerationResult(
             audio=audio,
@@ -167,15 +166,10 @@ class StabilityStableAudioEngine:
             provider=self.spec.provider.value,
             prompt_used=request.prompt,
             duration_seconds=len(audio) / sample_rate if sample_rate > 0 else 0,
-            parameters={
-                "duration": duration,
-                "steps": steps,
-                "cfg_scale": cfg_scale,
-                "seed": request.seed,
-                "model": model,
-                "output_format": "wav",
-            },
+            parameters=effective,
             metadata={
+                "model": model,
+                "effective": dict(effective),
                 "mode": "text_to_audio",
                 "api": "stability",
                 "endpoint": "/v2beta/audio/stable-audio-2/text-to-audio",
@@ -186,15 +180,115 @@ class StabilityStableAudioEngine:
         return _parse_audio_response(response, allow_local_paths=False)
 
 
+_STABILITY_AUDIO = "https://api.stability.ai/v2beta/audio"
+_STABILITY_OPERATIONS = {
+    "generate": "text-to-audio",
+    "morph": "audio-to-audio",
+    "inpaint": "inpaint",
+    "continue": "inpaint",
+}
+
+
+def uses_stability_api(api_url=""):
+    url = (api_url or os.environ.get("ORAM_STABLE_AUDIO_API_URL", "")).rstrip("/")
+    return not url or url == StabilityStableAudio3Engine.DEFAULT_API_URL
+
+
+def _response_seed(response, fallback):
+    value = response.headers.get("seed", "")
+    return int(value) if re.fullmatch(r"[0-9]{1,10}", value) else fallback
+
+
+def _stability_form(payload, request):
+    """Build exactly one paid request using Stability's mode-specific contract."""
+    mode = payload["mode"]
+    if mode not in _STABILITY_OPERATIONS or payload["model"] not in {"large", "stable-audio-3"}:
+        raise ValueError("unsupported Stability model or mode")
+    if payload["variation_count"] != 1 or payload["lora_stack"] or payload["negative_prompt"]:
+        raise ValueError("Stability supports one variation without local LoRAs or negative prompts")
+    if not (1 <= payload["duration"] <= 380 and 4 <= payload["steps"] <= 8 and 1 <= payload["cfg_scale"] <= 25):
+        raise ValueError("Stability requires 1–380 seconds, 4–8 steps and CFG scale 1–25")
+    if not 0 <= payload["seed"] <= 4294967294 or not 1 <= len(payload["prompt"]) <= 10000:
+        raise ValueError("invalid Stability prompt or seed")
+    # Stability interprets zero as random. Resolve it here for reproducible provenance.
+    if payload["seed"] == 0:
+        payload["seed"] = 1 + secrets.randbelow(2**31 - 1)
+    payload["model"] = "stable-audio-3"
+    payload.pop("decoder", None)
+    fields = {k: str(payload[k]) for k in ("model", "prompt", "duration", "steps", "cfg_scale", "seed")}
+    fields["output_format"] = "wav"
+    url = f"{StabilityStableAudio3Engine.DEFAULT_API_URL}/{_STABILITY_OPERATIONS[mode]}"
+    if mode == "generate":
+        if request.source_audio is not None or payload.get("init_audio_path"):
+            raise ValueError("text generation does not accept source audio")
+        # httpx needs at least one files entry to force multipart encoding.
+        return url, {}, {k: (None, value) for k, value in fields.items()}
+
+    audio, rate = request.source_audio, request.source_sample_rate
+    if audio is None:
+        audio, rate = decode_audio_file(payload["init_audio_path"])
+    length = len(audio) / rate
+    if not 6 <= length <= 380:
+        raise ValueError("Stability edit sources must be 6–380 seconds long")
+    if mode == "morph":
+        if not 0 <= payload["init_noise_level"] <= 1:
+            raise ValueError("Stability morph strength must be between 0 and 1")
+        fields["strength"] = str(payload["init_noise_level"])
+    elif mode == "continue":
+        if payload["duration"] <= length:
+            raise ValueError("continuation must extend the source")
+        fields.update(mask_start=str(length), mask_end=fields["duration"])
+    else:
+        if len(payload["inpaint_ranges"]) != 1:
+            raise ValueError("Stability supports one inpaint range per render")
+        region = payload["inpaint_ranges"][0]
+        if region["end"] > min(length, payload["duration"]):
+            raise ValueError("inpaint range outside the source")
+        fields.update(mask_start=str(region["start"]), mask_end=str(region["end"]))
+    # One stereo PCM16 WAV at model rate is under 64 MiB even at 380 s.
+    from oram.audio.resample import ensure_stereo_float32
+
+    rate = int(rate)
+    audio = ensure_stereo_float32(audio, rate, 44100, normalize_peak=False)
+    if not np.isfinite(audio).all():
+        raise ValueError("invalid Stability input samples")
+    peak = np.max(np.abs(audio))
+    if peak > 1:
+        audio = audio / peak
+    # All fields must precede the one audio part, so pass them in data.
+    return url, fields, {"audio": ("source.wav", _audio_wav_bytes(audio, 44100), "audio/wav")}
+
+
+def _poll_stability_result(client, response, headers, request):
+    generation_id = response.json().get("id")
+    if not isinstance(generation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{64}", generation_id):
+        raise RuntimeError("invalid Stability generation ID")
+    url = f"{_STABILITY_AUDIO}/results/{generation_id}"
+    deadline = time.monotonic() + 1800
+    if request.on_progress:
+        request.on_progress(generation_id, "running")
+    while time.monotonic() < deadline:
+        if request.cancel_event and request.cancel_event.is_set():
+            raise RuntimeError("cancelled while waiting for Stability")
+        result = bounded_request(client, "GET", url, headers=headers, timeout=60.0)
+        result.raise_for_status()
+        if result.status_code == 200:
+            if request.on_progress:
+                request.on_progress(generation_id, "done")
+            return result
+        if result.status_code != 202:
+            raise RuntimeError("unexpected Stability result status")
+        if request.cancel_event:
+            request.cancel_event.wait(10)
+        else:
+            time.sleep(10)
+    raise TimeoutError("Stability generation exceeded its deadline")
+
+
 class StabilityStableAudio3Engine:
-    """Stable Audio 3 Large through Stability's API.
+    """Stability's asynchronous API, or a configured custom render endpoint."""
 
-    The public API route has changed across Stable Audio releases, so ORAM lets
-    operators override it with ORAM_STABLE_AUDIO_API_URL while keeping a
-    provider-compatible request payload.
-    """
-
-    DEFAULT_API_URL = "https://api.stability.ai/v2beta/audio/stable-audio-3/generate"
+    DEFAULT_API_URL = f"{_STABILITY_AUDIO}/stable-audio"
 
     spec = EngineSpec(
         id="stability-stable-audio-3",
@@ -238,23 +332,32 @@ class StabilityStableAudio3Engine:
             max_duration=self.spec.max_duration_seconds,
         )
         payload.pop("chunked_decode", None)
-        data = _multipart_data(payload)
-        files = _multipart_audio_files(request)
+        official = uses_stability_api(self._api_url)
+        if official:
+            endpoint, data, files = _stability_form(payload, request)
+        else:
+            endpoint = self._api_url
+            data = _multipart_data(payload)
+            files = _multipart_audio_files(request)
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
-            "Accept": "audio/*, application/json",
+            "Accept": "audio/*" if official else "audio/*, application/json",
         }
 
         try:
             with httpx.Client(timeout=360.0) as client:
+                if request.cancel_event and request.cancel_event.is_set():
+                    raise RuntimeError("cancelled before Stability submission")
                 response = bounded_request(client, "POST",
-                    self._api_url,
+                    endpoint,
                     headers=headers,
                     data=data,
                     files=files or None,
                 )
                 response.raise_for_status()
+                if official and response.status_code == 202:
+                    response = _poll_stability_result(client, response, headers, request)
         except httpx.HTTPStatusError as exc:
             body = redact_text(exc.response.text[:300])
             log.error("Stable Audio 3 API error: %s %s", exc.response.status_code, body)
@@ -271,11 +374,19 @@ class StabilityStableAudio3Engine:
             audio=audio,
             sample_rate=sample_rate,
             payload=payload,
-            endpoint=urlparse(self._api_url).path,
+            endpoint=urlparse(endpoint).path,
         )
         result.variations = clips[1:]
         result.provider = str(details.get("provider") or result.provider)
         _record_effective_settings(result, payload, details)
+        if official:
+            effective = result.metadata["effective"]
+            effective.pop("negative_prompt", None)
+            effective.pop("variation_count", None)
+            if not effective.get("inpaint_ranges"):
+                effective.pop("inpaint_ranges", None)
+            effective["output_format"] = "wav"
+            effective["seed"] = result.parameters["seed"] = _response_seed(response, effective["seed"])
         return result
 
 
@@ -670,25 +781,22 @@ def _normalize_inpaint_ranges(parameters: dict[str, Any]) -> list[dict[str, floa
                 continue
             start_f = float(start)
             end_f = float(end)
-            if end_f <= start_f:
-                raise ValueError("inpaint range end must be greater than start")
             ranges.append({"start": start_f, "end": end_f})
 
-    start = _coerce_optional_float(
-        parameters.get("inpaint_start")
-        or parameters.get("inpaint_start_seconds")
-        or parameters.get("inpaint_mask_start_seconds")
-    )
-    end = _coerce_optional_float(
-        parameters.get("inpaint_end")
-        or parameters.get("inpaint_end_seconds")
-        or parameters.get("inpaint_mask_end_seconds")
-    )
-    if start is not None and end is not None:
-        if end <= start:
-            raise ValueError("inpaint range end must be greater than start")
-        ranges.append({"start": start, "end": end})
+    def boundary(name):
+        for key in (f"inpaint_{name}", f"inpaint_{name}_seconds", f"inpaint_mask_{name}_seconds"):
+            value = _coerce_optional_float(parameters.get(key))
+            if value is not None:
+                return value
+        return None
 
+    start, end = boundary("start"), boundary("end")
+    if (start is None) != (end is None):
+        raise ValueError("inpaint range requires both start and end")
+    if start is not None and end is not None:
+        ranges.append({"start": start, "end": end})
+    if any(not 0 <= item["start"] < item["end"] or not math.isfinite(item["end"]) for item in ranges):
+        raise ValueError("inpaint range requires a non-negative start and a later finite end")
     return ranges
 
 
@@ -791,7 +899,9 @@ def _build_stable_audio3_payload(
         raise ValueError("Stable Audio inpaint mode requires an inpaint range")
 
     source_duration = _coerce_optional_float(params.get("source_duration"))
-    if source_duration is None and request.source_audio is not None and request.source_sample_rate > 0:
+    if request.source_audio is not None:
+        if request.source_sample_rate <= 0 or not len(request.source_audio):
+            raise ValueError("Stable Audio requires a non-empty source and positive sample rate")
         source_duration = len(request.source_audio) / int(request.source_sample_rate)
     if mode == "inpaint" and source_duration is not None:
         if source_duration > float(max_duration):
@@ -829,21 +939,14 @@ def _build_stable_audio3_payload(
         payload["init_audio_path"] = str(source_audio_path)
         payload["source_audio_path"] = str(source_audio_path)
 
-    source_audio = request.source_audio
-    source_sample_rate = int(request.source_sample_rate)
-    if source_audio is not None and provider_backend != "stability_api":
-        source_audio, source_sample_rate = _local_stable_audio_source_array(
-            source_audio,
-            source_sample_rate,
-        )
-
-    if source_audio is not None:
-        encoded = _audio_to_base64_wav(source_audio, source_sample_rate)
-        payload["init_audio_base64"] = encoded
-        payload["source_audio_base64"] = encoded
-        payload["source_sample_rate"] = source_sample_rate
-        if source_sample_rate > 0:
-            payload["source_duration"] = len(source_audio) / source_sample_rate
+    if source_duration is not None:
+        payload["source_duration"] = source_duration
+    if request.source_audio is not None:
+        payload["source_sample_rate"] = int(request.source_sample_rate)
+        # The local sidecar takes a filename. Keep the original array by
+        # reference until we write it directly to the job's temporary WAV.
+        if provider_backend != "stability_api":
+            payload["_source_audio"] = request.source_audio
 
     return payload
 
@@ -959,16 +1062,15 @@ def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict
 
     if mode not in {"morph", "inpaint", "continue"}:
         raise ValueError(f"unsupported local render mode: {mode}")
-    input_audio_path = _payload_input_audio_path(payload, temporary_paths)
-    body["input_audio_path"] = input_audio_path
-
-    if mode == "morph":
-        body["init_noise_level"] = payload.get("init_noise_level", 0.55)
-        return "/audio-to-audio", body, temporary_paths
-    if mode == "inpaint":
-        body["inpaint_ranges"] = _germinator_ranges(payload.get("inpaint_ranges", []))
-        return "/inpaint", body, temporary_paths
-    if mode == "continue":
+    try:
+        input_audio_path = _payload_input_audio_path(payload, temporary_paths, provider)
+        body["input_audio_path"] = input_audio_path
+        if mode == "morph":
+            body["init_noise_level"] = payload.get("init_noise_level", 0.55)
+            return "/audio-to-audio", body, temporary_paths
+        if mode == "inpaint":
+            body["inpaint_ranges"] = _germinator_ranges(payload.get("inpaint_ranges", []))
+            return "/inpaint", body, temporary_paths
         source_duration = float(payload.get("source_duration") or _audio_file_duration(input_audio_path))
         target_duration = float(payload.get("duration", payload.get("seconds_total", source_duration)))
         if target_duration <= source_duration:
@@ -977,11 +1079,21 @@ def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict
         body["target_duration"] = target_duration
         body["duration"] = target_duration
         return "/continue", body, temporary_paths
+    except Exception:
+        _cleanup_inputs(temporary_paths)
+        raise
 
-    raise ValueError(f"local Stable Audio mode '{mode}' is not supported by Germinator")
 
+def _payload_input_audio_path(payload: dict[str, Any], temporary_paths: list[Path], provider: str) -> str:
+    import soundfile as sf
 
-def _payload_input_audio_path(payload: dict[str, Any], temporary_paths: list[Path]) -> str:
+    # The pinned MLX reader only accepts 44.1 kHz PCM16 WAV. Python can
+    # retain float samples throughout the edit, including quiet details.
+    subtype = "FLOAT" if provider == "stable_audio_python" else "PCM_16"
+    if payload.get("_source_audio") is not None:
+        return str(_write_local_input(
+            payload["_source_audio"], payload["source_sample_rate"], subtype, temporary_paths,
+        ))
     source_audio_path = payload.get("init_audio_path") or payload.get("source_audio_path")
     if source_audio_path:
         path = Path(str(source_audio_path)).expanduser()
@@ -992,49 +1104,34 @@ def _payload_input_audio_path(payload: dict[str, Any], temporary_paths: list[Pat
 
         if isinstance(encoded, str) and encoded.startswith("data:"):
             encoded = encoded.split(",", 1)[-1]
-        handle = tempfile.NamedTemporaryFile(prefix="oram_sa3_source_", suffix=".wav", delete=False)
-        with handle:
-            handle.write(b64decode(str(encoded)))
-        path = Path(handle.name)
-        temporary_paths.append(path)
-    # macOS spells the temporary root /var/... while the service validates
-    # against /private/var/... . Pass the canonical path for our own files.
-    prepared = _local_stable_audio_source_path(path, temporary_paths)
-    return str(prepared.resolve() if prepared in temporary_paths else prepared)
+        audio, rate = decode_audio_base64(str(encoded))
+        return str(_write_local_input(audio, rate, subtype, temporary_paths))
+
+    info = sf.info(str(path))
+    if (info.samplerate == LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE and info.channels == 2
+            and info.format == "WAV" and info.subtype == subtype):
+        return str(path)
+    audio, rate = sf.read(str(path), dtype="float32", always_2d=True)
+    return str(_write_local_input(audio, rate, subtype, temporary_paths))
 
 
-def _local_stable_audio_source_array(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, int]:
+def _write_local_input(audio, rate, subtype, temporary_paths) -> Path:
+    import soundfile as sf
+
     from oram.audio.resample import ensure_stereo_float32
 
     normalized = ensure_stereo_float32(
-        np.asarray(audio, dtype=np.float32),
-        int(sample_rate),
-        LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE,
+        np.asarray(audio, dtype=np.float32), rate, LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE,
+        normalize_peak=subtype == "PCM_16",
     )
-    return normalized, LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE
-
-
-def _local_stable_audio_source_path(path: Path, temporary_paths: list[Path]) -> Path:
-    import soundfile as sf
-
-    info = sf.info(str(path))
-    if info.samplerate == LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE and info.channels == 2:
-        return path
-
-    audio, sample_rate = sf.read(str(path), dtype="float32", always_2d=True)
-    normalized, normalized_sample_rate = _local_stable_audio_source_array(audio, int(sample_rate))
-    handle = tempfile.NamedTemporaryFile(prefix="oram_sa3_source_44100_", suffix=".wav", delete=False)
-    with handle:
-        normalized_path = Path(handle.name)
-    sf.write(
-        str(normalized_path),
-        normalized,
-        normalized_sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    temporary_paths.append(normalized_path)
-    return normalized_path
+    if not len(normalized) or not np.isfinite(normalized).all():
+        raise ValueError("invalid Stable Audio input samples")
+    with tempfile.NamedTemporaryFile(prefix="oram_sa3_source_", suffix=".wav", delete=False) as handle:
+        # Canonicalize /var to /private/var for the sidecar on macOS.
+        path = Path(handle.name).resolve()
+        temporary_paths.append(path)
+    sf.write(str(path), normalized, LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE, format="WAV", subtype=subtype)
+    return path
 
 
 def _germinator_ranges(raw_ranges: Any) -> list[list[float]]:
@@ -1144,7 +1241,7 @@ def _stable_audio3_result(
     )
 
 
-def _audio_to_base64_wav(audio: np.ndarray, sample_rate: int) -> str:
+def _audio_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
     import soundfile as sf
 
     arr = np.asarray(audio, dtype=np.float32)
@@ -1154,7 +1251,7 @@ def _audio_to_base64_wav(audio: np.ndarray, sample_rate: int) -> str:
         arr = np.column_stack([arr[:, 0], arr[:, 0]])
     buf = BytesIO()
     sf.write(buf, arr, int(sample_rate), format="WAV", subtype="PCM_16")
-    return b64encode(buf.getvalue()).decode("ascii")
+    return buf.getvalue()
 
 
 def _multipart_data(payload: dict[str, Any]) -> dict[str, str]:
@@ -1172,7 +1269,7 @@ def _multipart_data(payload: dict[str, Any]) -> dict[str, str]:
 def _multipart_audio_files(request: GenerationRequest) -> dict[str, tuple[str, bytes, str]]:
     files: dict[str, tuple[str, bytes, str]] = {}
     if request.source_audio is not None:
-        wav = b64decode(_audio_to_base64_wav(request.source_audio, request.source_sample_rate))
+        wav = _audio_wav_bytes(request.source_audio, request.source_sample_rate)
         files["init_audio"] = ("init_audio.wav", wav, "audio/wav")
         files["inpaint_audio"] = ("inpaint_audio.wav", wav, "audio/wav")
         return files

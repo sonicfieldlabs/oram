@@ -50,11 +50,11 @@ def trim_start(buffer: np.ndarray, threshold: float = 0.01) -> np.ndarray:
         mono = np.abs(buffer)
 
     # find first sample above threshold
-    above = np.where(mono > threshold)[0]
-    if len(above) == 0:
+    above = mono > threshold
+    if not above.any():
         return buffer.copy()
 
-    start = max(0, above[0] - 100)  # keep a small margin
+    start = max(0, int(above.argmax()) - 100)  # keep a small margin
     return buffer[start:].copy()
 
 
@@ -65,9 +65,9 @@ def trim_end(buffer: np.ndarray, threshold: float = 0.01) -> np.ndarray:
     else:
         mono = np.abs(buffer)
 
-    above = np.where(mono > threshold)[0]
-    if len(above) == 0:
+    above = mono > threshold
+    if not above.any():
         return buffer.copy()
 
-    end = min(len(buffer), above[-1] + 100)  # keep margin
+    end = min(len(buffer), len(buffer) - int(above[::-1].argmax()) + 100)
     return buffer[:end].copy()

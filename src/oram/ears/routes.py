@@ -209,8 +209,12 @@ class TechnicalRoute:
             tech.transient_type = "flat / sustained"
             tech.attack_profile = "none"
 
-        # ── rhythm — onset density ──
-        if analysis.onset_density > 8:
+        # A steady pulse can be sparse. Prefer measured periodicity to
+        # the number of onsets per second when a tempo is reliable.
+        if mf.bpm_confidence > 0.5:
+            tech.rhythm = "regular"
+            tech.rhythmic_regularity = mf.bpm_confidence
+        elif analysis.onset_density > 8:
             tech.rhythm = "dense rhythmic"
             tech.rhythmic_regularity = 0.8
         elif analysis.onset_density > 4:
@@ -301,9 +305,18 @@ class TechnicalRoute:
             tech.recording_quality = "very distant / muffled"
 
         # ── possible source inference from feature combinations ──
-        if tech.contains_speech or (sf < 0.15 and 200 < centroid < 3000 and zcr < 3000):
+        channels = buffer.T if buffer.ndim == 2 else (buffer,)
+        if not buffer.size or all(channel.max() == channel.min() for channel in channels):
+            tech.possible_source = "silence" if not analysis.peak else "constant offset"
+            tech.texture = tech.pitch_tendency = "none"
+            tech.pitch_confidence = 0.0
+        elif mf.pitch_confidence > 0.9 and len(mf.harmonic_ratios) == 1 and crest < 2:
+            tech.possible_source = "sustained tone"
+        elif tech.contains_speech or (sf < 0.15 and 200 < centroid < 3000 and zcr < 3000):
             tech.possible_source = "voice or speech"
             tech.contains_voice = True
+        elif crest > 5 and mf.bpm_confidence > 0.3:
+            tech.possible_source = "percussive / impact sequence"
         elif centroid > 5000 and sf > 0.3:
             tech.possible_source = "friction / contact noise"
         elif centroid > 3000 and sf < 0.1:

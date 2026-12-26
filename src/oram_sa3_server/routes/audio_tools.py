@@ -11,12 +11,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-import soundfile as sf
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from oram_sa3_server.identity import LEGACY_ENGINE_NAME, PRODUCT_NAME, SOUND_MATTER_CONCEPT
 from oram_sa3_server.registry import settings, storage
+from oram_sa3_server.routes._utils import read_pcm16
 from oram_sa3_server.schemas import GenerateRequest, GenerationResult
 from oram_sa3_server.storage import safe_stem, utc_now_iso
 
@@ -897,16 +897,9 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
     if request.operation in {"duplicate", "extract_region", "slice", "reverse"}:
         payload = _read_wav(source_audio)
     else:
-        with sf.SoundFile(source_audio) as reader:
-            if reader.channels not in (1, 2) or len(reader) > min(24_000_000, reader.samplerate * 400):
-                raise HTTPException(status_code=422, detail="unsupported channel count or duration")
-            if reader.subtype in {"FLOAT", "DOUBLE"}:
-                values = reader.read(dtype="float32", always_2d=True)
-                samples = np.rint(np.clip(values, -1, 1) * 32767).astype("<i2")
-            else:
-                samples = reader.read(dtype="int16", always_2d=True)
-            payload = WavPayload(frames=samples.astype("<i2", copy=False).tobytes(), frame_count=len(samples),
-                                 sample_width=2, sample_rate=reader.samplerate, channels=reader.channels)
+        samples, sample_rate = read_pcm16(source_audio)
+        payload = WavPayload(frames=samples.astype("<i2", copy=False).tobytes(), frame_count=len(samples),
+                             sample_width=2, sample_rate=sample_rate, channels=samples.shape[1])
     job_id = storage.new_job("audio-tool", request.model_dump())
 
     outputs: list[tuple[bytes, float, dict[str, Any] | None, dict[str, Any]]] = []

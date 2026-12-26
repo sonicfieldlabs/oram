@@ -95,6 +95,34 @@ ENGINE_PROBE_SECONDS = 15.0
 RESCAN_COOLDOWN_SECONDS = 2.0
 
 
+class _EditLimitError(ValueError):
+    """The requested timeline is longer than the provider or session permits."""
+
+
+def _edit_duration(mode: str, duration: float, ranges: list[dict[str, float]], frames: int,
+                   rate: int, limit: float) -> float:
+    """Resolve the same timeline for file and layer inputs before dispatch."""
+    length = frames / rate
+    if mode == "inpaint":
+        # Use the same frame rounding as splice_render. A nonempty interval in
+        # seconds can still contain zero frames, or extend past the last one.
+        if not ranges or any(
+            not 0 <= r["start"] < r["end"] <= length
+            or round(r["start"] * rate) >= round(r["end"] * rate)
+            for r in ranges
+        ):
+            raise ValueError("select a valid inpaint region inside the source")
+        duration = max(duration, length)
+    elif mode == "continue":
+        if duration <= length:
+            duration += length
+        if round(duration * rate) <= frames:
+            raise ValueError("continuation must add at least one frame")
+    if duration > min(380, limit):
+        raise _EditLimitError("source and requested duration exceed the generation limit")
+    return duration
+
+
 def status_for_message(message: ActionResult) -> str:
     """Compatibility for callers that still request just the status."""
     return message.status
@@ -1362,7 +1390,7 @@ class OramRuntime:
     def stable_audio_modes(self) -> dict[str, Any]:
         return {
             "modes": [dict(mode) for mode in stable_audio.MODES],
-            "providers": stable_audio.capabilities(self.config.max_generated_seconds),
+            "providers": stable_audio.capabilities(self.config.max_generated_seconds, api_url=self.config.stable_audio_api_url),
             "default_model": stable_audio.select_engine(
                 self.engine_registry, "auto", "auto", available=self._available_engines,
             ),
@@ -1384,7 +1412,8 @@ class OramRuntime:
     ) -> dict[str, Any]:
         engine = stable_audio.select_engine(self.engine_registry, req.model, req.provider, available=self._available_engines)
         try:
-            stable_audio.validate_controls(req, engine, self.config.max_generated_seconds)
+            stable_audio.validate_controls(req, engine, self.config.max_generated_seconds,
+                                           api_url=self.config.stable_audio_api_url)
         except ValueError as exc:
             return ActionResult.reject(str(exc), "invalid_request").payload()
         provider = stable_audio.provider_for_engine(engine, req.provider)
@@ -1396,20 +1425,15 @@ class OramRuntime:
                     return ActionResult.reject("source is recording", "busy").payload()
                 source = copy_layer(source)
             duration = self.config.validate_duration(req.duration, kind="generated")
-            if req.mode == "inpaint" and source is not None:
-                if source.duration_seconds > self.config.max_generated_seconds:
-                    return ActionResult.reject("inpaint source exceeds generation limit", "duration_exceeded").payload()
-                duration = max(duration, source.duration_seconds)
-            if req.mode == "continue" and source is not None and duration <= source.duration_seconds:
-                duration = self.config.validate_duration(source.duration_seconds + req.duration, kind="generated")
-                if duration <= source.duration_seconds:
-                    return ActionResult.reject("no room to extend this source", "duration_exceeded").payload()
             params = stable_audio.engine_params(req, source_layer=source, duration=duration)
-            if req.mode == "inpaint" and (not params["inpaint_ranges"] or any(
-                not 0 <= v["start"] < v["end"] <= (source.duration_seconds + 0.00005 if source else self.config.max_generated_seconds)
-                for v in params["inpaint_ranges"]
-            )):
-                return ActionResult.reject("select a valid inpaint region inside the source", "invalid_request").payload()
+            if source is not None:
+                try:
+                    duration = _edit_duration(req.mode, duration, params["inpaint_ranges"], source.length_samples,
+                                              source.sample_rate, self.config.max_generated_seconds)
+                except _EditLimitError as exc:
+                    return ActionResult.reject(str(exc), "duration_exceeded").payload()
+                except ValueError as exc:
+                    return ActionResult.reject(str(exc), "invalid_request").payload()
             target = req.target_layer if req.assign_layer and not plugin_owned else None
             if target == "source" and source is None:
                 return ActionResult.reject("no source layer to replace", "invalid_request").payload()
@@ -1436,19 +1460,14 @@ class OramRuntime:
                                              normalize_peak=req.mode not in {"continue", "inpaint"})
             audio.flags.writeable = False
             render_source = SimpleNamespace(id=job.id, buffer=audio, sample_rate=rate)
-            length = len(audio) / rate
-            if req.mode == "inpaint":
-                if any(item["end"] > length + 0.00005 for item in params["inpaint_ranges"]):
-                    raise ValueError("inpaint range outside the source")
-                duration = max(duration, length)
-            if req.mode == "continue" and duration <= length:
-                duration += length
-            if duration > min(380, self.config.max_generated_seconds):
-                raise ValueError("source and requested duration exceed the generation limit")
+            params["source_duration"] = len(audio) / rate
+            duration = _edit_duration(req.mode, duration, params["inpaint_ranges"], len(audio),
+                                      rate, self.config.max_generated_seconds)
 
         reply = jobs.start(job, lambda j: self.router.render_generation(
             j, engine, req.prompt, duration, source=render_source, parent=source, intent=stable_audio.intent_for_mode(req.mode),
             provider=provider, params=params, tags=stable_audio.library_tags(req), label=f"stable audio {req.mode}",
+            one_shot=bool(source and source.one_shot),
         ), message=f"Stable Audio {req.mode} queued", wait=wait, prepare=prepare_input if req.init_audio_path else None)
         return reply.payload() if isinstance(reply, ActionResult) else reply
 

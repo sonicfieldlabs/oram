@@ -482,7 +482,7 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
     if (actionName == "apply_effect")
     {
         const auto effect = action.getProperty ("effect", {}).toString();
-        static const juce::StringArray effects { "reverse", "speed", "lowpass", "highpass", "reverb", "spatial_far",
+        static const juce::StringArray effects { "reverse", "speed", "lowpass", "highpass", "bandpass", "reverb", "spatial_far",
                                                 "fade_in", "fade_out", "trim_start", "trim_end" };
         if (effect == "pitch") return reject ("duration-preserving pitch is unavailable in the native engine");
         if (! effects.contains (effect)) return reject ("unsupported plug-in effect: " + effect);
@@ -599,35 +599,54 @@ bool OramAudioProcessor::applyAction (const juce::var& action)
     {
         const auto effect = action.getProperty ("effect", juce::var()).toString();
         const auto parameters = action.getProperty ("parameters", juce::var());
+        // /actions/parse serializes unspecified fields as JSON null. JUCE's
+        // getProperty fallback only handles absent keys, and casts null to 0.
+        const auto number = [&] (const char* key, double fallback)
+        {
+            const auto value = parameters.getProperty (key, {});
+            return value.isVoid() ? fallback : (double) value;
+        };
 
         if (effect == "reverse")
             return applyAudioEdit ("reverse", [this] (auto* entry) { return core.reverseSelected (entry); });
         if (effect == "speed")
         {
-            const auto speed = (float) (double) parameters.getProperty ("speed", juce::var (1.0));
+            const auto speed = (float) number ("speed", 1.0);
             return applyAudioEdit (effect, [this, speed] (auto* entry) { return core.changeSelectedSpeed (speed, entry); });
         }
-        if (effect == "lowpass" || effect == "highpass")
+        if (effect == "lowpass" || effect == "highpass" || effect == "bandpass")
         {
-            const auto cutoff = (float) (double) parameters.getProperty ("cutoff_hz", juce::var (effect == "lowpass" ? 2000.0 : 4000.0));
-            const auto highpass = effect == "highpass";
-            return applyAudioEdit (effect, [this, highpass, cutoff] (auto* entry) { return core.filterSelected (highpass, cutoff, entry); });
+            using Filter = OramAudioCore::Filter;
+            const auto type = effect == "lowpass" ? Filter::lowpass : effect == "highpass" ? Filter::highpass : Filter::bandpass;
+            const auto cutoff = (float) number ("cutoff_hz", type == Filter::lowpass ? 2000.0 : type == Filter::highpass ? 4000.0 : 800.0);
+            const auto q = (float) number ("q", 0.0);
+            return applyAudioEdit (effect, [this, type, cutoff, q] (auto* entry) { return core.filterSelected (type, cutoff, q, entry); });
         }
         if (effect == "reverb" || effect == "spatial_far")
         {
-            const auto wet = (float) (double) parameters.getProperty ("wet", juce::var (effect == "spatial_far" ? 0.65 : 0.4));
-            return applyAudioEdit (effect, [this, wet] (auto* entry) { return core.reverbSelected (wet, entry); });
+            using Decay = OramAudioCore::Decay;
+            const auto distant = effect == "spatial_far";
+            const auto wet = (float) number ("wet", distant ? 0.6 : 0.4);
+            const auto width = (float) number ("width", (bool) parameters["narrow"] ? 0.3 : 1.0);
+            const auto room = parameters["decay"].toString();
+            const auto decay = distant || room == "long" ? Decay::longRoom : room == "short" ? Decay::shortRoom : Decay::medium;
+            return applyAudioEdit (effect, [this, wet, decay, width, distant] (auto* entry)
+            {
+                return core.reverbSelected (wet, entry, decay, width, distant);
+            });
         }
         if (effect == "fade_in" || effect == "fade_out")
         {
-            const auto seconds = (double) parameters.getProperty ("fade_seconds", juce::var (1.0));
+            const auto seconds = number ("fade_seconds", 1.0);
             const auto fadeIn = effect == "fade_in";
             return applyAudioEdit (effect, [this, fadeIn, seconds] (auto* entry) { return core.fadeSelected (fadeIn, seconds, entry); });
         }
         if (effect == "trim_start" || effect == "trim_end")
         {
-            const auto seconds = (double) parameters.getProperty (
-                "trim_seconds", parameters.getProperty ("seconds", juce::var (0.25)));
+            auto duration = parameters.getProperty ("trim_seconds", {});
+            if (duration.isVoid())
+                duration = parameters.getProperty ("seconds", {});
+            const auto seconds = duration.isVoid() ? std::nullopt : std::optional<double> ((double) duration);
             const auto trimStart = effect == "trim_start";
             return applyAudioEdit (effect, [this, trimStart, seconds] (auto* entry) { return core.trimSelected (trimStart, seconds, entry); });
         }
@@ -669,9 +688,11 @@ bool OramAudioProcessor::importAudioFile (const juce::String& path, int& assigne
     if (reader == nullptr)
         return false;
 
-    if (reader->sampleRate <= 0 || reader->lengthInSamples <= 0 || (double) reader->lengthInSamples > reader->sampleRate * OramAudioCore::maxRecordSeconds || reader->numChannels > 32)
+    if (! std::isfinite (reader->sampleRate) || reader->sampleRate <= 0 || reader->sampleRate > 768000.0
+        || reader->lengthInSamples <= 0 || (double) reader->lengthInSamples > reader->sampleRate * OramAudioCore::maxRecordSeconds
+        || reader->numChannels == 0 || reader->numChannels > 32)
         return false;
-    juce::AudioBuffer<float> imported ((int) reader->numChannels, (int) reader->lengthInSamples);
+    juce::AudioBuffer<float> imported ((int) std::min (reader->numChannels, 2u), (int) reader->lengthInSamples);
     if (! reader->read (&imported, 0, (int) reader->lengthInSamples, 0, true, true))
         return false;
     OramAudioCore::HistoryEntry entry;

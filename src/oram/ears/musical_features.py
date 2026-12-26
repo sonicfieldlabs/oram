@@ -64,43 +64,40 @@ def hz_to_note(hz: float) -> str:
 def _spectral_flux_envelope(
     mono: np.ndarray,
     sample_rate: int,
-    frame_size: int = 1024,
+    frame_size: int | None = None,
     hop: int = 512,
 ) -> np.ndarray:
-    """compute half-wave rectified spectral flux onset strength envelope.
-
-    returns an array of flux values, one per frame.
-    """
-    length = len(mono)
-    num_frames = max(1, 1 + (length - frame_size) // hop)
-    if num_frames < 2:
-        return np.array([], dtype=np.float64)
-
+    """Positive spectral changes above the stationary background."""
+    # Include at least two cycles of a 50 Hz bass note. Shorter windows
+    # can report the phase of a steady low note as a train of attacks.
+    if frame_size is None:
+        frame_size = max(1024, round(sample_rate * 0.05))
+    if len(mono) < frame_size + hop:
+        return np.empty(0)
     frames = np.lib.stride_tricks.sliding_window_view(mono, frame_size)[::hop]
     window = np.hanning(frame_size)
-    flux_values = []
-    for i in range(0, len(frames) - 1, 128):
-        power = np.abs(np.fft.rfft(frames[i:i + 129] * window, axis=1))
-        flux_values.extend(np.maximum(0, np.diff(power, axis=0)).sum(axis=1))
-    return np.array(flux_values, dtype=np.float64)
+    flux = np.empty(len(frames) - 1)
+    peak = 0.0
+    for i in range(0, len(frames) - 1, 64):
+        magnitude = np.abs(np.fft.rfft(frames[i:i + 65] * window, axis=1))
+        peak = max(peak, float(magnitude.sum(axis=1).max()))
+        flux[i:i + 64] = np.maximum(0, np.diff(magnitude, axis=0)).sum(axis=1)
+    # Numerical ripple on sustained tones and fluctuations in continuous
+    # noise should not supply a beat to a generation prompt.
+    floor = max(peak * 0.08, np.median(flux) * 1.5)
+    return np.maximum(0, flux - floor)
 
 
-def _detect_onsets(
-    mono: np.ndarray,
-    sample_rate: int,
-    frame_size: int = 1024,
-    hop: int = 512,
-) -> np.ndarray:
-    """detect onset times in seconds via spectral flux peak-picking."""
-    flux = _spectral_flux_envelope(mono, sample_rate, frame_size, hop)
-    if len(flux) == 0:
-        return np.array([], dtype=np.float64)
-
-    threshold = np.mean(flux) + 1.5 * np.std(flux)
-    onset_frames = np.where(flux > threshold)[0]
-    # each flux value corresponds to frame index (i+1) since we diff
-    onset_times = (onset_frames + 1) * hop / sample_rate
-    return onset_times
+def _detect_onsets(mono, sample_rate, *, flux=None, hop=512) -> np.ndarray:
+    """Pick one peak per attack, including the last complete analysis frame."""
+    if flux is None:
+        flux = _spectral_flux_envelope(mono, sample_rate, hop=hop)
+    if not len(flux):
+        return np.empty(0)
+    previous, following = np.pad(flux, (1, 0))[:-1], np.pad(flux, (0, 1))[1:]
+    threshold = min(np.mean(flux) + 1.5 * np.std(flux), 0.5 * flux.max())
+    peaks = np.flatnonzero((flux > threshold) & (flux > previous) & (flux >= following))
+    return (peaks + 1) * hop / sample_rate
 
 
 # ── pitch detection ───────────────────────────────────────────────────
@@ -169,7 +166,7 @@ def detect_pitch(
 # ── BPM estimation ───────────────────────────────────────────────────
 
 def estimate_bpm(
-    mono: np.ndarray, sample_rate: int
+    mono: np.ndarray, sample_rate: int, *, flux: np.ndarray | None = None
 ) -> tuple[float, float]:
     """BPM estimation via onset autocorrelation.
 
@@ -178,8 +175,9 @@ def estimate_bpm(
     returns (bpm, confidence).
     """
     hop = 512
-    flux = _spectral_flux_envelope(mono, sample_rate, frame_size=1024, hop=hop)
-    if len(flux) < 4:
+    if flux is None:
+        flux = _spectral_flux_envelope(mono, sample_rate, hop=hop)
+    if len(flux) < 4 or len(_detect_onsets(mono, sample_rate, flux=flux)) < 3:
         return (0.0, 0.0)
 
     # normalize flux
@@ -206,7 +204,7 @@ def estimate_bpm(
 
     # BPM range → lag range in frames
     #   BPM = 60 * frame_rate / lag  →  lag = 60 * frame_rate / BPM
-    min_lag = max(1, int(60.0 * frame_rate / 220.0))
+    min_lag = max(1, int(np.ceil(60.0 * frame_rate / 220.0)))
     max_lag = min(n - 1, int(60.0 * frame_rate / 40.0))
 
     if min_lag >= max_lag:
@@ -219,7 +217,7 @@ def estimate_bpm(
     peak_idx = int(np.argmax(search))
     confidence = float(search[peak_idx])
 
-    if confidence < 0.05:
+    if confidence < 0.2:
         return (0.0, 0.0)
 
     lag = peak_idx + min_lag
@@ -232,8 +230,19 @@ def estimate_bpm(
 
 # ── harmonic extraction ──────────────────────────────────────────────
 
+def _spectrum(mono, sample_rate):
+    """Share a single DC-corrected transform for pitch-class and band analysis."""
+    window = np.hanning(len(mono))
+    windowed = np.subtract(mono, np.mean(mono, dtype=np.float64), dtype=np.float64)
+    windowed *= window
+    del window
+    magnitude = np.abs(np.fft.rfft(windowed))
+    del windowed
+    return np.fft.rfftfreq(len(mono), 1.0 / sample_rate), magnitude
+
+
 def extract_harmonics(
-    mono: np.ndarray, sample_rate: int, fundamental_hz: float
+    mono: np.ndarray, sample_rate: int, fundamental_hz: float, *, spectrum=None
 ) -> list[float]:
     """extract harmonic ratios relative to the fundamental.
 
@@ -243,13 +252,10 @@ def extract_harmonics(
     if fundamental_hz <= 0 or len(mono) < 256:
         return []
 
-    windowed = mono * np.hanning(len(mono))
-    fft_data = np.fft.rfft(windowed)
-    magnitudes = np.abs(fft_data)
-    freqs = np.fft.rfftfreq(len(mono), 1.0 / sample_rate)
+    freqs, magnitudes = spectrum if spectrum is not None else _spectrum(mono, sample_rate)
 
     # noise floor — ignore bins below this
-    noise_floor = np.mean(magnitudes) * 0.5
+    noise_floor = max(np.mean(magnitudes) * 0.5, magnitudes.max() * 0.005)
     nyquist = sample_rate / 2.0
 
     ratios: list[float] = []
@@ -261,18 +267,17 @@ def extract_harmonics(
         # ±5% search window
         lo = target_hz * 0.95
         hi = target_hz * 1.05
-        mask = (freqs >= lo) & (freqs <= hi)
-
-        if not np.any(mask):
+        left = np.searchsorted(freqs, lo)
+        right = np.searchsorted(freqs, hi, side="right")
+        if right <= left:
             continue
 
-        region = magnitudes[mask]
+        region = magnitudes[left:right]
         peak_mag = float(np.max(region))
 
         if peak_mag > noise_floor:
             # find exact peak frequency
-            region_freqs = freqs[mask]
-            peak_freq = float(region_freqs[np.argmax(region)])
+            peak_freq = float(freqs[left + np.argmax(region)])
             ratio = peak_freq / fundamental_hz
             ratios.append(round(ratio, 2))
 
@@ -285,7 +290,7 @@ def extract_harmonics(
 # ── spectral envelope ────────────────────────────────────────────────
 
 def spectral_envelope(
-    mono: np.ndarray, sample_rate: int
+    mono: np.ndarray, sample_rate: int, *, spectrum=None
 ) -> list[float]:
     """compute an 8-band spectral energy fingerprint.
 
@@ -295,15 +300,13 @@ def spectral_envelope(
     if len(mono) < 256:
         return [0.125] * 8
 
-    windowed = mono * np.hanning(len(mono))
-    fft_data = np.fft.rfft(windowed)
-    power = np.abs(fft_data) ** 2
-    freqs = np.fft.rfftfreq(len(mono), 1.0 / sample_rate)
+    freqs, magnitudes = spectrum if spectrum is not None else _spectrum(mono, sample_rate)
+    power = magnitudes ** 2
 
     band_energies: list[float] = []
     for lo, hi in _SPECTRAL_BAND_EDGES:
-        mask = (freqs >= lo) & (freqs < hi)
-        band_energies.append(float(np.sum(power[mask])))
+        left, right = np.searchsorted(freqs, [lo, hi])
+        band_energies.append(float(np.sum(power[left:right])))
 
     total = sum(band_energies)
     if total < 1e-20:
@@ -315,7 +318,7 @@ def spectral_envelope(
 # ── onset pattern ────────────────────────────────────────────────────
 
 def onset_pattern(
-    mono: np.ndarray, sample_rate: int, grid_steps: int = 16
+    mono: np.ndarray, sample_rate: int, grid_steps: int = 16, *, flux=None
 ) -> str:
     """quantize detected onsets to a rhythmic grid.
 
@@ -329,7 +332,7 @@ def onset_pattern(
     if duration < 0.01:
         return "." * grid_steps
 
-    onset_times = _detect_onsets(mono, sample_rate)
+    onset_times = _detect_onsets(mono, sample_rate, flux=flux)
 
     if len(onset_times) == 0:
         return "." * grid_steps
@@ -350,7 +353,7 @@ def onset_pattern(
 # ── key estimation ───────────────────────────────────────────────────
 
 def estimate_key(
-    mono: np.ndarray, sample_rate: int
+    mono: np.ndarray, sample_rate: int, *, spectrum=None
 ) -> tuple[str, float]:
     """key estimation via chroma vector + Krumhansl-Schmuckler profiles.
 
@@ -362,10 +365,7 @@ def estimate_key(
         return ("", 0.0)
 
     # compute chroma vector
-    windowed = mono * np.hanning(len(mono))
-    fft_data = np.fft.rfft(windowed)
-    magnitudes = np.abs(fft_data)
-    freqs = np.fft.rfftfreq(len(mono), 1.0 / sample_rate)
+    freqs, magnitudes = spectrum if spectrum is not None else _spectrum(mono, sample_rate)
 
     chroma = np.zeros(12, dtype=np.float64)
 
@@ -391,6 +391,12 @@ def estimate_key(
     if total_chroma < 1e-20:
         return ("", 0.0)
     chroma = chroma / total_chroma
+
+    # A single pitch cannot distinguish major from minor. Broadband
+    # spectra also correlate by chance with one of the 24 profiles.
+    strongest = np.sort(chroma)[-3:]
+    if strongest[0] < 0.04 or strongest.sum() < 0.55:
+        return ("", 0.0)
 
     # correlate with all 24 key profiles
     best_corr = -2.0
@@ -452,23 +458,24 @@ def extract_musical_features(
         detect_pitch(mono, sample_rate)
     )
 
-    # tempo
-    features.bpm, features.bpm_confidence = estimate_bpm(mono, sample_rate)
+    # Onsets and tempo share one flux pass. The remaining measurements
+    # read a common spectrum instead of transforming the whole take again.
+    flux = _spectral_flux_envelope(mono, sample_rate)
+    features.bpm, features.bpm_confidence = estimate_bpm(mono, sample_rate, flux=flux)
+    spectrum = _spectrum(mono, sample_rate) if len(mono) >= 256 else None
 
     # harmonics (only if pitch was found)
     features.harmonic_ratios = extract_harmonics(
-        mono, sample_rate, features.pitch_hz
+        mono, sample_rate, features.pitch_hz, spectrum=spectrum
     )
 
     # spectral shape
-    features.spectral_shape = spectral_envelope(mono, sample_rate)
+    features.spectral_shape = spectral_envelope(mono, sample_rate, spectrum=spectrum)
 
     # onset grid
-    features.onset_grid = onset_pattern(mono, sample_rate)
+    features.onset_grid = onset_pattern(mono, sample_rate, flux=flux)
 
     # key
-    features.key_estimate, features.key_confidence = estimate_key(
-        mono, sample_rate
-    )
+    features.key_estimate, features.key_confidence = estimate_key(mono, sample_rate, spectrum=spectrum)
 
     return features

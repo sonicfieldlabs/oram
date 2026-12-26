@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any, MutableSequence, Sequence
 
 import numpy as np
-import soundfile as sf
 from fastapi import APIRouter, HTTPException
 
 from oram_sa3_server.registry import storage
+from oram_sa3_server.routes._utils import read_pcm16
 from oram_sa3_server.schemas import GenerationResult, TimeClock, TimeRenderRequest, TimeRenderSource
 
 router = APIRouter()
@@ -83,14 +83,8 @@ def _resolve_render_source(source: TimeRenderSource) -> Path:
 
 
 def _read_wav_payload(source: TimeRenderSource, path: Path, clock: TimeClock, label: str) -> WavPayload:
-    try:
-        with sf.SoundFile(path) as wav:
-            channels, sample_rate, frames = wav.channels, wav.samplerate, len(wav)
-            if channels not in (1, 2) or frames > min(24_000_000, sample_rate * 400):
-                raise HTTPException(status_code=422, detail=f"unsupported source size: {label}")
-            raw = wav.read(dtype="int16").tobytes()
-    except sf.LibsndfileError as exc:
-        raise HTTPException(status_code=422, detail=f"invalid audio source: {label}") from exc
+    data, sample_rate = read_pcm16(path)
+    frames, channels = data.shape
     if sample_rate != clock.sample_rate:
         raise HTTPException(
             status_code=422,
@@ -99,13 +93,8 @@ def _read_wav_payload(source: TimeRenderSource, path: Path, clock: TimeClock, la
                 f"{clock.sample_rate}"
             ),
         )
-    if channels not in {1, 2}:
-        raise HTTPException(status_code=422, detail=f"only mono or stereo WAV sources are supported: {label}")
-
     samples = array.array("h")
-    samples.frombytes(raw)
-    if len(samples) != frames * channels:
-        raise HTTPException(status_code=422, detail=f"WAV source has invalid sample data: {label}")
+    samples.frombytes(data.tobytes())
     return WavPayload(
         samples=samples,
         sample_rate=sample_rate,

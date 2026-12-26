@@ -401,3 +401,28 @@ def test_layer_mode_looper_transport_uses_float_phase():
     layer._phase = 1500.25
     phase, start, end, speed, reverse = manager.overdub_transport(layer)
     assert (phase, start, end) == (pytest.approx(500.25), 1000, 9000)
+
+
+@pytest.mark.parametrize("speed,phase,span", [
+    (1.0, 0, 110003), (1.0, 17, 509), (1.0, 13.125, 80101),
+    (1.5, 4.75, 66013), (4.0, 0, 2017), (1.1, 65537.6, 89553),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tiled_overdub_matches_whole_take_interpolation(speed, phase, span, reverse):
+    """Compare across multiple tiles, repeated visits and trimmed boundaries."""
+    from oram.audio.layer import _mix_take_into
+
+    rng = np.random.default_rng(774)
+    take = rng.uniform(-0.1, 0.1, (151003, 2)).astype("f")
+    start, end = 19, 19 + span
+    target = rng.uniform(-0.1, 0.1, (end + 29, 2)).astype("f")
+    expected = target.copy()
+    positions = np.arange(np.ceil(phase), np.floor(phase + (len(take) - 1) * speed) + 1)
+    times = (positions - phase) / speed
+    reference = np.column_stack([
+        np.interp(times, np.arange(len(take)), channel) for channel in take.T
+    ]).astype("f")
+    steps = positions.astype(np.int64) % span
+    np.add.at(expected, end - 1 - steps if reverse else start + steps, reference * 0.7)
+    _mix_take_into(target, take, phase, start, end, speed, reverse, 0.7)
+    np.testing.assert_array_equal(target, expected)

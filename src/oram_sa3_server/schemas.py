@@ -211,30 +211,33 @@ class GenerateRequest(BaseGenerationRequest):
     pass
 
 
-class AudioToAudioRequest(BaseGenerationRequest):
+class AudioEditRequest(BaseGenerationRequest):
     input_audio_path: str
+    batch_size: Literal[1] = 1
+
+
+class AudioToAudioRequest(AudioEditRequest):
     init_noise_level: float = Field(default=0.45, ge=0.0, le=1.0)
 
-
-class InpaintRequest(BaseGenerationRequest):
-    input_audio_path: str
-    inpaint_ranges: list[tuple[float, float]] = Field(default_factory=list)
-
-    @field_validator("inpaint_ranges")
-    @classmethod
-    def validate_ranges(cls, ranges: list[tuple[float, float]]) -> list[tuple[float, float]]:
-        if not ranges:
-            raise ValueError("at least one inpaint range is required")
-        for start, end in ranges:
-            if start < 0 or end < 0:
-                raise ValueError("inpaint ranges must be non-negative")
-            if end <= start:
-                raise ValueError("each inpaint range end must be greater than start")
-        return ranges
+    @model_validator(mode="after")
+    def validate_noise(self) -> "AudioToAudioRequest":
+        if self.provider == "stable_audio_mlx" and self.init_noise_level < 0.01:
+            raise ValueError("MLX morph requires noise depth of at least 0.01")
+        return self
 
 
-class ContinueRequest(BaseGenerationRequest):
-    input_audio_path: str
+class InpaintRequest(AudioEditRequest):
+    inpaint_ranges: list[tuple[float, float]] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_ranges(self) -> "InpaintRequest":
+        for start, end in self.inpaint_ranges:
+            if not 0 <= start < end <= self.duration:
+                raise ValueError("each inpaint range must satisfy 0 <= start < end <= duration")
+        return self
+
+
+class ContinueRequest(AudioEditRequest):
     source_duration: float = Field(gt=0.0)
     target_duration: float = Field(gt=0.0, le=380.0)
 

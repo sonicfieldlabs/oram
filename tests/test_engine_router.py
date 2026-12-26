@@ -274,20 +274,17 @@ class TestRouting:
         assert "local-mock" in router.route(req).alternatives
 
     def test_analysis_aware_routing(self):
-        """analysis data should influence routing — speech content boosts TTS."""
+        """A texture request stays with sound effects even for a vocal source."""
         reg = EngineRegistry()
         sfx = _sfx_engine()
         tts = _tts_engine()
         reg.register(sfx)
         reg.register(tts)
         router = EngineRouter(reg)
-        # texture intent with speech-heavy analysis → should pick TTS
         req = GenerationRequest(prompt="test", intent=SonicIntent.TEXTURE)
         analysis = {"contains_speech": True}
         decision = router.route(req, analysis=analysis)
-        # TTS should get a boost but texture maps to sfx first
-        # the analysis boost for speech + TTS capability should rank it higher
-        assert decision.engine_id in ("test-tts", "test-sfx")
+        assert decision.engine_id == "test-sfx"
 
 
 # ── execution ──
@@ -404,3 +401,29 @@ class TestNormalizer:
         audio = np.zeros((0, 2), dtype=np.float32)
         result = norm.normalize(audio, source_sr=48000)
         assert result.shape[0] == 0
+
+
+@pytest.mark.parametrize("provider", [None, EngineProvider.ELEVENLABS])
+def test_unsupported_edit_never_uses_text_only_engine(provider):
+    registry = EngineRegistry()
+    sfx = _sfx_engine()
+    registry.register(sfx)
+    request = GenerationRequest(prompt="repair", intent=SonicIntent.INPAINT, provider=provider)
+    with pytest.raises(EngineUnavailableError, match="inpaint"):
+        EngineRouter(registry).execute(request)
+    assert sfx.call_count == 0
+
+
+def test_same_provider_fallback_history_names_actual_engine_and_skips_tts():
+    from oram.engines.router import RoutingDecision
+
+    unavailable = _sfx_engine(available=False)
+    unavailable.spec.id = "former-sfx"
+    registry = EngineRegistry()
+    for engine in (unavailable, _tts_engine(), _sfx_engine()):
+        registry.register(engine)
+    router = EngineRouter(registry)
+    decision = RoutingDecision("former-sfx", "elevenlabs", "old", 0.8, ["test-tts", "test-sfx"])
+    result = router.execute(GenerationRequest(prompt="rain"), decision)
+    assert router.get_history()[-1].engine_id == result.engine_id == "test-sfx"
+    assert not registry.get("test-tts").call_count and not router.get_history(0)

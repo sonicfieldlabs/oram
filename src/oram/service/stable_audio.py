@@ -91,7 +91,7 @@ class StableAudioRenderRequest(BaseModel):
     negative_prompt: str = ""
     seed: int | None = Field(default=None, ge=-1, le=2147483631)
     steps: int = Field(default=8, ge=1, le=100)
-    cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
+    cfg_scale: float = Field(default=1.0, ge=0.0, le=25.0)
     noise_depth: float | None = Field(default=None, ge=0.0, le=1.0)
     inpaint_ranges: list[StableAudioInpaintRange] = Field(default_factory=list)
     inpaint_start: float | None = Field(default=None, ge=0.0)
@@ -107,7 +107,9 @@ class StableAudioRenderRequest(BaseModel):
     init_audio_path: str | None = None
 
 
-def capabilities(max_duration):
+def capabilities(max_duration, *, api_url=""):
+    from oram.engines.stable_audio import uses_stability_api
+
     modes = ["generate", "morph", "inpaint", "continue"]
     defaults = {"duration": 8, "steps": 8, "cfg_scale": 1, "noise_depth": 0.55, "variation_count": 1}
     limits = {"duration": [0.5, min(380, max_duration)], "steps": [1, 100], "cfg_scale": [0, 20],
@@ -127,13 +129,20 @@ def capabilities(max_duration):
                 "stability": ["large"],
             }[provider],
             "decoder": "provider default", "defaults": dict(defaults, **({"chunked_decode": True} if python else {})),
-            "ranges": limits, "max_variations": {m: 16 if m in ("generate", "lora_mixer") else 1 for m in supported},
+            "ranges": {**limits, "noise_depth": [0.01, 1] if provider == "stable_audio_mlx" else [0, 1]},
+            "max_variations": {m: 16 if m in ("generate", "lora_mixer") else 1 for m in supported},
         }
+    if uses_stability_api(api_url):
+        cloud = profiles["stability"]
+        cloud["models"] = ["stable-audio-3"]
+        cloud["ranges"].update(duration=[1, min(max_duration, 380)], steps=[4, 8],
+                               cfg_scale=[1, 25], variation_count=[1, 1])
+        cloud["max_variations"] = dict.fromkeys(modes, 1)
     return profiles
 
 
-def validate_controls(req, engine, max_duration):
-    from oram.engines.stable_audio import _loopback_service_url, _normalize_local_model
+def validate_controls(req, engine, max_duration, *, api_url=""):
+    from oram.engines.stable_audio import _loopback_service_url, _normalize_local_model, uses_stability_api
 
     if engine not in (LOCAL_ENGINE, API_ENGINE):
         raise ValueError("select a Stable Audio 3 model")
@@ -145,11 +154,18 @@ def validate_controls(req, engine, max_duration):
         raise ValueError("Local requires MLX, Python or mock")
     if engine == LOCAL_ENGINE and req.service_url not in ("", "embedded") and not _loopback_service_url(req.service_url):
         raise ValueError("Local requires a loopback service URL")
-    profile = capabilities(max_duration)[backend]
+    profile = capabilities(max_duration, api_url=api_url)[backend]
     if req.mode not in profile["modes"]:
         raise ValueError(f"{backend} does not support {req.mode}")
-    if not 0.5 <= req.duration <= profile["ranges"]["duration"][1]:
-        raise ValueError(f"duration must be between 0.5 and {max_duration} seconds")
+    for name in ("duration", "steps", "cfg_scale"):
+        low, high = profile["ranges"][name]
+        if not low <= getattr(req, name) <= high:
+            raise ValueError(f"{name} must be between {low} and {high}")
+    if backend == "stability" and uses_stability_api(api_url):
+        if req.negative_prompt:
+            raise ValueError("Stability does not support negative prompts")
+        if len(req.inpaint_ranges) > 1:
+            raise ValueError("Stability supports one inpaint range per render")
     if req.variation_count > profile["max_variations"][req.mode]:
         raise ValueError(f"{req.mode} supports one variation per render")
     if req.decoder not in ("", "auto"):
@@ -158,6 +174,8 @@ def validate_controls(req, engine, max_duration):
         raise ValueError("chunked decoding requires the Python backend")
     if req.noise_depth is not None and req.mode != "morph":
         raise ValueError("noise depth is available only for morph")
+    if req.noise_depth is not None and req.noise_depth < profile["ranges"]["noise_depth"][0]:
+        raise ValueError("MLX morph requires noise depth of at least 0.01")
     if req.init_audio_path and req.source_layer is not None:
         raise ValueError("choose one audio source")
     if req.mode in {"generate", "lora_mixer"} and (req.init_audio_path or req.source_layer is not None):
@@ -253,7 +271,7 @@ def engine_params(req: StableAudioRenderRequest, *, source_layer=None, duration:
     if req.local_provider == "stable_audio_python":
         params["chunked_decode"] = req.chunked_decode if req.chunked_decode is not None else True
     if source_layer is not None:
-        params["source_duration"] = round(source_layer.duration_seconds, 4)
+        params["source_duration"] = source_layer.duration_seconds
     if req.noise_depth is not None:
         params["init_noise_level"] = req.noise_depth
     if req.init_audio_path:
@@ -266,7 +284,7 @@ def _inpaint_ranges(req: StableAudioRenderRequest, source_layer, duration: float
         return []
     if req.inpaint_ranges:
         return [
-            {"start": round(item.start, 4), "end": round(item.end, 4)}
+            {"start": item.start, "end": item.end}
             for item in req.inpaint_ranges
             if item.end > item.start
         ]
@@ -275,15 +293,17 @@ def _inpaint_ranges(req: StableAudioRenderRequest, source_layer, duration: float
     if source_layer is None:
         return []
     rate = source_layer.sample_rate
-    if req.mode == "inpaint" and source_layer.inpaint_regions:
+    # These seconds also determine the exact splice frames in the session.
+    # Rounding for display here can move both boundaries or erase short edits.
+    if source_layer.inpaint_regions:
         return [
-            {"start": round(start / rate, 4), "end": round(end / rate, 4)}
+            {"start": start / rate, "end": end / rate}
             for start, end in source_layer.inpaint_regions
         ]
-    if req.mode in {"inpaint", "continue"} and source_layer.looper.enabled:
+    if source_layer.looper.enabled:
         looper = source_layer.looper
         end = looper.end_offset if looper.end_offset > 0 else source_layer.length_samples
-        return [{"start": round(looper.start_offset / rate, 4), "end": round(end / rate, 4)}]
+        return [{"start": looper.start_offset / rate, "end": end / rate}]
     return []
 
 

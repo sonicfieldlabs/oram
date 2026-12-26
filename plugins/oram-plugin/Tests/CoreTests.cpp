@@ -242,6 +242,148 @@ static void checkFilterCutoff()
     require (std::abs (gain - std::sqrt (0.5)) < 0.01, "lowpass gain at cutoff " + std::to_string (gain));
 }
 
+static void checkPeriodicFilters()
+{
+    constexpr int rate = 96000;
+    for (int frames : { 1, 7, 4800 })
+        for (bool high : { false, true })
+        {
+            OramAudioCore core;
+            core.prepare (rate, 64, 2);
+            const auto dc = makeSignal (frames, [] (int ch, int) { return ch ? -0.125f : 0.25f; });
+            require (core.loadAudioToFirstEmpty (dc, rate) == 1 && core.filterSelected (high, 20.0f), "DC filter");
+            auto result = layerAudio (core, 1);
+            if (high)
+                require (result.getMagnitude (0, frames) < 1.0e-7f, "highpass thump at wrap");
+            else
+                require (maxDifference (result, dc) < 1.0e-6f, "lowpass DC loss at wrap");
+        }
+
+    using Filter = OramAudioCore::Filter;
+    for (const auto type : { Filter::lowpass, Filter::highpass, Filter::bandpass })
+        for (float q : { 0.0f, 3.0f })
+        {
+            OramAudioCore core;
+            core.prepare (rate, 64, 2);
+            const auto tone = makeSignal (4800, [] (int, int i) { return 0.125f * (float) std::sin (twoPi * i / 4800); });
+            require (core.loadAudioToFirstEmpty (tone, rate) == 1 && core.filterSelected (type, 20.0f, q), "20 Hz filter");
+            const auto result = layerAudio (core, 1);
+            const auto gain = result.getRMSLevel (0, 0, 4800) / tone.getRMSLevel (0, 0, 4800);
+            const auto expected = (type == Filter::bandpass ? 1.0f : q > 0.0f ? q : std::sqrt (0.5f))
+                                * (type == Filter::highpass ? 0.85f : 1.0f);
+            require (std::abs (gain - expected) < 1.0e-4f, "low-frequency response or Q");
+        }
+}
+
+static void checkRoomTail()
+{
+    constexpr int frames = 48000;
+    OramAudioCore core;
+    core.prepare (frames, 64, 2);
+    const auto impulse = makeSignal (frames, [] (int ch, int i) { return ch == 0 && i == frames - 1 ? 0.5f : 0.0f; });
+    require (core.loadAudioToFirstEmpty (impulse, frames) == 1, "reverb input");
+    History edit;
+    require (core.reverbSelected (0.0f, &edit) && edit.isEmpty(), "dry reverb created history");
+    require (core.reverbSelected (1.0f, &edit, OramAudioCore::Decay::shortRoom), "short reverb");
+    const auto shortRoom = layerAudio (core, 1);
+    require (shortRoom.getNumSamples() == frames && shortRoom.getRMSLevel (0, 0, frames - 1) > 1.0e-5f,
+             "reverb tail was lost at wrap");
+    require (shortRoom.getMagnitude (0, 0, 575) == 0.0f && shortRoom.getMagnitude (1, 0, frames) == 0.0f,
+             "predelay or channel separation");
+    require (core.applyHistory (edit) && maxDifference (layerAudio (core, 1), impulse) == 0.0f, "reverb undo");
+    require (core.reverbSelected (1.0f, nullptr, OramAudioCore::Decay::longRoom, 0.0f), "long mono reverb");
+    const auto longRoom = layerAudio (core, 1);
+    require (longRoom.getRMSLevel (0, 39000, 9000) > shortRoom.getRMSLevel (0, 39000, 9000), "decay ignored");
+    require (std::equal (longRoom.getReadPointer (0), longRoom.getReadPointer (0) + frames, longRoom.getReadPointer (1)),
+             "mono wash has stereo side signal");
+}
+
+static void checkFirstPlaybackControls()
+{
+    constexpr double rate = 48000.0;
+    const auto take = makeSignal (64, [] (int, int) { return 0.25f; });
+    OramAudioCore core;
+    core.prepare (rate, 64, 2);
+    require (core.loadAudioToFirstEmpty (take, rate) == 1, "import before mute");
+    core.toggleMuteSelected();
+    juce::AudioBuffer<float> block (2, 1);
+    block.clear();
+    core.process (block, 0, 1);
+    require (block.getMagnitude (0, 1) == 0.0f, "pre-playback mute leaked " + std::to_string (block.getSample (0, 0)));
+
+    // Recall over an existing voice, change its mix before the first
+    // callback, and keep the archived cursor.
+    juce::MemoryOutputStream state;
+    core.writeStateToStream (state);
+    juce::MemoryInputStream input (state.getData(), state.getDataSize(), false);
+    require (core.readStateFromStream (input), "recall before unmute");
+    core.toggleMuteSelected();
+    core.setSelectedPan (-1.0f);
+    core.setSelectedVolume (0.5f);
+    core.process (block, 0, 1);
+    require (block.getSample (0, 0) == 0.125f && block.getSample (1, 0) == 0.0f
+             && core.snapshot()[0].playheadPct == 100.0 * 2 / 64, "stale recall gain or cursor");
+    core.setSelectedVolume (0.0f);
+    core.process (block, 0, 1);
+    const float ramp = 0.125f * (float) std::exp (-1.0 / (0.005 * rate));
+    require (std::abs (block.getSample (0, 0) - ramp) < 1.0e-6f, "active voice lost its volume ramp");
+
+    core.resetAll();
+    require (core.loadAudioToFirstEmpty (take, rate) == 1 && core.loadAudioToFirstEmpty (take, rate) == 2, "solo sources");
+    core.selectLayer (2);
+    core.toggleSoloSelected();
+    core.setSelectedVolume (0.5f);
+    core.process (block, 0, 1);
+    require (std::abs (block.getSample (0, 0) - 0.125f * std::sqrt (0.5f)) < 1.0e-6f, "first playback ignored solo");
+
+    for (bool timed : { false, true })
+    {
+        core.resetAll();
+        require (core.startRecordingSelected (false, timed ? 64 / rate : 0.0), "new recording before mute");
+        runBlocks (core, 1, 64, 0.25f);
+        if (! timed)
+            core.stopRecording();
+        core.toggleMuteSelected();
+        core.process (block, 0, 1);
+        require (block.getMagnitude (0, 1) == 0.0f, "recording ignored pre-playback mute");
+    }
+}
+
+static void checkSourceTransitions()
+{
+    OramAudioCore core;
+    core.prepare (48000, 64, 2);
+    const auto take = makeSignal (64, [] (int, int i) { return i == 2 ? std::numeric_limits<float>::quiet_NaN() : 0.25f; });
+    require (core.loadAudioToFirstEmpty (take, 48000) == 1, "load hit");
+    juce::AudioBuffer<float> block (2, 64);
+    block.clear();
+    core.process (block, 0, 1);
+    require (std::abs (block.getSample (0, 0) - 0.25f * std::sqrt (0.5f)) < 1.0e-6f, "import lost the first hit");
+    require (block.getSample (0, 2) == 0.0f, "invalid import sample");
+    core.toggleMuteSelected();
+    juce::MemoryOutputStream state;
+    core.writeStateToStream (state);
+    core.toggleMuteSelected();
+    juce::MemoryInputStream input (state.getData(), state.getDataSize(), false);
+    require (core.readStateFromStream (input), "recall mute");
+    block.clear();
+    core.process (block, 0, 1);
+    require (block.getMagnitude (0, 64) == 0.0f, "previous project gain leaked through mute");
+    for (bool dub : { false, true })
+    {
+        require (core.startRecordingSelected (dub, 64.0 / 48000), "timed take");
+        block.clear();
+        block.setSample (0, 0, std::numeric_limits<float>::infinity());
+        block.setSample (1, 1, std::numeric_limits<float>::quiet_NaN());
+        block.setSample (1, 2, 0.25f);
+        core.process (block, 1, 1);
+        const auto saved = layerAudio (core, 1);
+        require (block.getSample (0, 0) == 0 && block.getSample (1, 1) == 0, "nonfinite monitor");
+        require (saved.getSample (0, 0) == 0 && saved.getSample (1, 1) == 0 && saved.getSample (1, 2) >= 0.25f,
+                 "invalid sample contaminated take");
+    }
+}
+
 //==============================================================================
 static void checkHistory()
 {
@@ -948,6 +1090,10 @@ int main (int argc, char** argv)
         checkRestoreValidation();
         checkResampler();
         checkFilterCutoff();
+        checkPeriodicFilters();
+        checkRoomTail();
+        checkFirstPlaybackControls();
+        checkSourceTransitions();
         checkHistory();
         checkPrepareStopsTakeOnRateChange();
        #if ORAM_LOCK_AUDIT

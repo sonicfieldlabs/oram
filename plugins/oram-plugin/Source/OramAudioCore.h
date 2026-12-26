@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 // Only control threads take locks (editLock before stateLock). process()
@@ -58,6 +59,7 @@ private:
         bool playbackReverse = false;
         // smoothed effective per-channel gains (volume·pan·audible), ramped in
         // process() so UI volume/pan drags and mute/solo toggles don't click.
+        bool awaitingPlayback = true;
         float smoothedLeftGain = 0.0f;
         float smoothedRightGain = 0.0f;
     };
@@ -128,10 +130,17 @@ public:
     bool selectedPlaybackReverse() const;
     bool reverseSelected (HistoryEntry* history = nullptr);
     bool changeSelectedSpeed (float speed, HistoryEntry* history = nullptr);
-    bool filterSelected (bool highpass, float cutoffHz, HistoryEntry* history = nullptr);
-    bool reverbSelected (float wet, HistoryEntry* history = nullptr);
+    enum class Filter { lowpass, highpass, bandpass };
+    enum class Decay { shortRoom, medium, longRoom };
+    bool filterSelected (Filter type, float cutoffHz, float resonance, HistoryEntry* history = nullptr);
+    bool filterSelected (bool highpass, float cutoffHz, HistoryEntry* history = nullptr)
+    {
+        return filterSelected (highpass ? Filter::highpass : Filter::lowpass, cutoffHz, 0.0f, history);
+    }
+    bool reverbSelected (float wet, HistoryEntry* history = nullptr, Decay decay = Decay::medium,
+                         float width = 1.0f, bool distant = false);
     bool fadeSelected (bool fadeIn, double seconds, HistoryEntry* history = nullptr);
-    bool trimSelected (bool trimStart, double seconds, HistoryEntry* history = nullptr);
+    bool trimSelected (bool trimStart, std::optional<double> seconds, HistoryEntry* history = nullptr);
     void silenceAll();
     bool resetAll (HistoryEntry* history = nullptr);
 
@@ -167,7 +176,6 @@ private:
     void sendProgress() noexcept;
     class FrozenOverdub;
     void retireReader() const noexcept;
-    template <typename Voices> static void prime (Voices&, int) noexcept;
 
     // grab / restore a copy of the selected layer's audio so the expensive
     // offline transforms (filter, reverb) run without holding any lock.

@@ -637,7 +637,7 @@ def test_python_model_receives_batch_controls_and_single_lora(tmp_path, monkeypa
     )
 
 
-def test_stability_request_uses_effective_controls_without_local_settings(monkeypatch):
+def test_custom_stability_request_uses_effective_controls_without_local_settings(monkeypatch):
     import io
 
     import httpx
@@ -654,7 +654,8 @@ def test_stability_request_uses_effective_controls_without_local_settings(monkey
         return httpx.Response(200, content=output.getvalue(), request=httpx.Request(method, url))
 
     monkeypatch.setattr("oram.engines.stable_audio.bounded_request", transport)
-    result = StabilityStableAudio3Engine(api_key="offline").generate(GenerationRequest(
+    engine = StabilityStableAudio3Engine(api_key="offline", api_url="https://api.stability.ai/custom")
+    result = engine.generate(GenerationRequest(
         prompt="wind", duration_seconds=3.5, parameters={
             "steps": 19, "cfg_scale": 3, "negative_prompt": "noise", "seed": 14, "variation_count": 2,
         },

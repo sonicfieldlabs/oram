@@ -22,7 +22,7 @@ log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Mock Sound Generator (always available, no deps)
+# Mock Sound Generator (always available, no model required)
 # ---------------------------------------------------------------------------
 
 class LocalMockEngine:
@@ -30,7 +30,7 @@ class LocalMockEngine:
 
     generates procedural synthetic textures from keyword prompts:
     rain, drone, room tone, machine, forest.
-    always available — the zero-dependency fallback engine.
+    always available with the standard ORAM dependencies.
     """
 
     spec = EngineSpec(
@@ -44,7 +44,7 @@ class LocalMockEngine:
         ],
         requires_api_key=False,
         supports_streaming=False,
-        supports_seed=False,
+        supports_seed=True,
         supports_audio_input=False,
         max_duration_seconds=120.0,
         cost_per_second=0.0,
@@ -67,17 +67,21 @@ class LocalMockEngine:
     def generate(self, request: GenerationRequest) -> GenerationResult:
         generator = self._get_generator()
         duration = min(request.duration_seconds, self.spec.max_duration_seconds)
-        audio = generator.generate(request.prompt, duration, self._sample_rate)
+        seed = request.seed if request.seed is not None else request.parameters.get("seed")
+        if seed is None or seed == -1:
+            # Keep the actual random seed in the take metadata for replay.
+            seed = int(np.random.default_rng().integers(0, 2**31))
+        audio = generator.generate(request.prompt, duration, self._sample_rate, seed=seed)
         return GenerationResult(
             audio=audio,
             sample_rate=self._sample_rate,
             engine_id=self.spec.id,
             provider=self.spec.provider.value,
             prompt_used=request.prompt,
-            duration_seconds=duration,
+            duration_seconds=len(audio) / self._sample_rate,
             cost_credits=0.0,
             cost_currency="free",
-            metadata={"mode": "procedural_synthesis"},
+            metadata={"mode": "procedural_synthesis", "effective": {"seed": seed}},
         )
 
 

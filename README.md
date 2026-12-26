@@ -152,7 +152,7 @@ recorder → looper → sampler → engine router → local archive
 | `bandpass` | resonant band around a center frequency |
 | `reverb` | Freeverb-style 8-comb + 4-allpass network, loop-aware tail |
 | `chorus` | three detuned modulated voices |
-| `delay` | damped feedback echo, ping-pong option, tail folded into the loop |
+| `delay` | damped feedback echo with optional ping-pong repeats |
 | `flanger` | swept short-delay comb |
 | `phaser` | swept 6-stage allpass ladder |
 | `distortion` | oversampled waveshaper: soft / warm / fuzz |
@@ -163,6 +163,10 @@ recorder → looper → sampler → engine router → local archive
 | `trim` | silence trimming |
 | `fade` | fade in / out curves |
 | `spatial` | spatial positioning: near, far, wide |
+
+On daemon layers, delay and reverb fold their tails into a repeating loop.
+A one-shot hit keeps the trailing echoes after its last dry sample. Applying
+an effect at zero wet mix leaves both the audio and undo history intact.
 
 ### Listening (Analysis)
 
@@ -212,6 +216,12 @@ Use `generate [prompt]`, `generate bed [prompt]` or `generate texture [prompt]`
 for looping sound. In the Mac app and dashboard, `generate hit metal clang`
 plays once. Choose **Retrigger** or type `retrigger layer 2` to hear it again.
 Setting a loop region makes the hit repeat. Use `regenerate` for a new variation.
+
+Listen-and-generate analyzes up to 12 seconds of the playing region, including
+reverse playback, speed changes, sampler tuning and loop fades. Stable Audio
+inpainting uses the original timeline and keeps samples outside the selected
+ranges intact. The procedural engine records the seed for each take in its
+effective settings.
 
 ### Session Archive (Trace of a State)
 

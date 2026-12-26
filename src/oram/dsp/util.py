@@ -17,14 +17,19 @@ def as_float32(buffer: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(buffer, dtype=np.float32)
 
 
-def equal_power_mix(dry: np.ndarray, wet_signal: np.ndarray, wet: float) -> np.ndarray:
-    """blend dry/wet with an equal-power law so 50% mixes don't lose energy."""
+def equal_power_mix(dry: np.ndarray, wet_signal: np.ndarray, wet: float, *, tail: str = "cut") -> np.ndarray:
+    """Blend dry/wet, optionally wrapping or retaining trailing wet audio."""
     wet = float(max(0.0, min(1.0, wet)))
     theta = wet * (np.pi / 2.0)
     dry_gain = np.float32(np.cos(theta))
     wet_gain = np.float32(np.sin(theta))
     n = min(dry.shape[0], wet_signal.shape[0])
-    return (dry[:n] * dry_gain + wet_signal[:n] * wet_gain).astype(np.float32)
+    if tail == "wrap" and len(wet_signal) > n:
+        wet_signal = wrap_tail_into_loop(wet_signal[:n], wet_signal[n:])
+    # Leave the dry buffer at its original length, even for a long tail.
+    out = np.multiply(wet_signal if tail == "extend" else wet_signal[:n], wet_gain, dtype=np.float32)
+    out[:n] += dry[:n] * dry_gain
+    return out
 
 
 def wrap_tail_into_loop(body: np.ndarray, tail: np.ndarray) -> np.ndarray:
@@ -37,13 +42,13 @@ def wrap_tail_into_loop(body: np.ndarray, tail: np.ndarray) -> np.ndarray:
     loop_len = out.shape[0]
     if loop_len == 0 or tail.shape[0] == 0:
         return out
-    position = 0
-    remaining = tail
-    while remaining.shape[0] > 0:
-        n = min(loop_len - position, remaining.shape[0])
-        out[position:position + n] += remaining[:n]
-        remaining = remaining[n:]
-        position = (position + n) % loop_len
+    cycles, remainder = divmod(len(tail), loop_len)
+    if cycles:
+        # Even a one-frame loop can have several seconds of tail.
+        passes = tail[:cycles * loop_len].reshape((cycles,) + body.shape)
+        out += passes.sum(axis=0, dtype=np.float64)
+    if remainder:
+        out[:remainder] += tail[-remainder:]
     return out
 
 
@@ -101,8 +106,12 @@ def modulated_delay_read(
     """read x at a per-sample fractional delay (feedforward, linear interp)."""
     n = x.shape[0]
     positions = np.arange(n, dtype=np.float64) - np.asarray(delay_samples, dtype=np.float64)
-    np.clip(positions, 0.0, n - 1.0, out=positions)
-    return np.interp(positions, np.arange(n, dtype=np.float64), x.astype(np.float64)).astype(np.float32)
+    # The delay line starts empty. Clamping to x[0] holds a leading hit
+    # at full level for the entire delay. Interpolate from silence instead.
+    source = np.empty(n + 1, dtype=np.float64)
+    source[0] = 0.0
+    source[1:] = x
+    return np.interp(positions, np.arange(-1, n, dtype=np.float64), source).astype(np.float32)
 
 
 def oversampled(fn, buffer: np.ndarray, factor: int = 4) -> np.ndarray:

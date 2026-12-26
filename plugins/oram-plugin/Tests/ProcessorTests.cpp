@@ -184,6 +184,53 @@ static void waitFor (Test ready, const char* message)
     require (ready(), message);
 }
 
+static void checkParsedEffects()
+{
+    // The daemon includes optional fields with null values in model_dump().
+    // These commands must use their defaults without swallowing explicit 0.
+    for (const auto& effect : juce::StringArray { "fade_out", "lowpass", "reverb", "trim_start", "trim_end" })
+    {
+        OramAudioProcessor processor ([&] (const juce::String& path, const juce::var&) -> juce::var
+        {
+            if (path != "/actions/parse") return {};
+            auto response = juce::JSON::parse (R"({"action":{"action":"apply_effect","target":"selected",
+                "parameters":{"cutoff_hz":null,"q":null,"fade_seconds":null,"decay":null,"wet":null,"width":null,"narrow":null}}})");
+            response["action"].getDynamicObject()->setProperty ("effect", effect);
+            return response;
+        });
+        processor.prepareToPlay (48000, 64);
+        auto& core = processor.audioCore();
+        juce::AudioBuffer<float> source (2, 4800);
+        source.clear();
+        if (effect.startsWith ("trim") || effect == "reverb")
+            source.setSample (1, 2400, 0.25f);
+        else
+            for (int i = 0; i < source.getNumSamples(); ++i)
+                source.setSample (1, i, effect == "fade_out" ? 0.25f : 0.25f * std::cos (juce::MathConstants<float>::twoPi * (float) i / 48));
+        require (core.loadAudioToFirstEmpty (source, 48000) == 1, "load command fixture");
+        processor.requestCommand (effect);
+        waitFor ([&] { return processor.status() == effect + " layer 1"; }, "parsed effect failed");
+        juce::AudioBuffer<float> output;
+        require (core.copyLayerAudio (1, output), "command erased short take");
+        if (effect == "fade_out")
+            require (output.getSample (1, 0) == 0.25f && std::abs (output.getSample (1, 2400) - 0.125f) < 0.001f
+                     && output.getSample (1, 4799) == 0.0f, "null fade length became zero");
+        else if (effect == "lowpass")
+            require (output.getSample (1, 0) > 0.23f, "null cutoff became 20 Hz");
+        else if (effect == "reverb")
+            require (output.getRMSLevel (1, 0, 2400) > 1.0e-5f, "null wet became dry");
+        else
+        {
+            const bool start = effect == "trim_start";
+            require (output.getNumSamples() == (start ? 2500 : 2501) && output.getSample (1, start ? 100 : 2400) == 0.25f,
+                     "trim lost the right-channel attack or silence margin");
+        }
+        processor.undo();
+        require (core.copyLayerAudio (1, output) && output.getNumSamples() == source.getNumSamples()
+                 && juce::exactlyEqual (output.getSample (1, 2400), source.getSample (1, 2400)), "command undo");
+    }
+}
+
 static void checkDaemonJobs()
 {
     juce::TemporaryFile sample (".wav");
@@ -323,6 +370,7 @@ int main (int argc, char** argv)
         checkEditor();
         checkUndoRedo();
         checkHostStateRoundTrip();
+        checkParsedEffects();
         checkDaemonJobs();
         if (argc >= 3)
             checkTransport (juce::File (argv[2]));

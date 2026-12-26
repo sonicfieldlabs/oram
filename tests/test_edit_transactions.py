@@ -586,11 +586,11 @@ def test_undo_effect_refuses_to_overwrite_a_newer_loop_end(runtime):
     runtime.set_loop_region(1)
     runtime.route(ApplyEffectAction(target=1, effect="trim_end"))
     assert wait_effect(runtime).outcome == Outcome.COMMITTED
-    assert layer.length_samples == layer.looper.end_offset == 499
+    assert layer.length_samples == layer.looper.end_offset == 500
     assert runtime.set_loop_region(1, start_seconds=100 / 48000, end_seconds=200 / 48000)["status"] == "ok"
     revision = runtime.session.edit_revision
     assert runtime.route(RemoveEffectAction()).outcome == Outcome.REJECTED
-    assert layer.length_samples == 499 and (layer.looper.start_offset, layer.looper.end_offset) == (100, 200)
+    assert layer.length_samples == 500 and (layer.looper.start_offset, layer.looper.end_offset) == (100, 200)
     assert runtime.session.edit_revision == revision
     runtime.undo()
     assert runtime.route(RemoveEffectAction()).outcome == Outcome.COMMITTED
@@ -843,3 +843,66 @@ def test_silence_does_not_join_stalled_master_disk(runtime, device, monkeypatch,
         finally:
             release.set()
     assert runtime.master_record("stop")["samples"] == 128
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_delay_wraps_only_on_loops_and_does_not_stretch_hit_cursor(runtime, reverse):
+    rate = runtime.session.sample_rate
+    n = rate // 100
+    samples = np.zeros((n, 2), "f")
+    samples[51] = 0.3
+    hit, loop = runtime.layers.layers[:2]
+    runtime.layers.assign_generated_buffer(hit, samples, prompt="tap", one_shot=True)
+    runtime.layers.assign_buffer(loop, samples)
+    hit.reverse = reverse
+    hit.playhead, hit._phase = 91, 91.25
+    hit_source = hit.buffer
+    runtime.route(ApplyEffectAction(target="all", effect="delay",
+                                    parameters={"wet": 1, "feedback": 0, "time_ms": 20}))
+    assert wait_effect(runtime).outcome == Outcome.COMMITTED
+    assert loop.length_samples == n and loop.buffer[51, 0] == pytest.approx(0.3)
+    assert np.max(np.abs(hit.buffer[:n])) < 1e-6
+    assert hit.buffer[2 * n + 51, 0] == pytest.approx(0.3)
+    assert hit._phase == 91.25 + (hit.length_samples - n if reverse else 0)
+    Mixer().advance_playhead(hit, hit.length_samples)
+    runtime.undo()
+    assert hit.buffer is hit_source and hit._ended
+    runtime.redo()
+    assert hit._ended and not Mixer().mix_block_and_advance([hit], 256).any()
+
+
+@pytest.mark.parametrize("name", ["reverb", "spatial_far", "stretch_breathe"])
+def test_one_shot_has_audible_reverb_tail(runtime, name):
+    hit = fill(runtime, frames=4096)
+    hit.one_shot = True
+    runtime.route(ApplyEffectAction(target=1, effect=name))
+    assert wait_effect(runtime).outcome == Outcome.COMMITTED
+    assert hit.length_samples > 8192 and np.max(np.abs(hit.buffer[8192:])) > 1e-4
+
+
+def test_retrigger_after_muting_finished_hit_does_not_leak_onset(runtime):
+    hit = fill(runtime, frames=128)
+    hit.one_shot = True
+    mixer = Mixer(realtime=True)
+    assert mixer.mix_block_and_advance([hit], 256).any() and hit._ended
+    runtime.command("mute layer 1")
+    runtime.command("retrigger layer 1")
+    assert not mixer.mix_block_and_advance([hit], 256).any()
+
+
+@pytest.mark.parametrize("name", ["granular", "reverb", "delay", "phaser", "flanger", "chorus", "bitcrush", "distortion"])
+def test_fully_dry_effect_does_not_change_seam_or_history(runtime, name):
+    layer = fill(runtime, frames=14000)
+    original = layer.buffer
+    runtime.route(ApplyEffectAction(target=1, effect=name, parameters={"wet": 0}))
+    assert wait_effect(runtime).outcome == Outcome.UNCHANGED
+    assert layer.buffer is original and not runtime.history.can_undo
+
+
+def test_granular_mix_reaches_dsp(runtime, monkeypatch):
+    layer = fill(runtime, frames=14000)
+    effect = Mock(return_value=layer.buffer)
+    monkeypatch.setattr("oram.dsp.granular.granular", effect)
+    runtime.route(ApplyEffectAction(target=1, effect="granular", parameters={"wet": 0.21}))
+    assert wait_effect(runtime).outcome == Outcome.COMMITTED
+    assert effect.call_args.kwargs["wet"] == 0.21

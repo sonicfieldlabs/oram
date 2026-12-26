@@ -9,9 +9,8 @@ without q: Butterworth magnitude of the requested order, zero-phase offline.
   run twice: -3 dB at the cutoff and the requested roll-off (24 dB/oct for
   order 4).
 with q: RBJ biquad run once, so the resonant peak is the designed Q (a
-  forward-backward pass would double it in dB). the filter is primed with the
-  loop's own tail, so the loop seam stays continuous and there is no
-  start-up thump.
+  forward-backward pass would double it in dB). Prime with the loop's tail
+  for periodic sources and start with a clear delay line for one-shots.
 """
 
 from __future__ import annotations
@@ -39,17 +38,22 @@ def _looped_channel(sos: np.ndarray, channel: np.ndarray, prime: int) -> np.ndar
     running the filter over the loop's tail first puts it in the state it
     would have after the previous loop pass, so sample 0 continues sample -1.
     """
-    prime = min(prime, channel.shape[0])
     if prime <= 0:
         return sosfilt(sos, channel).astype(np.float32)
-    primed = np.concatenate((channel[-prime:], channel))
+    # A short loop may take many cycles to excite a low resonance.
+    primed = np.pad(channel, (prime, 0), mode="wrap")
     return sosfilt(sos, primed)[prime:].astype(np.float32)
 
 
 def _apply_per_channel(buffer: np.ndarray, fn, gain: float = 1.0) -> np.ndarray:
+    if not buffer.size:
+        return buffer.astype(np.float32, copy=True)
+    # A single NaN in a recursive filter can invalidate the entire take.
+    if not np.isfinite(buffer).all():
+        buffer = sanitize_signal(buffer, peak=0)
     if buffer.ndim == 1:
         return sanitize_signal(fn(buffer) * gain, peak=1.0)
-    result = np.zeros_like(buffer)
+    result = np.empty_like(buffer, dtype=np.float32)
     for ch in range(buffer.shape[1]):
         result[:, ch] = (fn(buffer[:, ch]) * gain).astype(np.float32)
     return sanitize_signal(result, peak=1.0)
@@ -65,7 +69,9 @@ def _forward_backward_cutoff(cutoff_norm: float, half_order: int, btype: str) ->
     omega = np.tan(np.pi * cutoff_norm / 2.0)
     k = (np.sqrt(2.0) - 1.0) ** (1.0 / (2.0 * half_order))
     omega = omega / k if btype == "low" else omega * k
-    return float(np.clip(2.0 * np.arctan(omega) / np.pi, 0.001, 0.99))
+    # The requested cutoff is already bounded. Clamping the compensated
+    # design again moves the effective cutoff at both frequency extremes.
+    return float(2.0 * np.arctan(omega) / np.pi)
 
 
 def _apply_butterworth(buffer: np.ndarray, order: int, cutoff_norm: float, btype: str,
@@ -77,11 +83,14 @@ def _apply_butterworth(buffer: np.ndarray, order: int, cutoff_norm: float, btype
     return _apply_per_channel(buffer, lambda ch: _zero_phase_channel(half, full, ch), gain)
 
 
-def _apply_resonant(buffer: np.ndarray, sos: np.ndarray, freq_hz: float, q: float, sample_rate: int,
+def _apply_resonant(buffer: np.ndarray, sos: np.ndarray, sample_rate: int, loop: bool,
                     gain: float = 1.0) -> np.ndarray:
-    # long enough for the resonance to ring out (~ 8 time constants of Q/(pi f))
-    ring = int(8 * max(q, 0.5) * sample_rate / (np.pi * max(freq_hz, 10.0)))
-    prime = int(min(max(ring, 2048), sample_rate * 2))
+    prime = 0
+    if loop:
+        # The slowest pole sets the decay, including close to Nyquist.
+        radius = max(abs(np.roots(sos[0, 3:])))
+        ring = int(np.ceil(-8 / np.log(np.clip(radius, 1e-9, 1 - 1e-9))))
+        prime = min(ring, sample_rate * 2)
     return _apply_per_channel(buffer, lambda ch: _looped_channel(sos, ch, prime), gain)
 
 
@@ -117,16 +126,18 @@ def lowpass(
     sample_rate: int = 44100,
     order: int = 4,
     q: float | None = None,
+    *,
+    loop: bool = True,
 ) -> np.ndarray:
     """apply a lowpass filter. makes things 'darker'.
 
     pass q for a resonant biquad instead of the flat Butterworth.
     """
     if q is not None:
-        return _apply_resonant(buffer, _rbj_sos("low", cutoff_hz, q, sample_rate), cutoff_hz, q, sample_rate)
+        return _apply_resonant(buffer, _rbj_sos("low", cutoff_hz, q, sample_rate), sample_rate, loop)
 
     nyquist = sample_rate / 2
-    cutoff_norm = max(0.001, min(cutoff_hz / nyquist, 0.99))
+    cutoff_norm = min(max(1.0, cutoff_hz) / nyquist, 0.99)
     return _apply_butterworth(buffer, order, cutoff_norm, "low")
 
 
@@ -137,14 +148,16 @@ def highpass(
     order: int = 4,
     gain_reduction: float = 0.85,
     q: float | None = None,
+    *,
+    loop: bool = True,
 ) -> np.ndarray:
     """apply a highpass filter. makes things 'thinner'."""
     if q is not None:
-        return _apply_resonant(buffer, _rbj_sos("high", cutoff_hz, q, sample_rate), cutoff_hz, q, sample_rate,
+        return _apply_resonant(buffer, _rbj_sos("high", cutoff_hz, q, sample_rate), sample_rate, loop,
                                gain_reduction)
 
     nyquist = sample_rate / 2
-    cutoff_norm = max(0.001, min(cutoff_hz / nyquist, 0.99))
+    cutoff_norm = min(max(1.0, cutoff_hz) / nyquist, 0.99)
     return _apply_butterworth(buffer, order, cutoff_norm, "high", gain_reduction)
 
 
@@ -153,6 +166,8 @@ def bandpass(
     center_hz: float = 800.0,
     q: float = 1.2,
     sample_rate: int = 44100,
+    *,
+    loop: bool = True,
 ) -> np.ndarray:
     """isolate a band around center_hz; higher q = narrower and more vocal."""
-    return _apply_resonant(buffer, _rbj_sos("band", center_hz, q, sample_rate), center_hz, q, sample_rate)
+    return _apply_resonant(buffer, _rbj_sos("band", center_hz, q, sample_rate), sample_rate, loop)

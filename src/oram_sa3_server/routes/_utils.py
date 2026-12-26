@@ -5,8 +5,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import soundfile as sf
 from fastapi import HTTPException, Request
-from pydantic import BaseModel
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, ValidationError
 
 from oram_sa3_server.registry import registry, settings, storage
 from oram_sa3_server.schemas import (
@@ -24,6 +27,35 @@ MODE_SPECS: dict[ModeId, tuple[type[BaseModel], str]] = {
     "inpainting": (InpaintRequest, "inpaint"),
     "continuation": (ContinueRequest, "continue_audio"),
 }
+
+
+def read_pcm16(path: Path) -> tuple[np.ndarray, int]:
+    """Read a bounded mono/stereo source for the sidecar's PCM16 tools."""
+    try:
+        with sf.SoundFile(path) as reader:
+            if reader.channels not in (1, 2) or not 0 < len(reader) <= min(24_000_000, reader.samplerate * 400):
+                raise HTTPException(status_code=422, detail="unsupported channel count or duration")
+            if reader.subtype in {"FLOAT", "DOUBLE"}:
+                # libsndfile does not scale floating samples when asked for
+                # integers. A normalized float recording would become silence.
+                values = reader.read(dtype="float32", always_2d=True)
+                if not np.isfinite(values).all():
+                    raise HTTPException(status_code=422, detail="invalid audio samples")
+                samples = np.rint(np.clip(values, -1, 1) * 32767).astype(np.int16)
+            else:
+                samples = reader.read(dtype="int16", always_2d=True)
+            if len(samples) != len(reader):
+                raise HTTPException(status_code=422, detail="incomplete audio source")
+            return samples, reader.samplerate
+    except sf.LibsndfileError as exc:
+        raise HTTPException(status_code=422, detail="invalid audio source") from exc
+
+
+def validate_loras(request: BaseModel) -> None:
+    if request.lora and request.provider != "stable_audio_python":
+        raise ValueError("LoRA requires the Python backend")
+    if len(request.lora) > 1:
+        raise ValueError("Only one LoRA checkpoint per render is supported")
 
 
 def run_provider_method(request_model: BaseModel, mode: str, method_name: str) -> GenerationResult:
@@ -64,10 +96,7 @@ def request_model_for_mode(mode: ModeId, payload: dict[str, Any]) -> tuple[BaseM
     if mode == "inpainting" and isinstance(payload.get("inpaint_ranges"), str):
         payload = {**payload, "inpaint_ranges": parse_ranges_text(payload["inpaint_ranges"])}
     request = model_cls(**payload)
-    if mode != "text-to-audio" and request.batch_size != 1:
-        raise ValueError("audio edits support one variation")
-    if request.lora and request.provider != "stable_audio_python":
-        raise ValueError("LoRA requires the Python backend")
+    validate_loras(request)
     return request, method_name
 
 
@@ -115,47 +144,58 @@ def run_provider_method_with_existing_job(
         return result
 
 
-async def payload_from_json_or_form(request: Request) -> dict[str, Any]:
-    content_type = request.headers.get("content-type", "")
-    if content_type.startswith("multipart/form-data"):
-        form = await request.form()
-        data: dict[str, Any] = {}
-        uploads: list[Any] = []
+async def run_audio_edit(request: Request, mode: ModeId) -> GenerationResult:
+    # Keep ownership separate from user-supplied form and JSON fields. Only
+    # the files saved by this request are eligible for automatic removal.
+    transient_paths: list[Path] = []
+    try:
+        payload = await _audio_edit_payload(request, transient_paths)
+        try:
+            model, method = request_model_for_mode(mode, payload)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors(include_context=False, include_input=False)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return await run_in_threadpool(run_provider_method, model, mode, method)
+    finally:
+        for path in transient_paths:
+            path.unlink(missing_ok=True)
+
+
+async def _audio_edit_payload(request: Request, transient_paths: list[Path]) -> dict[str, Any]:
+    if not request.headers.get("content-type", "").startswith("multipart/form-data"):
+        try:
+            data = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="request body must be valid JSON") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=422, detail="request body must be an object")
+        return data
+
+    async with request.form() as form:
+        data = {}
+        uploads = []
         for key, value in form.multi_items():
-            if hasattr(value, "filename") and value.filename:
+            if getattr(value, "filename", None):
                 uploads.append(value)
             else:
                 data[key] = coerce_form_value(value, key=key)
-        transient_upload = bool(
-            data.pop("transient_upload", False) or data.pop("scratch_upload", False)
-        )
-        transient_paths: list[str] = []
+        transient = bool(data.pop("transient_upload", False) or data.pop("scratch_upload", False))
         for value in uploads:
             try:
                 saved, size = await storage.save_upload_stream(
-                    filename=value.filename,
-                    upload=value,
-                    max_bytes=settings.max_upload_bytes,
-                    transient=transient_upload,
+                    filename=value.filename, upload=value, max_bytes=settings.max_upload_bytes,
+                    transient=transient,
                 )
             except ValueError as exc:
-                raise HTTPException(
-                    status_code=413,
-                    detail=str(exc),
-                ) from exc
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
             if size == 0:
                 saved.unlink(missing_ok=True)
                 raise HTTPException(status_code=400, detail="uploaded audio is empty")
             data["input_audio_path"] = str(saved)
-            if transient_upload:
-                transient_paths.append(str(saved))
-        if transient_paths:
-            data["_transient_upload_paths"] = transient_paths
+            if transient:
+                transient_paths.append(saved)
         return data
-    try:
-        return await request.json()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="request body must be valid JSON") from exc
 
 
 def coerce_form_value(value: Any, *, key: str | None = None) -> Any:
@@ -200,22 +240,6 @@ def coerce_form_value(value: Any, *, key: str | None = None) -> Any:
         return int(value)
     except ValueError:
         return value
-
-
-def pop_transient_upload_paths(payload: dict[str, Any]) -> list[Path]:
-    paths: list[Path] = []
-    legacy_path = payload.pop("_transient_upload_path", None)
-    if legacy_path:
-        paths.append(Path(legacy_path))
-    for item in payload.pop("_transient_upload_paths", []) or []:
-        if item:
-            paths.append(Path(item))
-    return paths
-
-
-def cleanup_transient_uploads(paths: list[Path]) -> None:
-    for path in paths:
-        path.unlink(missing_ok=True)
 
 
 def parse_ranges_text(value: str | list | None) -> list[tuple[float, float]]:

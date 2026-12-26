@@ -18,7 +18,8 @@ def normalize(
     mode 'peak': scale the highest peak to target_db (dBFS)
     mode 'rms': scale average energy to target_db, peak-guarded at -0.5 dB
     """
-    audio = np.array(buffer, dtype=np.float32, copy=True)
+    # Replace bad samples before measuring so they cannot mute the entire take.
+    audio = sanitize_signal(buffer, peak=0.0)
     if audio.size == 0:
         return audio
 
@@ -26,7 +27,10 @@ def normalize(
     target = 10.0 ** (target_db / 20.0)
 
     if mode == "rms":
-        rms = float(np.sqrt(np.mean(np.square(audio), dtype=np.float64)))
+        # Accumulate in double precision without allocating a squared take.
+        samples = audio.ravel()
+        power = np.einsum("i,i->", samples, samples, dtype=np.float64)
+        rms = float(np.sqrt(power / samples.size))
         if rms <= 1e-9:
             return audio
         audio *= np.float32(target / rms)
