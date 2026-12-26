@@ -58,7 +58,7 @@ engines:
     costPerSecond: 10
     latencyProfile: medium
 
-  # ── Stable Audio (cloud via fal) ──
+  # ── Stable Audio (Stability AI and fal) ──
   - id: stability-stable-audio-3
     provider: stability
     label: Stable Audio 3 Large
@@ -69,8 +69,6 @@ engines:
       - audio_to_audio
       - audio_inpainting
       - audio_continuation
-      - lora_mixing
-      - audio_latent
     requiresApiKey: true
     supportsAudioInput: true
     supportsSeed: true
@@ -104,8 +102,7 @@ engines:
       - audio_to_audio
       - audio_inpainting
       - audio_continuation
-      - lora_mixing
-      - audio_latent
+      - lora_mixing  # Python backend only
     requiresApiKey: false
     supportsAudioInput: true
     supportsSeed: true

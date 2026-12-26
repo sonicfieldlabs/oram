@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException
 
 from oram_sa3_server.identity import LEGACY_ENGINE_NAME, PRODUCT_NAME, SOUND_MATTER_CONCEPT
 from oram_sa3_server.registry import control_registry, settings, storage, strain_registry
+from oram_sa3_server.routes._utils import read_pcm16
 from oram_sa3_server.schemas import (
     ControlAnalysisFeature,
     ControlAnalysisResult,
@@ -575,26 +576,10 @@ def _resolve_output_wav(path: str) -> Path:
 
 
 def _read_pcm16_wav(path: Path) -> tuple[array.array, int, int, int]:
-    try:
-        with wave.open(str(path), "rb") as wav:
-            if wav.getcomptype() != "NONE":
-                raise HTTPException(status_code=422, detail="Compressed WAV files are not supported.")
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frame_count = wav.getnframes()
-            raw = wav.readframes(frame_count)
-    except wave.Error as exc:
-        raise HTTPException(status_code=422, detail=f"Invalid WAV file: {exc}") from exc
-    if sample_width != 2:
-        raise HTTPException(status_code=422, detail="Control analysis requires 16-bit PCM WAV audio.")
-    if channels not in {1, 2}:
-        raise HTTPException(status_code=422, detail="Control analysis supports mono or stereo WAV audio.")
+    data, sample_rate = read_pcm16(path)
     samples = array.array("h")
-    samples.frombytes(raw)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    return samples, channels, sample_rate, frame_count
+    samples.frombytes(data.tobytes())
+    return samples, data.shape[1], sample_rate, len(data)
 
 
 def _frame_value(samples: array.array, channels: int, frame: int) -> float:

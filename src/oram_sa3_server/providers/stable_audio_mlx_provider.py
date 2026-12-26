@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import math
 import platform
 import subprocess
 from pathlib import Path
+
+import soundfile as sf
 
 from oram_sa3_server.config import Settings
 from oram_sa3_server.providers.base import AudioGenerationProvider
@@ -125,68 +128,12 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     model=request.model,
                 )
 
-            command_text = " ".join(command)
-            try:
-                # Executable is the validated local sa3 binary; arguments are passed without a shell.
-                process = subprocess.run(  # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
-                    command,
-                    cwd=str(self.mlx_dir()),
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                    timeout=self.settings.provider_timeout_seconds,
-                )
-                stdout = process.stdout
-                stderr = process.stderr
-                returncode = process.returncode
-            except subprocess.TimeoutExpired as exc:
-                stdout = exc.stdout or ""
-                stderr = exc.stderr or ""
-                returncode = -1
-                error = (
-                    f"MLX sa3 timed out after "
-                    f"{self.settings.provider_timeout_seconds:.0f} seconds."
-                )
-                self.storage.write_metadata(
-                    metadata_path=metadata_path,
-                    request=request,
-                    mode=mode,
-                    provider=self.provider_id,
-                    model=request.model,
-                    seed=seed,
-                    output_audio_path=audio_path if audio_path.exists() else None,
-                    sample_rate=self.sample_rate if audio_path.exists() else None,
-                    status="error",
-                    error=error,
-                    extra={
-                        "batch_index": index,
-                        "command": command_text,
-                        "stdout": stdout,
-                        "stderr": stderr,
-                        "returncode": returncode,
-                    },
-                )
-                result = GenerationResult(
-                    job_id=job_id,
-                    status="error",
-                    audio_files=audio_files,
-                    metadata_files=metadata_files + [self.storage.relative_path(metadata_path)],
-                    seed=first_seed,
-                    duration=request.duration,
-                    sample_rate=self.sample_rate,
-                    error=error,
-                    provider=self.provider_id,
-                    model=request.model,
-                    mode=mode,
-                )
-                self.storage.record_result(result)
-                return result
-
-            if returncode != 0:
-                error = (
-                    f"MLX sa3 exited with code {returncode}. "
-                    f"stderr: {stderr.strip() or 'empty'}"
-                )
+            process = self._run_pass(request, command, audio_path)
+            command_text = process["command"]
+            stdout, stderr = process["stdout"], process["stderr"]
+            returncode, error = process["returncode"], process["error"]
+            if error is not None or returncode != 0:
+                error = error or f"MLX sa3 exited with code {returncode}. stderr: {stderr.strip() or 'empty'}"
                 self.storage.write_metadata(
                     metadata_path=metadata_path,
                     request=request,
@@ -293,6 +240,15 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         if isinstance(request, InpaintRequest):
             input_path = self._resolve_input(request.input_audio_path)
             start, end = request.inpaint_ranges[0]
+            # The MLX CLI rounds both edges to 4096-frame latent positions.
+            # A short edit can disappear entirely. Widen the conditioning
+            # mask only, leaving the exact session splice selection intact.
+            step = 4096 / self.sample_rate
+            if round(start / step) == round(end / step):
+                start = math.floor(start / step) * step
+                end = min(request.duration, math.ceil(end / step) * step)
+                if round(start / step) == round(end / step):
+                    start = max(0.0, start - step)
             command.extend(["--init-audio", input_path])
             command.extend(["--inpaint-range", f"{start},{end}"])
         return command
@@ -351,7 +307,9 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     model=request.model,
                 )
 
-            process = self._run_process(command)
+            if not is_last_range:
+                intermediate_paths.append(target_path)
+            process = self._run_pass(single_request, command, target_path)
             commands.append(process["command"])
             stdouts.append(process["stdout"])
             stderrs.append(process["stderr"])
@@ -406,7 +364,6 @@ class StableAudioMLXProvider(AudioGenerationProvider):
 
             if not is_last_range:
                 intermediate_files.append(self.storage.relative_path(target_path))
-                intermediate_paths.append(target_path)
                 current_source = str(target_path.resolve())
 
         # The run succeeded; only the final output is needed. Remove the
@@ -449,10 +406,46 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         self.storage.record_result(result)
         return result
 
-    def _run_process(self, command: list[str]) -> dict:
+    def _run_pass(self, request, command: list[str], target: Path) -> dict:
+        process = self._run_process(command, target, request.duration)
+        if isinstance(request, InpaintRequest) and process["error"] is None and process["returncode"] == 0:
+            try:
+                source = self._resolve_input(request.input_audio_path)
+                self._restore_context(source, target, request.inpaint_ranges[0])
+            except (OSError, RuntimeError, ValueError) as exc:
+                process["error"] = f"MLX inpaint context could not be restored: {exc}"
+        return process
+
+    def _restore_context(self, source: str, target: Path, selection: tuple[float, float]) -> None:
+        # Each MLX pass re-encodes the whole timeline. Restore all samples
+        # outside its mask before another pass can degrade earlier edits.
+        start, end = (round(seconds * self.sample_rate) for seconds in selection)
+        with sf.SoundFile(source) as original, sf.SoundFile(target, mode="r+") as rendered:
+            if original.samplerate != rendered.samplerate:
+                raise ValueError("MLX inpaint requires input at the model sample rate")
+            if start == end and len(rendered):
+                # A one-frame selection on a higher-rate session can round to
+                # zero frames here. Keep the model frame covering its centre.
+                start = min(int(sum(selection) * 0.5 * self.sample_rate), len(rendered) - 1)
+                end = start + 1
+            length = min(len(original), len(rendered))
+            for first, stop in ((0, min(start, length)), (end, length)):
+                if first >= stop:
+                    continue
+                original.seek(first)
+                rendered.seek(first)
+                for offset in range(first, stop, 65536):
+                    count = min(65536, stop - offset)
+                    block = original.read(count, dtype="float32", always_2d=True)
+                    if len(block) != count:
+                        raise ValueError("incomplete input audio")
+                    rendered.write(block.repeat(2, axis=1) if original.channels == 1 else block[:, :2])
+
+    def _run_process(self, command: list[str], target: Path, duration: float) -> dict:
         command_text = " ".join(command)
         try:
-            process = subprocess.run(
+            # Executable is the validated local sa3 binary. Arguments never pass through a shell.
+            process = subprocess.run(  # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
                 command,
                 cwd=str(self.mlx_dir()),
                 text=True,
@@ -460,23 +453,34 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 check=False,
                 timeout=self.settings.provider_timeout_seconds,
             )
-        except subprocess.TimeoutExpired as exc:
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            # TimeoutExpired can carry byte streams even in text mode.
+            def output_text(value):
+                return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
+
             return {
                 "command": command_text,
-                "stdout": exc.stdout or "",
-                "stderr": exc.stderr or "",
+                "stdout": output_text(getattr(exc, "stdout", None)),
+                "stderr": output_text(getattr(exc, "stderr", None)),
                 "returncode": -1,
-                "error": (
-                    f"MLX sa3 timed out after "
-                    f"{self.settings.provider_timeout_seconds:.0f} seconds."
-                ),
+                "error": (f"MLX sa3 timed out after {self.settings.provider_timeout_seconds:.0f} seconds."
+                          if isinstance(exc, subprocess.TimeoutExpired) else str(exc)),
             }
+        error = None
+        if process.returncode == 0:
+            try:
+                info = sf.info(target)
+                if (info.samplerate != self.sample_rate or info.channels != 2
+                        or info.frames != round(duration * self.sample_rate) or info.frames < 1):
+                    error = "MLX sa3 returned an incomplete or unsupported WAV"
+            except (OSError, sf.LibsndfileError):
+                error = "MLX sa3 returned no readable WAV"
         return {
             "command": command_text,
             "stdout": process.stdout,
             "stderr": process.stderr,
             "returncode": process.returncode,
-            "error": None,
+            "error": error,
         }
 
     @staticmethod
