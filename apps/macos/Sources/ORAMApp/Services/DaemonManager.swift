@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -14,25 +15,45 @@ final class DaemonManager: @unchecked Sendable {
     private let lock = NSLock()
     private var launchedProcess: Process?
 
+    struct LaunchOutcome {
+        let status: String
+        let health: Health?
+    }
+
     func launchIfNeeded(client: DaemonClient) async -> String {
+        await launchWithHealth(client: client).status
+    }
+
+    func launchWithHealth(client: DaemonClient) async -> LaunchOutcome {
         guard let root = findPythonProject() else {
-            return "daemon not running"
+            return LaunchOutcome(status: "daemon not running", health: nil)
         }
         let expectedVersion = Self.projectVersion(root: root)
 
         if (try? await client.loadMetadata()) != nil, let health = try? await client.health() {
             if expectedVersion == nil || health.version == expectedVersion {
-                return "connected"
+                return LaunchOutcome(status: "connected", health: health)
             }
             await replaceMismatchedDaemon(client: client)
         }
 
+        let support = Self.supportDirectory()
+        let venvDir = support.appendingPathComponent("venv", isDirectory: true)
+        let stamp = Self.expectedStamp(root: root)
         let process = Process()
-        let uv = bundledUV()
-        process.executableURL = uv ?? URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = uv == nil
-            ? ["uv"] + daemonArguments(root: root)
-            : daemonArguments(root: root)
+        let usedDirectExecutable: Bool
+        if let direct = Self.directExecutable(venvDir: venvDir, expectedStamp: stamp) {
+            process.executableURL = direct
+            process.arguments = directDaemonArguments()
+            usedDirectExecutable = true
+        } else {
+            let uv = bundledUV()
+            process.executableURL = uv ?? URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = uv == nil
+                ? ["uv"] + daemonArguments(root: root)
+                : daemonArguments(root: root)
+            usedDirectExecutable = false
+        }
         process.currentDirectoryURL = root
         process.environment = daemonEnvironment()
         let logHandle = daemonLogHandle()
@@ -42,22 +63,39 @@ final class DaemonManager: @unchecked Sendable {
         do {
             try process.run()
         } catch {
-            return "daemon launch failed"
+            return LaunchOutcome(status: "daemon launch failed", health: nil)
         }
         setLaunchedProcess(process)
 
-        for _ in 0..<30 {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if (try? await client.loadMetadata()) != nil, (try? await client.health()) != nil {
-                return "connected"
+        // Tighter initial backoff (50 -> 100 -> 250 ms) and immediate exit check
+        // so a fast crash never stalls startup for 9 seconds.
+        let initialBackoffMs: [UInt64] = [50, 50, 100, 100, 150, 200]
+        var elapsedMs: UInt64 = 0
+        var attempt = 0
+        while elapsedMs < 9_000 {
+            if !process.isRunning {
+                return LaunchOutcome(status: "daemon exited — see ORAM/daemon.log", health: nil)
+            }
+            let waitMs = attempt < initialBackoffMs.count ? initialBackoffMs[attempt] : 250
+            attempt += 1
+            try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
+            elapsedMs += waitMs
+            if !process.isRunning {
+                return LaunchOutcome(status: "daemon exited — see ORAM/daemon.log", health: nil)
+            }
+            if (try? await client.loadMetadata()) != nil, let health = try? await client.health() {
+                if !usedDirectExecutable {
+                    Self.writeStamp(stamp, venvDir: venvDir)
+                }
+                return LaunchOutcome(status: "connected", health: health)
             }
         }
 
         if process.isRunning {
             // the first launch downloads Python and ORAM's packages with uv
-            return Self.startingStatus
+            return LaunchOutcome(status: Self.startingStatus, health: nil)
         }
-        return "daemon exited — see ORAM/daemon.log"
+        return LaunchOutcome(status: "daemon exited — see ORAM/daemon.log", health: nil)
     }
 
     /// Stop the daemon this app launched. Called from the app's quit path.
@@ -182,13 +220,60 @@ final class DaemonManager: @unchecked Sendable {
         return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
     }
 
+    static func supportDirectory() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ORAM", isDirectory: true)
+    }
+
+    static func expectedStamp(root: URL) -> String? {
+        let version = projectVersion(root: root) ?? "dev"
+        let lockURL = root.appendingPathComponent("uv.lock")
+        let sourceURL = FileManager.default.fileExists(atPath: lockURL.path)
+            ? lockURL
+            : root.appendingPathComponent("pyproject.toml")
+        guard let data = try? Data(contentsOf: sourceURL) else { return nil }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return "\(version):\(digest)"
+    }
+
+    static func directExecutable(venvDir: URL, expectedStamp: String?) -> URL? {
+        guard let expectedStamp else { return nil }
+        let stampURL = venvDir.appendingPathComponent(".oram-stamp")
+        let oramBin = venvDir.appendingPathComponent("bin/oram")
+        guard FileManager.default.isExecutableFile(atPath: oramBin.path),
+              let recorded = try? String(contentsOf: stampURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              recorded == expectedStamp else {
+            return nil
+        }
+        return oramBin
+    }
+
+    static func writeStamp(_ stamp: String?, venvDir: URL) {
+        guard let stamp else { return }
+        let oramBin = venvDir.appendingPathComponent("bin/oram")
+        guard FileManager.default.isExecutableFile(atPath: oramBin.path) else { return }
+        let stampURL = venvDir.appendingPathComponent(".oram-stamp")
+        try? Data(stamp.utf8).write(to: stampURL, options: .atomic)
+    }
+
+    private func directDaemonArguments() -> [String] {
+        [
+            "daemon",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "auto",
+            "--parent-pid",
+            String(ProcessInfo.processInfo.processIdentifier)
+        ]
+    }
+
     private func daemonArguments(root: URL) -> [String] {
         [
             "run",
             "--locked",
             "--no-editable",
-            "--extra",
-            "web",
             "--project",
             root.path,
             "oram",

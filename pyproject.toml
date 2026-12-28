@@ -27,7 +27,6 @@ dependencies = [
     "uvicorn[standard]>=0.20",
     "websockets>=11.0",
     "python-multipart>=0.0.31",
-    "opentelemetry-api>=1.45.1,<2",
 ]
 
 [project.urls]
@@ -37,20 +36,14 @@ Issues = "https://github.com/sonicfieldlabs/oram/issues"
 
 [project.optional-dependencies]
 dev = [
-    "httpx2>=2.7",
     "pytest>=7.0",
     "ruff>=0.4",
 ]
 stt = [
     "openai-whisper>=20231117",
-    "filelock>=4.2.1,<5",
     "setuptools>=84.1.0",
 ]
-web = [
-    "fastapi>=0.139",
-    "uvicorn[standard]>=0.20",
-    "websockets>=11.0",
-]
+web = []
 midi = [
     "python-rtmidi>=1.5",
     "mido>=1.3",

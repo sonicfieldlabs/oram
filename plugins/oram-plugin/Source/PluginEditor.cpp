@@ -10,6 +10,20 @@ juce::Colour panelColour() { return juce::Colour::fromRGB (32, 32, 32); }
 juce::Colour textColour() { return juce::Colour::fromRGB (232, 232, 232); }
 juce::Colour mutedTextColour() { return juce::Colour::fromRGB (150, 150, 150); }
 juce::Colour accentColour() { return juce::Colour::fromRGB (182, 182, 182); }
+
+bool isEditingSlider (const juce::Slider& slider)
+{
+    if (slider.isMouseButtonDown())
+        return true;
+    for (auto* child : slider.getChildren())
+        if (auto* label = dynamic_cast<juce::Label*> (child))
+            if (label->isBeingEdited())
+                return true;
+    if (auto* focused = juce::Component::getCurrentlyFocusedComponent())
+        if (slider.isParentOf (focused) && dynamic_cast<juce::TextEditor*> (focused) != nullptr)
+            return true;
+    return false;
+}
 }
 
 OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
@@ -52,7 +66,24 @@ OramAudioProcessorEditor::OramAudioProcessorEditor (OramAudioProcessor& p)
     overdubButton.onClick = [this] { audioProcessor.startRecordingSelected (true); };
     stopButton.onClick = [this] { audioProcessor.stopRecording(); };
     clearButton.onClick = [this] { audioProcessor.clearSelectedLayer(); };
-    resetButton.onClick = [this] { audioProcessor.resetAll(); };
+    resetButton.onClick = [this]
+    {
+        const auto now = juce::Time::getMillisecondCounterHiRes();
+        if (resetArmedUntilMs > now)
+        {
+            resetArmedUntilMs = 0.0;
+            resetButton.setButtonText ("Reset");
+            audioProcessor.resetAll();
+        }
+        else
+        {
+            resetArmedUntilMs = now + 5000.0;
+            resetButton.setButtonText ("Confirm?");
+            audioProcessor.setStatus ("click Reset again within 5 s to clear all layers");
+        }
+    };
+    resetButton.setTooltip ("Click twice within 5 s to clear all plug-in layers");
+    reversePlaybackButton.setColour (juce::TextButton::buttonOnColourId, accentColour().darker (0.45f));
     reversePlaybackButton.onClick = [this] { audioProcessor.toggleReversePlaybackSelected(); };
     fadeInLabel.setText ("In", juce::dontSendNotification);
     fadeOutLabel.setText ("Out", juce::dontSendNotification);
@@ -306,6 +337,13 @@ void OramAudioProcessorEditor::refreshLayerLabels()
     const auto selected = audioProcessor.audioCore().selectedLayer();
     const auto& current = snapshot[(size_t) selected - 1];
     const auto busy = audioProcessor.generating();
+    if (resetArmedUntilMs > 0.0 && juce::Time::getMillisecondCounterHiRes() > resetArmedUntilMs)
+    {
+        resetArmedUntilMs = 0.0;
+        resetButton.setButtonText ("Reset");
+    }
+    undoButton.setEnabled (audioProcessor.canUndo());
+    redoButton.setEnabled (audioProcessor.canRedo());
     generateButton.setEnabled (! busy && promptEditor.getText().trim().isNotEmpty());
     cancelPlacement.setEnabled (busy);
     generateButton.setTooltip (busy ? "A render is pending" : "Enter a prompt for local generation into a free plug-in layer");
@@ -317,20 +355,31 @@ void OramAudioProcessorEditor::refreshLayerLabels()
     overdubButton.setEnabled (recording == 0 && ! current.empty);
     stopButton.setEnabled (recording != 0);
     clearButton.setEnabled (recording == 0 && ! current.empty);
+    reversePlaybackButton.setEnabled (! current.empty && ! current.recording);
+    reversePlaybackButton.setToggleState (current.playbackReverse, juce::dontSendNotification);
     recordButton.setTooltip (recording ? "Stop the current take first" : "Record the selected plug-in layer");
     overdubButton.setTooltip (recording ? "Stop the current take first" :
                                current.empty ? "Choose a recorded layer first" : "Overdub the selected plug-in layer");
     stopButton.setTooltip (recording ? "Finish recording layer " + juce::String (recording) : "No active recording");
     fullLoop.setEnabled (current.loopEnabled && ! current.recording);
-    if (! fadeInSlider.isMouseButtonDown() && ! fadeOutSlider.isMouseButtonDown()
-        && ! loopStart.isMouseButtonDown() && ! loopEnd.isMouseButtonDown())
+    const bool anyEditing = isEditingSlider (fadeInSlider) || isEditingSlider (fadeOutSlider)
+        || isEditingSlider (loopStart) || isEditingSlider (loopEnd);
+    const bool revisionOrSelectionChanged = (displayedRevision != current.revision) || (displayedSelectedLayer != selected);
+    if (! anyEditing)
     {
         displayedRevision = current.revision;
-        layerSelector.setSelectedId (selected, juce::dontSendNotification);
-        loopStart.setValue (current.loopEnabled ? current.loopStartPct : 0, juce::dontSendNotification);
-        loopEnd.setValue (current.loopEnabled ? current.loopEndPct : 100, juce::dontSendNotification);
-        fadeInSlider.setValue (current.loopFadeInPct, juce::dontSendNotification);
-        fadeOutSlider.setValue (current.loopFadeOutPct, juce::dontSendNotification);
+        displayedSelectedLayer = selected;
+        if (layerSelector.getSelectedId() != selected)
+            layerSelector.setSelectedId (selected, juce::dontSendNotification);
+        const auto syncSlider = [revisionOrSelectionChanged] (juce::Slider& slider, double target)
+        {
+            if (revisionOrSelectionChanged || std::abs (slider.getValue() - target) > 1e-4)
+                slider.setValue (target, juce::dontSendNotification);
+        };
+        syncSlider (loopStart, current.loopEnabled ? current.loopStartPct : 0.0);
+        syncSlider (loopEnd, current.loopEnabled ? current.loopEndPct : 100.0);
+        syncSlider (fadeInSlider, current.loopFadeInPct);
+        syncSlider (fadeOutSlider, current.loopFadeOutPct);
     }
     for (auto* control : { &fadeInSlider, &fadeOutSlider, &loopStart, &loopEnd })
     {
