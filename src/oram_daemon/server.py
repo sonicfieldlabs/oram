@@ -678,9 +678,9 @@ def create_app(
                     {"status": "error", "error": "not_found", "message": "sound not found"},
                     status_code=404,
                 )
-            except ValueError as exc:
+            except ValueError:
                 return JSONResponse(
-                    {"status": "error", "error": "invalid_request", "message": str(exc)},
+                    {"status": "error", "error": "invalid_request", "message": "invalid export request"},
                     status_code=400,
                 )
             return {"status": "ok", "path": str(path)}
