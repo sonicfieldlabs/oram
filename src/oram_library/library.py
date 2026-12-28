@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -98,6 +98,7 @@ class OramLibrary:
         for path in (self.sessions_dir, self.sounds_dir, self.database_dir, self.exports_dir):
             path.mkdir(parents=True, exist_ok=True)
         with self._db() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
@@ -122,13 +123,22 @@ class OramLibrary:
                 conn.execute("ALTER TABLE sounds ADD COLUMN settings_json TEXT DEFAULT '{}'")
             conn.execute("CREATE INDEX IF NOT EXISTS sounds_created ON sounds (created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS sounds_page ON sounds (created_at DESC, id DESC)")
-            self._migrate_paths(conn)
+            user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            needs_migration = user_version < 1
+            if not needs_migration:
+                sample = conn.execute("SELECT path FROM sounds LIMIT 1").fetchone()
+                if sample and (not sample[0].startswith("Sounds/") or "/Sounds/" in sample[0]):
+                    needs_migration = True
+            if needs_migration:
+                self._migrate_paths(conn)
+                conn.execute("PRAGMA user_version = 1")
             self._recover_deletes(conn)
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
         """A connection that commits on success and is always closed."""
         conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             with conn:
                 yield conn
@@ -207,6 +217,8 @@ class OramLibrary:
         audio = np.asarray(audio, dtype=np.float32)
         if audio.ndim == 1:
             audio = np.column_stack([audio, audio])
+        elif audio.ndim == 2 and audio.shape[1] == 1:
+            audio = np.repeat(audio, 2, axis=1)
         sound_path = folder / "sound.wav"
 
         duration = float(audio.shape[0] / sample_rate) if sample_rate else 0.0
@@ -436,15 +448,23 @@ class OramLibrary:
     def set_favorite(self, sound_id: str, favorite: bool) -> dict[str, Any] | None:
         with self._db() as conn:
             conn.execute("UPDATE sounds SET favorite = ? WHERE id = ?", (1 if favorite else 0, sound_id))
-        self._sync_metadata(sound_id)
-        return self.get_sound(sound_id)
+            row = conn.execute(f"SELECT {_COLUMNS} FROM sounds WHERE id = ?", (sound_id,)).fetchone()
+        if not row:
+            return None
+        record = self._row_to_record(row).as_dict()
+        self._sync_metadata_record(record)
+        return record
 
     def set_tags(self, sound_id: str, tags: list[str]) -> dict[str, Any] | None:
         normalized = sorted({tag.strip() for tag in tags if tag.strip()})
         with self._db() as conn:
             conn.execute("UPDATE sounds SET tags_json = ? WHERE id = ?", (json.dumps(normalized), sound_id))
-        self._sync_metadata(sound_id)
-        return self.get_sound(sound_id)
+            row = conn.execute(f"SELECT {_COLUMNS} FROM sounds WHERE id = ?", (sound_id,)).fetchone()
+        if not row:
+            return None
+        record = self._row_to_record(row).as_dict()
+        self._sync_metadata_record(record)
+        return record
 
     def export_sound(self, sound_id: str, fmt: str = "wav", destination: Path | None = None) -> Path:
         record = self.get_sound(sound_id)
@@ -467,7 +487,13 @@ class OramLibrary:
                 stage, out, frames=info.frames, rate=info.samplerate, channels=info.channels, subtype=info.subtype,
             )
 
-    def reveal(self, sound_id: str | None = None, path: str | None = None) -> Path:
+    def reveal(
+        self,
+        sound_id: str | None = None,
+        path: str | None = None,
+        *,
+        allowed_roots: Iterable[Path] = (),
+    ) -> Path:
         target = Path(path).expanduser() if path else None
         if sound_id:
             record = self.get_sound(sound_id)
@@ -476,19 +502,30 @@ class OramLibrary:
             target = Path(record["path"])
         if target is None:
             target = self.root
-        if not target.exists():
+        resolved = target.resolve()
+        roots = [self.root.resolve(), *(Path(r).expanduser().resolve() for r in allowed_roots)]
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise PermissionError(f"path outside allowed directories: {target}")
+        if not resolved.exists():
             raise FileNotFoundError(target)
         if os.environ.get("ORAM_REVEAL_IN_FINDER") == "1":
-            subprocess.run(["/usr/bin/open", "-R", str(target)], check=False)
-        return target
+            subprocess.run(["/usr/bin/open", "-R", str(resolved)], check=False)
+        return resolved
+
+    def _sync_metadata_record(self, record: dict[str, Any]) -> None:
+        folder = Path(record["path"]).parent
+        if not folder.is_dir():
+            return
+        try:
+            self._write_metadata(folder, record)
+        except FileNotFoundError:
+            return
 
     def _sync_metadata(self, sound_id: str) -> None:
         record = self.get_sound(sound_id)
         if not record:
             return
-        metadata_path = Path(record["path"]).parent / "metadata.json"
-        if metadata_path.parent.is_dir():
-            self._write_metadata(metadata_path.parent, record)
+        self._sync_metadata_record(record)
 
     def _row_to_record(self, row) -> SoundRecord:
         return SoundRecord(

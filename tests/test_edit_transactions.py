@@ -218,7 +218,8 @@ def test_byte_and_entry_caps_count_distinct_buffers_on_both_stacks(runtime):
     with history.step("big", layer):
         fill(runtime, frames=4096)
     assert history.undo() == "big"
-    assert history.held_bytes() <= size * 2 and not history.can_redo
+    # Older stack entries are evicted, while the single newest redo entry is preserved.
+    assert not history.can_undo and history.can_redo and history.redo_label == "big"
     for i in range(5):
         with history.step(str(i), layer):
             layer.pan = (i + 1) / 10

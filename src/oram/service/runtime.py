@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import tempfile
 import threading
 import time
 import uuid
@@ -53,7 +54,6 @@ from oram.engines.router import EngineRouter
 from oram.gateway.usage import UsageTracker
 from oram.service import stable_audio
 from oram.service.history import HistoryBusy, SessionHistory, fresh_layer_snapshot, restore_layer
-from oram.summon.mock import MockSoundGenerator
 from oram.types import LayerMode, LayerState, Mode, OramSession
 from oram_security import redact_mapping, redact_text
 
@@ -123,11 +123,6 @@ def _edit_duration(mode: str, duration: float, ranges: list[dict[str, float]], f
     return duration
 
 
-def status_for_message(message: ActionResult) -> str:
-    """Compatibility for callers that still request just the status."""
-    return message.status
-
-
 def build_gateway(config: OramConfig) -> dict | None:
     """Build the legacy ElevenLabs adapter map. Keys never leave the server."""
     if config.generator_backend not in ("elevenlabs", "auto") or not config.elevenlabs_api_key:
@@ -160,14 +155,16 @@ def _pct(samples: int, length: int) -> float:
     return round(samples / length * 100, 2) if length > 0 else 0.0
 
 
-def loop_payload(layer) -> dict[str, Any]:
-    """Loop region of a layer in percent and seconds."""
-    length = layer.length_samples
-    rate = layer.sample_rate
-    start = layer.looper.start_offset
-    end = layer.looper.end_offset if layer.looper.end_offset > 0 else length
+def _loop_payload_values(
+    length: int,
+    rate: int,
+    enabled: bool,
+    start: int,
+    end_offset: int,
+) -> dict[str, Any]:
+    end = end_offset if end_offset > 0 else length
     return {
-        "loop_enabled": layer.looper.enabled,
+        "loop_enabled": enabled,
         "loop_start_pct": _pct(start, length),
         "loop_end_pct": _pct(end, length) if length > 0 else 100.0,
         "loop_start_seconds": _round_seconds(start, rate),
@@ -176,70 +173,153 @@ def loop_payload(layer) -> dict[str, Any]:
     }
 
 
+def loop_payload(layer) -> dict[str, Any]:
+    """Loop region of a layer in percent and seconds."""
+    with layer._buf_lock:
+        length = layer.length_samples
+        rate = layer.sample_rate
+        enabled = layer.looper.enabled
+        start = layer.looper.start_offset
+        end_offset = layer.looper.end_offset
+    return _loop_payload_values(length, rate, enabled, start, end_offset)
+
+
+def _resolve_live_parent_id(
+    layer,
+    layer_id: str,
+    parent_layer_id: str | None,
+    parent_take_id: str | None,
+    layers,
+) -> str | None:
+    if layers is None:
+        return parent_layer_id
+    if not parent_layer_id or parent_layer_id == layer_id:
+        return None
+    for source in layers:
+        if source is layer:
+            continue
+        with source._buf_lock:
+            if source.id == parent_layer_id and not source.is_empty:
+                if parent_take_id is None or source.take_id == parent_take_id:
+                    return source.id
+    return None
+
+
 def layer_state(layer, layers=None) -> dict[str, Any]:
     """Serialise one layer for clients. Never includes audio or secrets."""
-    empty = layer.is_empty or layer.length_samples <= 0
-    length = layer.length_samples
-    rate = layer.sample_rate
-    looper = layer.looper
-    waveform = [0.0] * 64 if layer.is_empty else (layer.waveform_data or layer.compute_waveform(64))
-    loop = loop_payload(layer)
-    loop_len = max(1, (looper.end_offset if looper.end_offset > 0 else length) - looper.start_offset)
+    with layer._buf_lock:
+        length = layer.length_samples
+        empty = length <= 0
+        rate = layer.sample_rate
+        looper = layer.looper
+        looper_enabled = looper.enabled
+        looper_start = looper.start_offset
+        looper_end = looper.end_offset
+        looper_fade_in = looper.fade_in_samples
+        looper_fade_out = looper.fade_out_samples
+        looper_reverse = looper.reverse
+        sampler_reverse = layer.sampler.reverse
+        waveform = [0.0] * 64 if empty else list(layer.waveform_data)
+        need_waveform = (not empty) and (not waveform)
+        inpaint_raw = () if empty else tuple(layer.inpaint_regions)
+        layer_id = layer.id
+        take_id = layer.take_id
+        audio_id = layer.audio_id
+        parent_take_id = layer.parent_take_id
+        unresolved_parent_layer_id = layer.unresolved_parent_layer_id
+        generation_model = layer.generation_model
+        slot = layer.slot
+        name = layer.name
+        state_value = layer.state.value
+        source_type_value = layer.source_type.value
+        layer_mode = layer.layer_mode
+        one_shot = layer.one_shot
+        ended = layer._ended
+        preparing = (
+            not empty
+            and layer_mode == LayerMode.SAMPLER
+            and waiting_for_filter(layer, playback_transport(layer))
+        )
+        duration_seconds = layer.duration_seconds
+        muted = layer.muted
+        solo = layer.solo
+        volume = layer.volume
+        pan = layer.pan
+        output_level = float(getattr(layer, "output_level", 0.0))
+        reverse = layer.reverse
+        speed = layer.speed
+        pitch_semitones = layer.pitch_semitones
+        effects = list(layer.effects_applied)
+        is_generated = layer.is_generated
+        generation_prompt = layer.generation_prompt
+        parent_layer_id = layer.parent_layer_id
+        generation_depth = layer.generation_depth
+        listening_route_value = layer.listening_route.value
+        generation_engine_value = layer.generation_engine.value
+        engine_provider = layer.engine_provider
+        playhead = layer.playhead
+        waveform_revision = layer.waveform_revision
+
+    if need_waveform:
+        waveform = layer.compute_waveform(64)
+
+    loop = _loop_payload_values(length, rate, looper_enabled, looper_start, looper_end)
+    loop_len = max(1, (looper_end if looper_end > 0 else length) - looper_start)
     fades = {
-        "loop_fade_in_pct": 0.0 if empty else _pct(looper.fade_in_samples, length),
-        "loop_fade_out_pct": 0.0 if empty else _pct(looper.fade_out_samples, length),
-        "loop_fade_in_loop_pct": 0.0 if empty else _pct(looper.fade_in_samples, loop_len),
-        "loop_fade_out_loop_pct": 0.0 if empty else _pct(looper.fade_out_samples, loop_len),
-        "loop_fade_in_seconds": 0.0 if empty else _round_seconds(looper.fade_in_samples, rate),
-        "loop_fade_out_seconds": 0.0 if empty else _round_seconds(looper.fade_out_samples, rate),
+        "loop_fade_in_pct": 0.0 if empty else _pct(looper_fade_in, length),
+        "loop_fade_out_pct": 0.0 if empty else _pct(looper_fade_out, length),
+        "loop_fade_in_loop_pct": 0.0 if empty else _pct(looper_fade_in, loop_len),
+        "loop_fade_out_loop_pct": 0.0 if empty else _pct(looper_fade_out, loop_len),
+        "loop_fade_in_seconds": 0.0 if empty else _round_seconds(looper_fade_in, rate),
+        "loop_fade_out_seconds": 0.0 if empty else _round_seconds(looper_fade_out, rate),
     }
     if empty:
         loop.update(loop_start_pct=0.0, loop_end_pct=100.0, loop_start_seconds=0.0, loop_end_seconds=0.0)
-    inpaint = [] if empty else [
+    inpaint = [
         {
             "start_pct": _pct(start, length),
             "end_pct": _pct(end, length),
             "start_seconds": _round_seconds(start, rate),
             "end_seconds": _round_seconds(end, rate),
         }
-        for start, end in layer.inpaint_regions
+        for start, end in inpaint_raw
     ]
+    live_parent = _resolve_live_parent_id(layer, layer_id, parent_layer_id, parent_take_id, layers)
     return {
-        "id": layer.id,
-        "take_id": layer.take_id,
-        "audio_id": layer.audio_id,
-        "parent_take_id": layer.parent_take_id,
-        "unresolved_parent_layer_id": layer.unresolved_parent_layer_id,
-        "generation_model": layer.generation_model,
-        "slot": layer.slot + 1,
-        "name": layer.name,
-        "state": layer.state.value,
-        "source_type": layer.source_type.value,
-        "layer_mode": layer.layer_mode.value,
-        **({"one_shot": True, "playback_ended": layer._ended} if layer.one_shot else {}),
-        **({"preparing_playback": True} if not empty and layer.layer_mode == LayerMode.SAMPLER
-           and waiting_for_filter(layer, playback_transport(layer)) else {}),
-        "duration": round(layer.duration_seconds, 3),
-        "muted": layer.muted,
-        "solo": layer.solo,
-        "volume": round(layer.volume, 3),
-        "pan": round(layer.pan, 3),
-        "output_level": float(getattr(layer, "output_level", 0.0)),
-        "reverse": layer.reverse,
-        "playback_reverse": bool(layer.reverse or looper.reverse or layer.sampler.reverse),
-        "speed": round(layer.speed, 2),
-        "pitch_semitones": round(layer.pitch_semitones, 1),
-        "effects": list(layer.effects_applied),
-        "is_generated": layer.is_generated,
-        "generation_prompt": layer.generation_prompt,
-        "parent_layer_id": layer.live_parent_id(layers) if layers is not None else layer.parent_layer_id,
-        "generation_depth": layer.generation_depth,
-        "listening_route": layer.listening_route.value,
-        "generation_engine": layer.generation_engine.value,
-        "engine_provider": layer.engine_provider,
+        "id": layer_id,
+        "take_id": take_id,
+        "audio_id": audio_id,
+        "parent_take_id": parent_take_id,
+        "unresolved_parent_layer_id": unresolved_parent_layer_id,
+        "generation_model": generation_model,
+        "slot": slot + 1,
+        "name": redact_text(name),
+        "state": state_value,
+        "source_type": source_type_value,
+        "layer_mode": layer_mode.value,
+        **({"one_shot": True, "playback_ended": ended} if one_shot else {}),
+        **({"preparing_playback": True} if preparing else {}),
+        "duration": round(duration_seconds, 3),
+        "muted": muted,
+        "solo": solo,
+        "volume": round(volume, 3),
+        "pan": round(pan, 3),
+        "output_level": output_level,
+        "reverse": reverse,
+        "playback_reverse": bool(reverse or looper_reverse or sampler_reverse),
+        "speed": round(speed, 2),
+        "pitch_semitones": round(pitch_semitones, 1),
+        "effects": effects,
+        "is_generated": is_generated,
+        "generation_prompt": redact_text(generation_prompt) if generation_prompt is not None else None,
+        "parent_layer_id": live_parent,
+        "generation_depth": generation_depth,
+        "listening_route": listening_route_value,
+        "generation_engine": generation_engine_value,
+        "engine_provider": engine_provider,
         "waveform": waveform,
-        "playhead_pct": 0.0 if empty else 100.0 if layer._ended else round(layer.playhead / length * 100, 1),
-        "waveform_revision": layer.waveform_revision,
+        "playhead_pct": 0.0 if empty else 100.0 if ended else round(playhead / length * 100, 1),
+        "waveform_revision": waveform_revision,
         **{key: value for key, value in loop.items() if key != "loop_duration_seconds"},
         **fades,
         "inpaint_regions": inpaint,
@@ -340,8 +420,10 @@ class OramRuntime:
             "output": config.output_device if isinstance(config.output_device, str) else None,
         }
         self._last_rescan = float("-inf")
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done = False
 
-        session_name = config.session_name or f"oram_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        session_name = redact_text(config.session_name or f"oram_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
         self.session = OramSession(
             id=session_name,
             scene=session_name,
@@ -369,11 +451,16 @@ class OramRuntime:
             before_session_restore=lambda: self.router.kill_all_audio(),
         )
         self.layers.on_take_finished = self.history.finish_take
+        generator = None
+        if config.generator_backend == "mock":
+            from oram.summon.mock import MockSoundGenerator
+
+            generator = MockSoundGenerator()
         self.router = ActionRouter(
             session=self.session,
             layer_manager=self.layers,
             engine=None,
-            generator=MockSoundGenerator() if config.generator_backend == "mock" else None,
+            generator=generator,
             gateway=self.gateway,
             engine_registry=self.engine_registry,
             engine_router=self.engine_router,
@@ -413,6 +500,10 @@ class OramRuntime:
             self._probe_thread.start()
 
     def shutdown(self) -> None:
+        with self._shutdown_lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
         self._probe_stop.set()
         self._probe_thread = None
         self.router.kill_all_audio()
@@ -553,7 +644,9 @@ class OramRuntime:
         return "audio engine restarted without input"
 
     def refresh_engines(self) -> None:
-        """Rebuild the engine registry after provider keys change."""
+        """Rebuild the gateway and engine registry after provider keys change."""
+        self.gateway = build_gateway(self.config)
+        self.router.gateway = self.gateway
         self.engine_registry = EngineRegistry.from_config(self.config)
         self.engine_router = build_engine_router(self.engine_registry, self.config)
         self.router.engine_registry = self.engine_registry
@@ -617,16 +710,23 @@ class OramRuntime:
         recorder = getattr(self.engine, "_master_recorder", None)
         if recorder is None:
             return {"active": False, "dropped_frames": 0, "dropped_blocks": 0, "error": "", "partial_path": ""}
-        return redact_mapping(recorder.status())
+        status = dict(recorder.status())
+        if status.get("error"):
+            status["error"] = redact_text(status["error"])
+        if status.get("partial_path"):
+            status["partial_path"] = redact_text(status["partial_path"])
+        return status
 
     def state(self) -> dict[str, Any]:
         """Fields every client reads. Servers add their own extras."""
         engine = self.engine
-        payload = {
+        capture_error = getattr(engine, "capture_error", "")
+        last_cb_error = str(getattr(engine, "_last_callback_error", ""))
+        return {
             "version": __version__,
             "mode": self.session.mode.value,
             "input_mode": self.session.input_mode,
-            "scene": self.session.scene,
+            "scene": redact_text(self.session.scene),
             "sample_rate": self.session.sample_rate,
             "block_size": self.config.block_size,
             "bpm": self.session.bpm,
@@ -640,7 +740,7 @@ class OramRuntime:
             "recording_finishing": getattr(engine, "_finishing", False),
             "master_writer": {key: value for key, value in self._master_status().items()
                               if key not in ("samples", "elapsed")},
-            "capture_error": getattr(engine, "capture_error", ""),
+            "capture_error": redact_text(capture_error) if capture_error else "",
             "master_recording": bool(getattr(engine, "is_master_recording", lambda: False)()),
             "master_recording_seconds": round(float(getattr(engine, "get_master_recording_seconds", lambda: 0.0)()), 2),
             "input_level": round(float(getattr(engine, "get_input_level", lambda: 0.0)()), 3),
@@ -652,18 +752,17 @@ class OramRuntime:
             "audio_callback_errors": int(getattr(engine, "_callback_error_count", 0)),
             "audio_input_overflows": getattr(engine, "input_overflows", 0),
             "audio_output_underflows": getattr(engine, "output_underflows", 0),
-            "audio_callback_last_error": str(getattr(engine, "_last_callback_error", "")),
+            "audio_callback_last_error": redact_text(last_cb_error) if last_cb_error else "",
             "auto_listen": self.session.auto_listen,
             "gateway": self.gateway_label(),
             "engine_count": len(self._available_engines),
             "edit_revision": self.session.edit_revision,
             "can_undo": self.history.can_undo,
             "can_redo": self.history.can_redo,
-            "undo_label": self.history.undo_label,
-            "redo_label": self.history.redo_label,
+            "undo_label": redact_text(self.history.undo_label),
+            "redo_label": redact_text(self.history.redo_label),
             "layers": [layer_state(layer, self.layers.layers) for layer in self.layers.layers],
         }
-        return redact_mapping(payload)
 
     def gateway_label(self) -> str:
         if self.config.elevenlabs_api_key:
@@ -729,7 +828,7 @@ class OramRuntime:
                     return ActionResult.reject("busy: finish recording before a multi-layer edit", "busy")
                 if layer.state == LayerState.RECORDING and name not in {"mute_layer", "set_volume", "set_pan"}:
                     return ActionResult.reject("busy: this layer is recording", "busy")
-            label = (raw_text or "")[:60]
+            label = redact_text((raw_text or ""))[:60]
             if not label or label.startswith(("key:", "api:", "ws:", "auto-listen")):
                 label = str(name).replace("_", " ")
             if raw_text == "api:record":
@@ -769,7 +868,14 @@ class OramRuntime:
                 if action.engine not in ("", "auto", "sfx", "voice", "music", model):
                     return ActionResult.reject("command conflicts with selected model").payload()
                 updates["engine"] = model
-            action = action.model_copy(update=updates)
+            if updates:
+                from pydantic import ValidationError
+
+                try:
+                    action = type(action).model_validate({**action.model_dump(), **updates})
+                except ValidationError as exc:
+                    detail = exc.errors()[0]["msg"] if exc.errors() else "invalid parameters"
+                    return ActionResult.reject(f"invalid command parameters: {detail}", "invalid_request").payload()
         message = self.route(action, raw_text=redact_text(text))
         return redact_mapping({**message.payload(), "action": action.model_dump()})
 
@@ -1108,15 +1214,14 @@ class OramRuntime:
         if layer.is_empty or layer.length_samples <= 0:
             return {"status": "error", "message": f"layer {layer.slot + 1} is empty — cannot set loop fades"}
 
-        with self.mutate_lock:
-            if layer.state == LayerState.RECORDING:
-                return {"status": "error", "error": "busy", "message": "this layer is recording"}
-            with self.history.step("loop fades", layer):
-                self.layers.set_loop_fades(
-                    layer,
-                    marker_frame(layer, fade_in_seconds, fade_in_pct),
-                    marker_frame(layer, fade_out_seconds, fade_out_pct),
-                )
+        if layer.state == LayerState.RECORDING:
+            return {"status": "error", "error": "busy", "message": "this layer is recording"}
+        with self.history.step("loop fades", layer):
+            self.layers.set_loop_fades(
+                layer,
+                marker_frame(layer, fade_in_seconds, fade_in_pct),
+                marker_frame(layer, fade_out_seconds, fade_out_pct),
+            )
         fade_in = _round_seconds(layer.looper.fade_in_samples, layer.sample_rate)
         fade_out = _round_seconds(layer.looper.fade_out_samples, layer.sample_rate)
         self.append_log(f"loop fades: layer {layer.slot + 1} in {fade_in:.2f}s out {fade_out:.2f}s")
@@ -1136,11 +1241,10 @@ class OramRuntime:
             lo, hi = min(start_pct, end_pct), max(start_pct, end_pct)
             if hi - lo >= 0.1:
                 spans.append((int(lo / 100.0 * layer.length_samples), int(hi / 100.0 * layer.length_samples)))
-        with self.mutate_lock:
-            if layer.state == LayerState.RECORDING:
-                return {"status": "error", "error": "busy", "message": "this layer is recording"}
-            with self.history.step("inpaint regions", layer):
-                self.layers.set_inpaint_regions(layer, spans)
+        if layer.state == LayerState.RECORDING:
+            return {"status": "error", "error": "busy", "message": "this layer is recording"}
+        with self.history.step("inpaint regions", layer):
+            self.layers.set_inpaint_regions(layer, spans)
         self.append_log(f"inpaint regions: layer {layer.slot + 1} × {len(layer.inpaint_regions)}")
         return {
             "status": "ok",
@@ -1161,11 +1265,10 @@ class OramRuntime:
         current = bool(layer.reverse or layer.looper.reverse or layer.sampler.reverse)
         enabled = (not current) if enabled is None else bool(enabled)
         if enabled != current:
-            with self.mutate_lock:
-                if layer.state == LayerState.RECORDING:
-                    return {"status": "error", "error": "busy", "message": "this layer is recording"}
-                with self.history.step("reverse playback", layer):
-                    self.layers.set_playback_reverse(layer, enabled)
+            if layer.state == LayerState.RECORDING:
+                return {"status": "error", "error": "busy", "message": "this layer is recording"}
+            with self.history.step("reverse playback", layer):
+                self.layers.set_playback_reverse(layer, enabled)
         self.append_log(f"reverse playback {'on' if enabled else 'off'}: layer {layer.slot + 1}")
         return {"status": "ok", "target": layer.slot + 1, "enabled": enabled}
 
@@ -1401,6 +1504,21 @@ class OramRuntime:
             ],
         }
 
+    def _validate_init_audio_path(self, raw_path: str) -> Path:
+        """Confine init_audio_path to session_dir, library root, export_dir, or temp."""
+        from oram_library.library import default_library_root
+
+        resolved = Path(raw_path).expanduser().resolve()
+        roots = [
+            Path(self.config.session_dir).expanduser().resolve(),
+            (self._library.root if self._library is not None else default_library_root()).expanduser().resolve(),
+            self.export_dir.expanduser().resolve(),
+            Path(tempfile.gettempdir()).resolve(),
+        ]
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise PermissionError("init_audio_path is outside allowed directories")
+        return resolved
+
     def stable_audio_render(
         self,
         req: stable_audio.StableAudioRenderRequest,
@@ -1416,10 +1534,18 @@ class OramRuntime:
                                            api_url=self.config.stable_audio_api_url)
         except ValueError as exc:
             return ActionResult.reject(str(exc), "invalid_request").payload()
+        if req.init_audio_path:
+            try:
+                self._validate_init_audio_path(req.init_audio_path)
+            except PermissionError as exc:
+                return ActionResult.reject(str(exc), "forbidden").payload()
         provider = stable_audio.provider_for_engine(engine, req.provider)
         jobs = self.router.jobs
         with self.mutate_lock:
-            source = self._stable_audio_source(req)
+            try:
+                source = self._stable_audio_source(req)
+            except ValueError as exc:
+                return ActionResult.reject(str(exc), "invalid_request").payload()
             if source is not None:
                 if source.state == LayerState.RECORDING:
                     return ActionResult.reject("source is recording", "busy").payload()
@@ -1451,7 +1577,11 @@ class OramRuntime:
             from oram.audio.importer import MAX_UPLOAD_BYTES
 
             nonlocal render_source, duration
-            path = Path(params.pop("init_audio_path")).expanduser()
+            raw_init = params.pop("init_audio_path")
+            try:
+                path = self._validate_init_audio_path(raw_init)
+            except PermissionError as exc:
+                raise ValueError(str(exc)) from exc
             if not path.is_file():
                 raise ValueError("audio file not found")
             with path.open("rb") as file:

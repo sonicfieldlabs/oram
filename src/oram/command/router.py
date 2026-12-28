@@ -131,6 +131,7 @@ class ActionRouter:
         self._last_generate: GenerateLayerAction | None = None
 
     MAX_BACKGROUND_JOBS = 4
+    MAX_COMMAND_LOG = 2000
     _BUSY = "busy: {n} generations or listens are already running — wait for one to finish"
 
     def _reserve_background(self) -> bool:
@@ -199,8 +200,17 @@ class ActionRouter:
             reply = self._handle_generate_from(action, source=source) if source is not None else self._dispatch(action)
             if not isinstance(reply, ActionResult):
                 reply = ActionResult(reply)
-            result = ActionResult(redact_text(str(reply)), reply.outcome, error=reply.error, changed=reply.changed,
-                                  job_id=reply.job_id, target=reply.target, source=reply.source)
+            result = ActionResult(
+                redact_text(str(reply)),
+                reply.outcome,
+                error=reply.error,
+                changed=reply.changed,
+                job_id=reply.job_id,
+                target=reply.target,
+                source=reply.source,
+                state=reply.job_state,
+                description=redact_text(reply.description),
+            )
         except Exception as exc:
             result = ActionResult.reject(redact_text(f"error: {exc}"))
 
@@ -213,6 +223,8 @@ class ActionRouter:
         )
         with self.layers.edit_lock:
             self.session.commands.append(entry)
+            if len(self.session.commands) > self.MAX_COMMAND_LOG:
+                del self.session.commands[:-self.MAX_COMMAND_LOG]
         self._on_status(str(result))
         return result
 
@@ -308,10 +320,12 @@ class ActionRouter:
     def _handle_overdub(self, action: OverdubAction) -> str:
         if self.engine.is_recording:
             return ActionResult.reject("busy: a take is already recording", "busy")
+        duration = self._duration_from_action(action.duration, action.bars)
+        if action.bars is not None and duration is None:
+            return ActionResult.reject("cannot overdub bars without bpm")
         target = self._target_for_recording(action.target)
         if action.target != "selected" and target is None:
             return ActionResult.reject(f"invalid layer target: {action.target}")
-        duration = self._duration_from_action(action.duration, None)
         self.engine.start_recording(
             target=target,
             duration_seconds=duration,
@@ -982,7 +996,7 @@ class ActionRouter:
                 from oram.engines.router import resolve_intent
 
                 engine_aliases = {
-                    "stable-audio-2": "stability-stable-audio-2",
+                    "stable-audio-2": "stability-stable-audio-25",
                     "stable-audio-2.5": "stability-stable-audio-25",
                     "stable-audio-3": "stability-stable-audio-3",
                     "sa3": "stable-audio-3-local",
@@ -1250,10 +1264,11 @@ class ActionRouter:
         return self._handle_generate(previous.model_copy())
 
     def _handle_name_session(self, action: NameSessionAction) -> str:
+        clean_name = redact_text(action.name)
         self.session.archive_epoch += 1
-        self.session.scene = action.name
-        self.session.id = action.name
-        return f"session named: {action.name}"
+        self.session.scene = clean_name
+        self.session.id = clean_name
+        return f"session named: {clean_name}"
 
     # --- analysis ---
 

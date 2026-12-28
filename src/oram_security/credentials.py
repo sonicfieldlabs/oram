@@ -8,10 +8,87 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import logging
 import os
 import platform
+import threading
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
+
+_CTYPES_LOCK = threading.Lock()
+_SECURITY_LIB: Any = None
+_SECURITY_CHECKED = False
+_CORE_FOUNDATION_LIB: Any = None
+_CORE_FOUNDATION_CHECKED = False
+
+
+def _load_security_lib():
+    global _SECURITY_LIB, _SECURITY_CHECKED
+    if _SECURITY_CHECKED:
+        return _SECURITY_LIB
+    with _CTYPES_LOCK:
+        if _SECURITY_CHECKED:
+            return _SECURITY_LIB
+        if platform.system() == "Darwin":
+            security_path = ctypes.util.find_library("Security")
+            if security_path:
+                sec = ctypes.cdll.LoadLibrary(security_path)
+                sec.SecKeychainFindGenericPassword.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_char_p,
+                    ctypes.c_uint32,
+                    ctypes.c_char_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                sec.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+                sec.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                sec.SecKeychainItemFreeContent.restype = ctypes.c_int32
+                sec.SecKeychainItemModifyAttributesAndData.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                ]
+                sec.SecKeychainItemModifyAttributesAndData.restype = ctypes.c_int32
+                sec.SecKeychainAddGenericPassword.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_char_p,
+                    ctypes.c_uint32,
+                    ctypes.c_char_p,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
+                sec.SecKeychainAddGenericPassword.restype = ctypes.c_int32
+                sec.SecKeychainItemDelete.argtypes = [ctypes.c_void_p]
+                sec.SecKeychainItemDelete.restype = ctypes.c_int32
+                _SECURITY_LIB = sec
+        _SECURITY_CHECKED = True
+        return _SECURITY_LIB
+
+
+def _load_core_foundation_lib():
+    global _CORE_FOUNDATION_LIB, _CORE_FOUNDATION_CHECKED
+    if _CORE_FOUNDATION_CHECKED:
+        return _CORE_FOUNDATION_LIB
+    with _CTYPES_LOCK:
+        if _CORE_FOUNDATION_CHECKED:
+            return _CORE_FOUNDATION_LIB
+        if platform.system() == "Darwin":
+            core_path = ctypes.util.find_library("CoreFoundation")
+            if core_path:
+                core = ctypes.cdll.LoadLibrary(core_path)
+                core.CFRelease.argtypes = [ctypes.c_void_p]
+                core.CFRelease.restype = None
+                _CORE_FOUNDATION_LIB = core
+        _CORE_FOUNDATION_CHECKED = True
+        return _CORE_FOUNDATION_LIB
 
 DEFAULT_KEYCHAIN_SERVICE = "com.sonicfieldlabs.oram"
 
@@ -81,21 +158,16 @@ class MacOSKeychainCredentialStore:
 
     @property
     def is_supported(self) -> bool:
-        return platform.system() == "Darwin" and ctypes.util.find_library("Security") is not None
+        return _load_security_lib() is not None
 
     def _security(self):
-        if not self.is_supported:
+        sec = _load_security_lib()
+        if sec is None:
             raise RuntimeError("macOS Keychain is not available on this platform")
-        security_path = ctypes.util.find_library("Security")
-        if not security_path:
-            raise RuntimeError("macOS Keychain is not available on this platform")
-        return ctypes.cdll.LoadLibrary(security_path)
+        return sec
 
     def _core_foundation(self):
-        core_path = ctypes.util.find_library("CoreFoundation")
-        if not core_path:
-            return None
-        return ctypes.cdll.LoadLibrary(core_path)
+        return _load_core_foundation_lib()
 
     def _find_item(self, provider: str, *, include_password: bool) -> tuple[int, bytes | None, ctypes.c_void_p | None]:
         sec = self._security()
@@ -104,18 +176,6 @@ class MacOSKeychainCredentialStore:
         password_len = ctypes.c_uint32()
         password_data = ctypes.c_void_p()
         item_ref = ctypes.c_void_p()
-
-        sec.SecKeychainFindGenericPassword.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_char_p,
-            ctypes.c_uint32,
-            ctypes.c_char_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        sec.SecKeychainFindGenericPassword.restype = ctypes.c_int32
 
         status = sec.SecKeychainFindGenericPassword(
             None,
@@ -130,10 +190,10 @@ class MacOSKeychainCredentialStore:
 
         password = None
         if status == 0 and include_password and password_data.value:
-            password = ctypes.string_at(password_data, password_len.value)
-            sec.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            sec.SecKeychainItemFreeContent.restype = ctypes.c_int32
-            sec.SecKeychainItemFreeContent(None, password_data)
+            try:
+                password = ctypes.string_at(password_data, password_len.value)
+            finally:
+                sec.SecKeychainItemFreeContent(None, password_data)
 
         return status, password, item_ref if item_ref.value else None
 
@@ -143,8 +203,6 @@ class MacOSKeychainCredentialStore:
         core = self._core_foundation()
         if core is None:
             return
-        core.CFRelease.argtypes = [ctypes.c_void_p]
-        core.CFRelease.restype = None
         core.CFRelease(item_ref)
 
     def set_secret(self, provider: str, value: str) -> None:
@@ -156,15 +214,8 @@ class MacOSKeychainCredentialStore:
         secret = value.encode("utf-8")
         status, _, item_ref = self._find_item(provider, include_password=False)
 
-        if status == 0 and item_ref is not None:
-            try:
-                sec.SecKeychainItemModifyAttributesAndData.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_void_p,
-                    ctypes.c_uint32,
-                    ctypes.c_void_p,
-                ]
-                sec.SecKeychainItemModifyAttributesAndData.restype = ctypes.c_int32
+        try:
+            if status == 0 and item_ref is not None:
                 update_status = sec.SecKeychainItemModifyAttributesAndData(
                     item_ref,
                     None,
@@ -173,25 +224,14 @@ class MacOSKeychainCredentialStore:
                 )
                 if update_status != 0:
                     raise RuntimeError("failed to update credential in macOS Keychain")
-            finally:
-                self._release_item(item_ref)
-            return
+                return
 
-        # errSecItemNotFound = -25300
-        if status != -25300:
-            raise RuntimeError("failed to query macOS Keychain")
+            # errSecItemNotFound = -25300
+            if status != -25300:
+                raise RuntimeError("failed to query macOS Keychain")
+        finally:
+            self._release_item(item_ref)
 
-        sec.SecKeychainAddGenericPassword.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_char_p,
-            ctypes.c_uint32,
-            ctypes.c_char_p,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        sec.SecKeychainAddGenericPassword.restype = ctypes.c_int32
         add_status = sec.SecKeychainAddGenericPassword(
             None,
             len(service),
@@ -207,22 +247,22 @@ class MacOSKeychainCredentialStore:
 
     def get_secret(self, provider: str) -> str | None:
         status, password, item_ref = self._find_item(provider, include_password=True)
-        self._release_item(item_ref)
-        if status != 0 or password is None:
-            return None
-        value = password.decode("utf-8").strip()
-        return value or None
+        try:
+            if status != 0 or password is None:
+                return None
+            value = password.decode("utf-8").strip()
+            return value or None
+        finally:
+            self._release_item(item_ref)
 
     def delete_secret(self, provider: str) -> None:
         sec = self._security()
         status, _, item_ref = self._find_item(provider, include_password=False)
-        if status == -25300:
-            return
-        if status != 0 or item_ref is None:
-            raise RuntimeError("failed to query macOS Keychain")
         try:
-            sec.SecKeychainItemDelete.argtypes = [ctypes.c_void_p]
-            sec.SecKeychainItemDelete.restype = ctypes.c_int32
+            if status == -25300:
+                return
+            if status != 0 or item_ref is None:
+                raise RuntimeError("failed to query macOS Keychain")
             delete_status = sec.SecKeychainItemDelete(item_ref)
             if delete_status != 0:
                 raise RuntimeError("failed to delete credential from macOS Keychain")
@@ -230,7 +270,11 @@ class MacOSKeychainCredentialStore:
             self._release_item(item_ref)
 
     def has_secret(self, provider: str) -> bool:
-        return self.get_secret(provider) is not None
+        status, _, item_ref = self._find_item(provider, include_password=False)
+        try:
+            return status == 0
+        finally:
+            self._release_item(item_ref)
 
     def status(self, provider: str) -> CredentialStatus:
         configured = self.has_secret(provider)
@@ -388,3 +432,43 @@ def resolve_provider_secret(provider: str, store: CredentialStore | None = None)
 
     active_store = store or default_credential_store()
     return active_store.get_secret(provider)
+
+
+def test_provider_credential(provider: str, store: CredentialStore | None = None) -> dict[str, Any]:
+    """Test whether a provider credential is configured and usable without booting the runtime."""
+
+    active_store = store or default_credential_store()
+    status = active_store.status(provider)
+    if not status.configured:
+        return {"provider": provider, "configured": False, "status": "missing"}
+    try:
+        import httpx
+
+        key = active_store.get_secret(provider)
+        normalized = provider.strip().lower()
+        if normalized == "elevenlabs":
+            resp = httpx.get(
+                "https://api.elevenlabs.io/v1/models",
+                headers={"xi-api-key": key or ""},
+                timeout=10.0,
+            )
+        elif normalized == "stability":
+            resp = httpx.get(
+                "https://api.stability.ai/v1/user/balance",
+                headers={"Authorization": f"Bearer {key or ''}"},
+                timeout=10.0,
+            )
+        else:
+            return {"provider": provider, "configured": True, "status": "not_supported"}
+        return {"provider": provider, "configured": True, "status": "ok" if resp.status_code < 400 else "failed"}
+    except Exception:
+        logger.warning("credential test failed", exc_info=True)
+        return {
+            "provider": provider,
+            "configured": True,
+            "status": "failed",
+            "message": "credential test failed",
+        }
+
+
+test_provider_credential.__test__ = False  # type: ignore[attr-defined]

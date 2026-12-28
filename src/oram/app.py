@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import Future
 
 from rich.console import Console
 from rich.live import Live
@@ -89,7 +90,7 @@ def run(config: OramConfig) -> None:
     else:
         console.print("engines: none registered (mock only)", style="oram.status")
 
-    tui = OramTUI(session, runtime.layers, engine)
+    tui = OramTUI(session, runtime.layers, engine, runtime=runtime)
 
     def on_status(msg: str):
         tui.add_log(msg)
@@ -142,16 +143,30 @@ def run(config: OramConfig) -> None:
         console.print("\noram stopped.", style="oram.title")
 
 
+def _submit_daemon(fn, *args, name: str) -> Future:
+    """Run ``fn(*args)`` on a daemon thread so process exit never blocks on slow workers."""
+    future: Future = Future()
+
+    def _run() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            future.set_result(fn(*args))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=_run, name=name, daemon=True).start()
+    return future
+
+
 class TerminalCommands:
     """One outstanding slow operation, with transport always handled inline."""
 
     def __init__(self, runtime, log, show_command=None):
         self.runtime = runtime
         self.log = log
-        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oram-command")
         self.pending = None
         self.parser = CommandParser()
-        self.speech = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oram-speech")
         self.transcription = None
         self.show_command = show_command
         self.transport_revision = 0
@@ -171,7 +186,7 @@ class TerminalCommands:
                 return "", None
             return text, self.runtime.agent.process_command(text)
 
-        self.transcription = self.speech.submit(interpret), ticket
+        self.transcription = _submit_daemon(interpret, name="oram-speech"), ticket
 
     def typed(self, text):
         if text.lower() == "jobs":
@@ -204,7 +219,7 @@ class TerminalCommands:
             self.log("busy: another command is pending")
             return
         ticket = self.ticket()
-        self.pending = self.worker.submit(operation, text), ticket, text
+        self.pending = _submit_daemon(operation, text, name="oram-command"), ticket, text
 
     def poll(self):
         if self.transcription and self.transcription[0].done():
@@ -231,8 +246,10 @@ class TerminalCommands:
 
     def close(self):
         self.transport_revision += 1
-        self.worker.shutdown(wait=False, cancel_futures=True)
-        self.speech.shutdown(wait=False, cancel_futures=True)
+        if self.pending:
+            self.pending[0].cancel()
+        if self.transcription:
+            self.transcription[0].cancel()
 
 
 def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
@@ -247,6 +264,7 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
+    poll_timeout = 1.0 / max(1, int(getattr(config, "tui_fps", 15) or 15))
 
     try:
         tty.setcbreak(fd)
@@ -258,7 +276,7 @@ def _input_loop(live, tui, runtime: OramRuntime, ptt, stt, config):
             live.update(tui.render())
 
             # check for key input (non-blocking)
-            if select.select([sys.stdin], [], [], 0.05)[0]:
+            if select.select([sys.stdin], [], [], poll_timeout)[0]:
                 key = sys.stdin.read(1)
 
                 if key == " ":

@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import tempfile
+import threading
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,17 +71,38 @@ def _recover_previous(folder: Path) -> Path:
     return previous
 
 
+_UNREADABLE_PREVIOUS_LOCK = threading.Lock()
+_UNREADABLE_PREVIOUS: dict[tuple[str, str], tuple[int, int]] = {}
+_UNREADABLE_PREVIOUS_MAX = 512
+
+
+def _previous_mtime_sig(previous: Path) -> tuple[int, int]:
+    dir_mtime = previous.stat().st_mtime_ns
+    manifest = previous / "session.json"
+    try:
+        manifest_mtime = manifest.stat().st_mtime_ns
+    except OSError:
+        manifest_mtime = -1
+    return (dir_mtime, manifest_mtime)
+
+
 def _recover_interrupted(session_dir: Path, name: str | None = None) -> None:
     """Recover a complete archive stranded between the two publication renames."""
     candidates = [session_dir / f".{name}.previous"] if name else session_dir.glob(".*.previous")
+    dir_key = str(session_dir.resolve())
     for previous in candidates:
         target = previous.name.removeprefix(".").removesuffix(".previous")
         if not target or target.startswith(".") or target != safe_segment(target, fallback=""):
             continue
         folder = session_dir / target
+        cache_key = (dir_key, previous.name)
         try:
             if folder.exists() or not previous.is_dir():
                 continue
+            sig = _previous_mtime_sig(previous)
+            with _UNREADABLE_PREVIOUS_LOCK:
+                if _UNREADABLE_PREVIOUS.get(cache_key) == sig:
+                    continue
             with FileLock(str(session_dir / ".oram-save.lock")):
                 if folder.exists() or folder.is_symlink() or not previous.is_dir():
                     continue
@@ -89,7 +111,22 @@ def _recover_interrupted(session_dir: Path, name: str | None = None) -> None:
                 meta = read_archive(previous, None, 2)[1]
                 if meta["session"] == target:
                     previous.rename(folder)
+                    with _UNREADABLE_PREVIOUS_LOCK:
+                        _UNREADABLE_PREVIOUS.pop(cache_key, None)
+                else:
+                    with _UNREADABLE_PREVIOUS_LOCK:
+                        if len(_UNREADABLE_PREVIOUS) >= _UNREADABLE_PREVIOUS_MAX:
+                            _UNREADABLE_PREVIOUS.clear()
+                        _UNREADABLE_PREVIOUS[cache_key] = sig
         except (OSError, TypeError, ValueError, RuntimeError, OverflowError):
+            try:
+                sig = _previous_mtime_sig(previous)
+                with _UNREADABLE_PREVIOUS_LOCK:
+                    if len(_UNREADABLE_PREVIOUS) >= _UNREADABLE_PREVIOUS_MAX:
+                        _UNREADABLE_PREVIOUS.clear()
+                    _UNREADABLE_PREVIOUS[cache_key] = sig
+            except OSError:
+                pass
             continue
 
 

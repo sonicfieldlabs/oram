@@ -127,7 +127,7 @@ def _settings(layer: Layer, meta: dict, rate: int, frames: int) -> None:
     loop.fade_in_samples = convert(loop.fade_in_samples)
     loop.fade_out_samples = convert(loop.fade_out_samples)
     LayerManager._clamp_loop_fades(layer)
-    for pair in meta.get("inpaint_regions", []):
+    for pair in (meta.get("inpaint_regions") or []):
         if not isinstance(pair, list) or len(pair) != 2:
             raise ValueError("invalid inpaint region")
         layer.inpaint_regions.append(region(*pair, sentinel=False))
