@@ -700,3 +700,383 @@ def test_path_redaction_and_fail_closed_validation():
         render_to_derivation_layer(dirty_layer, parent_ids=[], created_at=T1)
     with pytest.raises(ValueError, match="timestamp|created_at"):
         layer_to_encounter_layer(dirty_layer, created_at="not-a-date")
+
+
+def test_prompt_credential_command_and_onset_grid_safety_gate():
+    prompt_text = "whispered copper wire resonance over wet slate"
+    gen_layer = Layer(
+        id="layer-001",
+        name=f"take password=hunter2 {prompt_text}",
+        slot=0,
+        source_type=SourceType.GENERATED,
+        is_generated=True,
+        generation_prompt=prompt_text,
+        buffer=_sine_stereo(freq_hz=220.0, duration_s=0.25),
+        duration_seconds=0.25,
+        state=LayerState.ACTIVE,
+    )
+    session = OramSession(
+        id="oram_sec",
+        scene="studio password=supersecret bare_password= passwd=abc ghp_1234567890abcdefghijkl https://alice:pass123@example.org/x",
+        created_at=T0,
+        sample_rate=44100,
+    )
+    session.layers[0] = gen_layer
+
+    # Repeated prompt prose in derivation note + credential markers must be scrubbed
+    enc = layer_to_encounter_layer(
+        gen_layer,
+        session=session,
+        created_at=T0,
+        subject=f"Encounter repeating {prompt_text} and authorization: Bearer abcdef123456",
+    )
+    _assert_valid_layer(enc)
+    gid = sha256_jcs(enc)
+
+    deriv = render_to_derivation_layer(
+        gen_layer,
+        parent_ids=[gid],
+        created_at=T1,
+        note=(
+            "Rendered from   whispered   COPPER wire resonance over wet slate "
+            "with password=topsecret and -----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"
+        ),
+    )
+    _assert_valid_layer(deriv)
+    assert deriv["prompt_sha256"] == prompt_sha256(prompt_text)
+
+    combined_text = json.dumps({"enc": enc, "deriv": deriv})
+    for forbidden in (
+        "whispered",
+        "copper wire resonance",
+        "password=",
+        "hunter2",
+        "supersecret",
+        "topsecret",
+        "passwd=abc",
+        "ghp_1234567890",
+        "alice:pass123",
+        "abcdef123456",
+        "BEGIN PRIVATE KEY",
+    ):
+        assert forbidden.lower() not in combined_text.lower()
+
+    # Private command text stuffed into action fields must not survive into moves[]
+    move = command_to_collection_move(
+        {
+            "time": "2026-12-28T19:05:00Z",
+            "raw": "private spoken text",
+            "action": {
+                "action": "custom private verb password=123",
+                "target": "my private target phrase",
+                "effect": "secret custom effect",
+                "route": "private route text",
+                "engine": "private engine prompt",
+                "provider": "private provider note",
+                "mode": "private mode text",
+                "prompt": prompt_text,
+            },
+            "status": "private custom status string",
+        },
+        genesis_id=gid,
+        move_id="move-0001",
+    )
+    move_text = json.dumps(move)
+    assert move["role"] == "decision"
+    assert move["decision_outcome"] == "recorded"
+    assert move["summary"].startswith("action=unknown")
+    for leaked in (
+        "private",
+        "secret",
+        "password=123",
+        "whispered",
+        "copper wire",
+    ):
+        assert leaked not in move_text.lower()
+
+    # onset_grid rejects filesystem paths and arbitrary prose, accepts rhythmic tokens and timestamps
+    with pytest.raises(ValueError, match="onset_grid"):
+        analysis_to_observation_layer(
+            gen_layer,
+            parent_ids=[gid],
+            created_at=T1,
+            musical_features={"onset_grid": "/Users/alice/private/take.wav"},
+        )
+    with pytest.raises(ValueError, match="onset_grid"):
+        analysis_to_observation_layer(
+            gen_layer,
+            parent_ids=[gid],
+            created_at=T1,
+            musical_features={"onset_grid": "arbitrary prose"},
+        )
+    with pytest.raises(ValueError, match="onset_grid"):
+        analysis_to_observation_layer(
+            gen_layer,
+            parent_ids=[gid],
+            created_at=T1,
+            musical_features={"onset_grid": [-0.5, 1.0]},
+        )
+
+    obs_grid = analysis_to_observation_layer(
+        gen_layer,
+        parent_ids=[gid],
+        created_at=T1,
+        musical_features={"onset_grid": "x..x..x."},
+    )
+    _assert_valid_layer(obs_grid)
+    mf_events = {
+        ev["label"]: ev
+        for t in obs_grid["tiers"]
+        if t["name"] == "oram.musical_features"
+        for ev in t["events"]
+    }
+    assert mf_events["onset_grid"]["value"] == "x..x..x."
+    assert mf_events["onset_grid"]["unit"] == "grid_8"
+
+    obs_stamps = analysis_to_observation_layer(
+        gen_layer,
+        parent_ids=[gid],
+        created_at=T1,
+        musical_features={"onset_grid": [0.0, 0.25, 0.5]},
+    )
+    _assert_valid_layer(obs_stamps)
+    mf_stamp_events = {
+        ev["label"]: ev
+        for t in obs_stamps["tiers"]
+        if t["name"] == "oram.musical_features"
+        for ev in t["events"]
+    }
+    assert mf_stamp_events["onset_grid"]["value"] == [0, 0.25, 0.5]
+    assert mf_stamp_events["onset_grid"]["unit"] == "s"
+
+
+def test_failed_and_rejected_overdub_commands_do_not_create_derivations():
+    session = OramSession(id="oram_overdub_guard", scene="guard", created_at=T0, sample_rate=44100)
+    manager = LayerManager(sample_rate=44100, channels=2)
+    manager.assign_recording(manager.layers[0], _sine_stereo(freq_hz=220.0, duration_s=0.25))
+    manager.assign_recording(manager.layers[1], _sine_stereo(freq_hz=330.0, duration_s=0.25))
+    session.layers = manager.layers
+
+    # Slot 1 receives only error/rejected/cancelled/ok=False overdub attempts; Slot 2 gets one succeeded overdub
+    commands = [
+        CommandLogEntry(timestamp=T0, raw_text="overdub 1", action_json={"action": "overdub", "target": 1}, status="error"),
+        CommandLogEntry(timestamp=T1, raw_text="overdub 1", action_json={"action": "overdub", "target": 1}, status="rejected"),
+        {"time": "2026-12-28T19:00:15Z", "action": {"action": "record", "target": 1, "overdub": True}, "status": "ok", "ok": False},
+        {"time": "2026-12-28T19:00:18Z", "action": {"action": "overdub", "target": 1}, "outcome": "cancelled"},
+        CommandLogEntry(timestamp=T2, raw_text="overdub 2", action_json={"action": "overdub", "target": 2}, status="ok"),
+    ]
+    exported = session_to_auditum(session, created_at=T3, commands=commands)
+    _assert_valid_collection(exported["collection"])
+
+    enc_by_slot = {e["slot"]: e for e in exported["encounters"]}
+    s1_kinds = [enc_by_slot[1]["layers"][lid]["kind"] for lid in enc_by_slot[1]["layer_order"]]
+    s2_kinds = [enc_by_slot[2]["layers"][lid]["kind"] for lid in enc_by_slot[2]["layer_order"]]
+
+    assert s1_kinds == ["encounter", "observation"]
+    assert s2_kinds == ["encounter", "derivation", "observation"]
+    assert enc_by_slot[2]["layers"][enc_by_slot[2]["layer_order"][1]]["operation"] == "overdub"
+
+    # Failed attempts remain honestly represented in moves[] with failure outcomes and no derivation layer_id
+    moves = exported["collection"]["moves"]
+    assert [m["decision_outcome"] for m in moves] == ["failed", "rejected", "failed", "cancelled", "accepted"]
+    for failed_move in moves[:4]:
+        assert failed_move["genesis_id"] == enc_by_slot[1]["genesis_id"]
+        assert "layer_id" not in failed_move
+    assert moves[4]["layer_id"] == enc_by_slot[2]["layer_order"][1]
+
+
+def test_conflicting_duplicate_genesis_id_in_missing_members_fails_closed():
+    session = OramSession(id="oram_conflict", scene="conflict", created_at=T0, sample_rate=44100)
+    manager = LayerManager(sample_rate=44100, channels=2)
+    manager.assign_recording(manager.layers[0], _sine_stereo(freq_hz=220.0, duration_s=0.25))
+    session.layers = manager.layers
+
+    baseline = session_to_auditum(session, created_at=T1)
+    present_gid = baseline["encounters"][0]["genesis_id"]
+    other_gid = "sha256:" + "8" * 64
+
+    # Present member also declared withheld/forgotten/unavailable must fail closed
+    for status in ("withheld", "forgotten", "unavailable"):
+        with pytest.raises(ValueError, match="conflicting declaration"):
+            session_to_auditum(
+                session,
+                created_at=T1,
+                missing_members=[
+                    {
+                        "genesis_id": present_gid,
+                        "status": status,
+                        "absence_reason": f"Conflicting {status} declaration.",
+                    }
+                ],
+            )
+
+    # Conflicting status between two missing_members entries for the same genesis_id fails closed
+    with pytest.raises(ValueError, match="conflicting declaration"):
+        session_to_auditum(
+            session,
+            created_at=T1,
+            missing_members=[
+                {"genesis_id": other_gid, "status": "withheld", "absence_reason": "Policy hold."},
+                {"genesis_id": other_gid, "status": "forgotten", "absence_reason": "Policy hold."},
+            ],
+        )
+
+    # Conflicting absence_reason for the same genesis_id fails closed
+    with pytest.raises(ValueError, match="conflicting declaration"):
+        session_to_auditum(
+            session,
+            created_at=T1,
+            missing_members=[
+                {"genesis_id": other_gid, "status": "withheld", "absence_reason": "Reason A."},
+                {"genesis_id": other_gid, "status": "withheld", "absence_reason": "Reason B."},
+            ],
+        )
+
+    # Identical absent duplicate deduplicates cleanly
+    deduped = session_to_auditum(
+        session,
+        created_at=T1,
+        missing_members=[
+            {"genesis_id": other_gid, "status": "withheld", "absence_reason": "Policy hold."},
+            {"genesis_id": other_gid, "status": "withheld", "absence_reason": "Policy hold."},
+        ],
+    )
+    _assert_valid_collection(deduped["collection"])
+    assert len([m for m in deduped["collection"]["members"] if m["genesis_id"] == other_gid]) == 1
+
+
+def test_metadata_only_saved_layer_does_not_fabricate_verified_rendition_or_known_playback():
+    stem_sha = "b" * 64
+    minimal_saved_layer = {
+        "id": 1,
+        "layer_id": "layer-001",
+        "frames": 44100,
+        "sha256": stem_sha,
+    }
+    minimal_session = {
+        "schema_version": "3.0",
+        "session": "oram_meta_only",
+        "scene": "metadata-only",
+        "date": "2026-12-28T19:00:00Z",
+        "sample_rate": 44100,
+        "layers": [minimal_saved_layer],
+    }
+
+    exported = session_to_auditum(minimal_session, created_at=T1)
+    _assert_valid_collection(exported["collection"])
+    enc_pkg = exported["encounters"][0]
+    enc = enc_pkg["layers"][enc_pkg["layer_order"][0]]
+    obs = enc_pkg["layers"][enc_pkg["layer_order"][1]]
+    _assert_valid_layer(enc)
+    _assert_valid_layer(obs)
+
+    # Stem digest stays strictly in ext provenance; no fabricated waveform input_rendition or binding_basis="verified"
+    assert enc["ext"][ORAM_AUDITUM_PROFILE_ID]["stem_sha256"] == stem_sha
+    assert obs["ext"][ORAM_AUDITUM_PROFILE_ID]["stem_sha256"] == stem_sha
+    assert obs["ext"][ORAM_AUDITUM_PROFILE_ID]["audio_processed"] is False
+    assert "input_rendition" not in obs
+    assert obs["target_kind"] == "representation"
+    assert obs["apparatus"]["runtime_backend"] == "metadata-telemetry"
+
+    # Missing playback/looper fields MUST NOT be emitted as value_status="known"
+    loop_tier = next(t for t in obs["tiers"] if t["name"] == "oram.loop_telemetry")
+    by_label = {ev["label"]: ev for ev in loop_tier["events"]}
+    for missing_label in (
+        "layer_mode",
+        "loop_enabled",
+        "loop_start_offset",
+        "loop_end_offset",
+        "loop_span_frames",
+        "speed",
+        "reverse",
+        "pitch_semitones",
+        "volume",
+        "pan",
+        "inpaint_region_count",
+    ):
+        ev = by_label[missing_label]
+        assert ev["value_status"] == "unavailable", f"{missing_label} fabricated as {ev}"
+        assert ev["basis"] == "undetermined"
+        assert "value" not in ev
+        assert "unit" not in ev
+        assert ev["absence_reason"]
+
+
+def test_moves_sorted_chronologically_by_utc_nanoseconds():
+    session = OramSession(id="oram_ts_sort", scene="timing", created_at=T0, sample_rate=44100)
+    manager = LayerManager(sample_rate=44100, channels=2)
+    manager.assign_recording(manager.layers[0], _sine_stereo(freq_hz=220.0, duration_s=0.25))
+    session.layers = manager.layers
+
+    # Deliberately out of chronological order; lexical sort would misplace .5Z before Z
+    commands = [
+        {"time": "2026-12-28T19:00:00.5Z", "action": {"action": "listen", "target": 1}, "status": "ok"},
+        {"time": "2026-12-28T19:00:00.500000001Z", "action": {"action": "save_session"}, "status": "ok"},
+        {"time": "2026-12-28T19:00:00Z", "action": {"action": "record", "target": 1}, "status": "ok"},
+        {"time": "2026-12-28T19:00:00.05Z", "action": {"action": "mute_layer", "target": 1}, "status": "ok"},
+        {"time": "2026-12-28T19:00:00Z", "action": {"action": "solo_layer", "target": 1}, "status": "ok"},
+    ]
+    exported = session_to_auditum(session, created_at=T1, commands=commands)
+    _assert_valid_collection(exported["collection"])
+
+    moves = exported["collection"]["moves"]
+    assert [m["timestamp"] for m in moves] == [
+        "2026-12-28T19:00:00Z",
+        "2026-12-28T19:00:00Z",
+        "2026-12-28T19:00:00.05Z",
+        "2026-12-28T19:00:00.5Z",
+        "2026-12-28T19:00:00.500000001Z",
+    ]
+    # Equal timestamps preserve original input order (record before solo_layer)
+    assert "action=record" in moves[0]["summary"]
+    assert "action=solo_layer" in moves[1]["summary"]
+    assert "action=mute_layer" in moves[2]["summary"]
+    assert "action=listen" in moves[3]["summary"]
+    assert "action=save_session" in moves[4]["summary"]
+
+
+def test_standalone_enforces_schema_byte_length_and_string_bounds():
+    layer_dict = {
+        "id": 1,
+        "layer_id": "layer-001",
+        "layer_mode": "looper",
+        "source_type": "recorded",
+        "frames": 1000,
+    }
+    with patch.dict(
+        sys.modules,
+        {"auditum": None, "auditum.schema": None, "auditum.errors": None, "auditum.manifest": None},
+    ):
+        # media_byte_length above IEEE-754 safe integer maximum (9007199254740991) fails closed
+        with pytest.raises(ValueError, match="media_byte_length"):
+            layer_to_encounter_layer(
+                layer_dict,
+                created_at=T0,
+                media_ref="m0",
+                media_sha256="c" * 64,
+                media_byte_length=9007199254740992,
+                media_mime_type="audio/wav",
+            )
+        with pytest.raises(ValueError, match="media_byte_length"):
+            layer_to_encounter_layer(
+                layer_dict,
+                created_at=T0,
+                media_ref="m0",
+                media_sha256="c" * 64,
+                media_byte_length=-1,
+                media_mime_type="audio/wav",
+            )
+
+        # Oversized capture notes are bounded to <= 2048 chars even without auditum installed
+        enc = layer_to_encounter_layer(
+            layer_dict,
+            created_at=T0,
+            capture_notes="x" * 3500,
+            media_ref="m0",
+            media_sha256="c" * 64,
+            media_byte_length=9007199254740991,
+            media_mime_type="audio/wav",
+        )
+    assert len(enc["capture_apparatus"]["notes"]) <= 2048
+    assert enc["media_bindings"][0]["byte_length"] == 9007199254740991
+    _assert_valid_layer(enc)
