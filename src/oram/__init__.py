@@ -22,3 +22,30 @@ try:
     __version__ = version("oram")
 except PackageNotFoundError:
     __version__ = _source_tree_version()
+
+from oram.auditum_bridge import (  # noqa: E402
+    AUDITUM_COLLECTION_SCHEMA,
+    AUDITUM_LAYER_SCHEMA,
+    ORAM_AUDITUM_PROFILE_ID,
+    analysis_to_observation_layer,
+    command_to_collection_move,
+    export_encounter_bundle,
+    layer_to_encounter_layer,
+    prompt_sha256,
+    render_to_derivation_layer,
+    session_to_auditum,
+)
+
+__all__ = [
+    "__version__",
+    "AUDITUM_COLLECTION_SCHEMA",
+    "AUDITUM_LAYER_SCHEMA",
+    "ORAM_AUDITUM_PROFILE_ID",
+    "analysis_to_observation_layer",
+    "command_to_collection_move",
+    "export_encounter_bundle",
+    "layer_to_encounter_layer",
+    "prompt_sha256",
+    "render_to_derivation_layer",
+    "session_to_auditum",
+]
