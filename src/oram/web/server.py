@@ -57,7 +57,9 @@ _NOT_READY = {"status": "error", "error": "not initialized", "message": "not ini
 def _respond(payload: dict[str, Any], *, error_status: int = 400):
     """Map a runtime result to an HTTP response."""
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else error_status)
+        error = payload.get("error")
+        status_code = 409 if error in {"busy", "conflict"} else 403 if error == "forbidden" else error_status
+        return JSONResponse(payload, status_code=status_code)
     return payload
 
 
