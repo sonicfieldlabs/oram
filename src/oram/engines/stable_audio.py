@@ -1155,12 +1155,19 @@ def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict
         raise
 
 
+def _mlx_input_subtype() -> str:
+    raw = os.environ.get("ORAM_MLX_INPUT_SUBTYPE", "").strip().upper()
+    return raw if raw in {"FLOAT", "PCM_24", "PCM_16"} else "PCM_16"
+
+
 def _payload_input_audio_path(payload: dict[str, Any], temporary_paths: list[Path], provider: str) -> str:
     import soundfile as sf
 
-    # The pinned MLX reader only accepts 44.1 kHz PCM16 WAV. Python can
-    # retain float samples throughout the edit, including quiet details.
-    subtype = "FLOAT" if provider == "stable_audio_python" else "PCM_16"
+    # The pinned legacy MLX CLI reader only accepts 44.1 kHz PCM16 WAV, while
+    # the resident MLX worker accepts FLOAT / PCM_24 / PCM_16 via soundfile.
+    # Default to PCM_16 for MLX contract compatibility (opt-in FLOAT/PCM_24 via
+    # ORAM_MLX_INPUT_SUBTYPE); Python always retains FLOAT.
+    subtype = "FLOAT" if provider == "stable_audio_python" else _mlx_input_subtype()
     if payload.get("_source_audio") is not None:
         return str(_write_local_input(
             payload["_source_audio"], payload["source_sample_rate"], subtype, temporary_paths,

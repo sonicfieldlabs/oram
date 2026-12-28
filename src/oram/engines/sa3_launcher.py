@@ -98,11 +98,14 @@ def user_repo_dir() -> Path:
 def sa3_repo_dir() -> Path:
     """The Stable Audio 3 checkout to run.
 
-    ``GERMINATOR_MLX_REPO_DIR`` wins; then a checkout vendored into the source
-    tree (development); then the per-user install the app can reach (the app
-    bundle is read-only and ships without model code).
+    ``GERMINATOR_MLX_DIR`` / ``GERMINATOR_MLX_REPO_DIR`` win; then a checkout
+    vendored into the source tree (development); then the per-user install the
+    app can reach (the app bundle is read-only and ships without model code).
     """
-    override = os.environ.get("GERMINATOR_MLX_REPO_DIR", "").strip()
+    override = (
+        os.environ.get("GERMINATOR_MLX_REPO_DIR", "").strip()
+        or os.environ.get("GERMINATOR_MLX_DIR", "").strip()
+    )
     if override:
         return Path(override).expanduser()
     embedded = embedded_repo_dir()
@@ -131,23 +134,28 @@ def embedded_runtime_available() -> bool:
     root = sa3_repo_dir()
     if root.is_symlink() and not root.exists():
         return False
-    directory = root if root.name == "mlx" else root / "optimized" / "mlx"
+    directory = (
+        root
+        if (root.name == "mlx" or (root / "sa3").exists() or (root / "scripts" / "sa3_mlx.py").exists())
+        else root / "optimized" / "mlx"
+    )
     sa3_bin = directory / "sa3"
     venv_python = directory / ".venv" / "bin" / "python"
     if not (_valid_regular_file(sa3_bin) and os.access(sa3_bin, os.X_OK)):
         return False
     if not _valid_regular_file(venv_python):
         return False
-    weights_dir = directory / "weights"
-    if weights_dir.is_symlink() and not weights_dir.exists():
-        return False
-    if weights_dir.is_dir():
-        weight_entries = [
-            entry for entry in weights_dir.rglob("*")
-            if entry.suffix.lower() in _WEIGHT_EXTENSIONS
-        ]
-        if weight_entries and not any(_valid_regular_file(entry) for entry in weight_entries):
+    for rel_weights in ("weights", "models/mlx"):
+        weights_dir = directory / rel_weights
+        if weights_dir.is_symlink() and not weights_dir.exists():
             return False
+        if weights_dir.is_dir():
+            weight_entries = [
+                entry for entry in weights_dir.rglob("*")
+                if entry.suffix.lower() in _WEIGHT_EXTENSIONS
+            ]
+            if weight_entries and not any(_valid_regular_file(entry) for entry in weight_entries):
+                return False
     return True
 
 
@@ -249,7 +257,13 @@ def _start_server(decoder: str) -> str:
             "Built-in Stable Audio 3 server launched (provider=%s) at http://127.0.0.1:%d",
             provider, port,
         )
-        return f"http://127.0.0.1:{port}"
+        base_url = f"http://127.0.0.1:{port}"
+        if (
+            provider == "stable_audio_mlx"
+            and os.environ.get("ORAM_MLX_PREWARM", "").strip().lower() in {"1", "true", "yes", "on"}
+        ):
+            prewarm_sa3_model(base_url, model=default_model, provider=provider, background=True)
+        return base_url
     except Exception as exc:
         if stderr_file is not None:
             try:
@@ -263,6 +277,39 @@ def _start_server(decoder: str) -> str:
                 pass
         log.error("Failed to start local Stable Audio 3 server: %s", exc)
         return ""
+
+
+def prewarm_sa3_model(
+    base_url: str,
+    *,
+    model: str = "medium-mlx",
+    provider: str = "stable_audio_mlx",
+    background: bool = True,
+    timeout: float = 120.0,
+) -> bool:
+    """Trigger `/models/load` against a running local SA3 server to warm resident MLX weights."""
+    if not base_url:
+        return False
+
+    def _do_prewarm() -> bool:
+        try:
+            import httpx
+
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(
+                    f"{base_url.rstrip('/')}/models/load",
+                    json={"provider": provider, "model": model, "device": "auto"},
+                )
+                return 200 <= resp.status_code < 300
+        except Exception as exc:
+            log.debug("SA3 prewarm skipped/failed (%s): %s", model, exc)
+            return False
+
+    if background:
+        t = threading.Thread(target=_do_prewarm, name="oram-sa3-prewarm", daemon=True)
+        t.start()
+        return True
+    return _do_prewarm()
 
 
 def stop_sa3_server() -> None:
