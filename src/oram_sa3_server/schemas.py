@@ -203,6 +203,7 @@ class BaseGenerationRequest(BaseModel):
     latent_file: str | None = None
     latent_fingerprint: str | None = None
     chunked_decode: bool = True
+    ephemeral: bool = False
     lineage: dict[str, Any] = Field(default_factory=dict)
     job_id: str | None = Field(default=None, exclude=True)
 
@@ -299,7 +300,7 @@ class HealthResponse(BaseModel):
 
 class GenerationResult(BaseModel):
     job_id: str
-    status: Literal["queued", "running", "done", "error"]
+    status: Literal["queued", "running", "done", "error", "cancelled"]
     audio_files: list[str] = Field(default_factory=list)
     metadata_files: list[str] = Field(default_factory=list)
     seed: int | None = None
@@ -309,6 +310,7 @@ class GenerationResult(BaseModel):
     provider: str | None = None
     model: str | None = None
     mode: str | None = None
+    ephemeral: bool = False
 
 
 class TimeClock(BaseModel):
@@ -435,6 +437,7 @@ class JobStatus(BaseModel):
     metadata_files: list[str] = Field(default_factory=list)
     error: str | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
+    ephemeral: bool = False
     created_at: str
     updated_at: str
 

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import RLock
-from typing import Any
+from threading import Condition, Event, RLock
+from typing import Any, Callable
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -55,8 +57,146 @@ class StorageManager:
         self.scratch_dir = settings.scratch_dir
         self.jobs: dict[str, dict[str, Any]] = {}
         self._lock = RLock()
+        self._job_cond = Condition(self._lock)
+        self._job_versions: dict[str, int] = {}
+        self._job_async_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+        self._cancel_events: dict[str, Event] = {}
+        self._cancel_hooks: dict[str, list[Callable[[], None]]] = {}
         self.library_version = 0
         self.ensure_dirs()
+
+    def _notify_job_locked(self, job_id: str) -> None:
+        self._job_versions[job_id] = self._job_versions.get(job_id, 0) + 1
+        self._job_cond.notify_all()
+        waiters = self._job_async_waiters.get(job_id)
+        if waiters:
+            for loop, event in list(waiters):
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass
+
+    def job_version(self, job_id: str) -> int:
+        with self._lock:
+            return self._job_versions.get(job_id, 0)
+
+    def get_job_with_version(self, job_id: str) -> tuple[JobStatus | None, int]:
+        with self._lock:
+            version = self._job_versions.get(job_id, 0)
+            job = dict(self.jobs[job_id]) if job_id in self.jobs else None
+        return (JobStatus(**job) if job else None), version
+
+    def wait_for_job_change(self, job_id: str, last_version: int, timeout: float = 1.0) -> int:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._job_cond:
+            while self._job_versions.get(job_id, 0) == last_version:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._job_cond.wait(timeout=remaining)
+            return self._job_versions.get(job_id, 0)
+
+    async def await_job_change(self, job_id: str, last_version: int, timeout: float = 1.0) -> int:
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        entry = (loop, event)
+        with self._lock:
+            current = self._job_versions.get(job_id, 0)
+            if current != last_version:
+                return current
+            self._job_async_waiters.setdefault(job_id, set()).add(entry)
+        try:
+            try:
+                await asyncio.wait_for(event.wait(), timeout=max(0.0, timeout))
+            except asyncio.TimeoutError:
+                pass
+            with self._lock:
+                return self._job_versions.get(job_id, 0)
+        finally:
+            with self._lock:
+                waiters = self._job_async_waiters.get(job_id)
+                if waiters is not None:
+                    waiters.discard(entry)
+                    if not waiters:
+                        self._job_async_waiters.pop(job_id, None)
+
+    def create_cancel_event(self, job_id: str) -> Event:
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            if event is None:
+                event = Event()
+                self._cancel_events[job_id] = event
+            self._cancel_hooks.setdefault(job_id, [])
+            return event
+
+    def cancel_event(self, job_id: str | None) -> Event | None:
+        if not job_id:
+            return None
+        with self._lock:
+            return self._cancel_events.get(job_id)
+
+    def is_job_cancelled(self, job_id: str | None) -> bool:
+        if not job_id:
+            return False
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+            if event is not None and event.is_set():
+                return True
+            job = self.jobs.get(job_id)
+            return bool(job and job.get("status") == "cancelled")
+
+    def register_cancel_hook(
+        self,
+        job_id: str | None,
+        callback: Callable[[], None],
+    ) -> Callable[[], None]:
+        if not job_id:
+            return lambda: None
+        already_cancelled = False
+        with self._lock:
+            event = self._cancel_events.setdefault(job_id, Event())
+            job = self.jobs.get(job_id)
+            already_cancelled = event.is_set() or bool(job and job.get("status") == "cancelled")
+            if not already_cancelled:
+                self._cancel_hooks.setdefault(job_id, []).append(callback)
+        if already_cancelled:
+            try:
+                callback()
+            except Exception:
+                pass
+            return lambda: None
+        return lambda: self.unregister_cancel_hook(job_id, callback)
+
+    def unregister_cancel_hook(self, job_id: str | None, callback: Callable[[], None]) -> None:
+        if not job_id:
+            return
+        with self._lock:
+            hooks = self._cancel_hooks.get(job_id)
+            if hooks:
+                try:
+                    hooks.remove(callback)
+                except ValueError:
+                    pass
+
+    def trigger_job_cancel(self, job_id: str) -> None:
+        with self._lock:
+            event = self._cancel_events.setdefault(job_id, Event())
+            event.set()
+            hooks = list(self._cancel_hooks.get(job_id, ()))
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:
+                pass
+
+    def clear_job_cancel(self, job_id: str) -> None:
+        with self._lock:
+            self._cancel_hooks.pop(job_id, None)
+            # Keep the event if it was set so late-finishing workers still see cancellation;
+            # drop unset events to avoid unbounded dict growth.
+            event = self._cancel_events.get(job_id)
+            if event is not None and not event.is_set():
+                self._cancel_events.pop(job_id, None)
 
     def _evict_old_jobs(self) -> None:
         # dict preserves insertion order; drop the oldest TERMINAL jobs past the
@@ -71,6 +211,9 @@ class StorageManager:
                     return
                 if job.get("status") in terminal:
                     self.jobs.pop(job_id, None)
+                    self._job_versions.pop(job_id, None)
+                    self._cancel_events.pop(job_id, None)
+                    self._cancel_hooks.pop(job_id, None)
 
     def ensure_dirs(self) -> None:
         self.audio_dir.mkdir(parents=True, exist_ok=True)
@@ -103,10 +246,12 @@ class StorageManager:
                 "metadata_files": [],
                 "error": None,
                 "metrics": {},
+                "ephemeral": bool(request_data.get("ephemeral", False)),
                 "created_at": timestamp,
                 "updated_at": timestamp,
             }
             self._evict_old_jobs()
+            self._notify_job_locked(job_id)
         return job_id
 
     def update_job(
@@ -124,6 +269,9 @@ class StorageManager:
             if not job:
                 return
             if status is not None:
+                # Never overwrite a cancelled job with a non-cancelled state.
+                if job.get("status") == "cancelled" and status != "cancelled":
+                    return
                 job["status"] = status
             if error is not None:
                 job["error"] = error
@@ -135,6 +283,7 @@ class StorageManager:
                 current_metrics = job.get("metrics") if isinstance(job.get("metrics"), dict) else {}
                 job["metrics"] = {**current_metrics, **metrics}
             job["updated_at"] = utc_now_iso()
+            self._notify_job_locked(job_id)
 
     def relative_path(self, path: str | Path) -> str:
         path = Path(path).resolve()
@@ -638,27 +787,31 @@ class StorageManager:
         provider: str | None = None,
         model: str | None = None,
     ) -> GenerationResult:
-        metadata_path = self.reserve_paths(request=request, mode=mode, job_id=job_id)[0][1]
         request_data = request.model_dump(exclude={"job_id"})
         provider = provider or request_data.get("provider", "unknown")
         model = model or request_data.get("model", "unknown")
-        self.write_metadata(
-            metadata_path=metadata_path,
-            request=request,
-            mode=mode,
-            provider=provider,
-            model=model,
-            seed=request_data.get("seed"),
-            output_audio_path=None,
-            sample_rate=None,
-            status="error",
-            error=error,
-        )
+        ephemeral = bool(request_data.get("ephemeral", False))
+        metadata_files: list[str] = []
+        if not ephemeral:
+            metadata_path = self.reserve_paths(request=request, mode=mode, job_id=job_id)[0][1]
+            self.write_metadata(
+                metadata_path=metadata_path,
+                request=request,
+                mode=mode,
+                provider=provider,
+                model=model,
+                seed=request_data.get("seed"),
+                output_audio_path=None,
+                sample_rate=None,
+                status="error",
+                error=error,
+            )
+            metadata_files = [self.relative_path(metadata_path)]
         result = GenerationResult(
             job_id=job_id,
             status="error",
             audio_files=[],
-            metadata_files=[self.relative_path(metadata_path)],
+            metadata_files=metadata_files,
             seed=request_data.get("seed"),
             duration=request_data.get("duration"),
             sample_rate=None,
@@ -666,6 +819,7 @@ class StorageManager:
             provider=provider,
             model=model,
             mode=mode,
+            ephemeral=ephemeral,
         )
         self.record_result(result)
         return result
@@ -686,11 +840,14 @@ class StorageManager:
                     "metadata_files": [],
                     "error": None,
                     "metrics": {},
+                    "ephemeral": bool(result.ephemeral),
                     "created_at": timestamp,
                     "updated_at": timestamp,
                 }
                 self.jobs[result.job_id] = job
                 self._evict_old_jobs()
+            if job.get("status") == "cancelled" and result.status != "cancelled":
+                return
             job["status"] = result.status
             job["provider"] = result.provider
             job["model"] = result.model
@@ -698,7 +855,130 @@ class StorageManager:
             job["audio_files"] = result.audio_files
             job["metadata_files"] = result.metadata_files
             job["error"] = result.error
+            if result.ephemeral:
+                job["ephemeral"] = True
             job["updated_at"] = utc_now_iso()
+            self._notify_job_locked(result.job_id)
+        if result.status in {"done", "error", "cancelled"}:
+            self.evict_outputs()
+
+    def cleanup_job_artifacts(self, job_id: str) -> int:
+        """Delete audio and metadata artifacts recorded for a terminal job."""
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                return 0
+            if job.get("status") in {"queued", "running"}:
+                raise RuntimeError("cannot clean up artifacts for an active job")
+            refs = list(job.get("audio_files") or []) + list(job.get("metadata_files") or [])
+        deleted = 0
+        for ref in refs:
+            try:
+                resolved = self.resolve_existing_output_path(ref, label="artifact")
+                resolved.unlink(missing_ok=True)
+                deleted += 1
+            except (FileNotFoundError, PermissionError, OSError):
+                continue
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is not None:
+                job["audio_files"] = []
+                job["metadata_files"] = []
+                job["updated_at"] = utc_now_iso()
+                self._notify_job_locked(job_id)
+        return deleted
+
+    def _protected_output_paths(self) -> set[Path]:
+        protected: set[Path] = set()
+        with self._lock:
+            active_jobs = [
+                job for job in self.jobs.values()
+                if job.get("status") in {"queued", "running"}
+            ]
+        for job in active_jobs:
+            short = str(job.get("job_id", "")).split("-")[0]
+            if short:
+                for directory in (self.audio_dir, self.metadata_dir):
+                    if directory.exists():
+                        for candidate in directory.glob(f"*{short}*"):
+                            try:
+                                protected.add(candidate.resolve())
+                            except OSError:
+                                pass
+            for ref in list(job.get("audio_files") or []) + list(job.get("metadata_files") or []):
+                try:
+                    protected.add(self.resolve_existing_output_path(ref).resolve())
+                except (FileNotFoundError, PermissionError, OSError):
+                    continue
+        return protected
+
+    def evict_outputs(
+        self,
+        *,
+        max_bytes: int | None = None,
+        ttl_seconds: float | None = None,
+    ) -> int:
+        """Evict expired or over-quota files in output_root/{audio,metadata}."""
+        cap = self.settings.max_output_bytes if max_bytes is None else max_bytes
+        ttl = self.settings.retention_ttl_seconds if ttl_seconds is None else ttl_seconds
+        if cap <= 0 and ttl <= 0:
+            return 0
+        protected = self._protected_output_paths()
+        now = time.time()
+        entries: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+        for directory in (self.audio_dir, self.metadata_dir):
+            if not directory.is_dir():
+                continue
+            for path in directory.iterdir():
+                if not path.is_file() or path.name.startswith("."):
+                    continue
+                try:
+                    resolved = path.resolve()
+                    stat = resolved.stat()
+                except OSError:
+                    continue
+                entries.append((stat.st_mtime, stat.st_size, resolved))
+                total_bytes += stat.st_size
+
+        entries.sort(key=lambda item: item[0])
+        removed: set[Path] = set()
+
+        def _remove_with_pair(target: Path) -> int:
+            nonlocal total_bytes
+            count = 0
+            candidates = [target]
+            if target.parent == self.audio_dir.resolve():
+                candidates.append((self.metadata_dir / f"{target.stem}.json").resolve())
+            elif target.parent == self.metadata_dir.resolve():
+                for ext in (".wav", ".flac", ".mp3", ".ogg"):
+                    candidates.append((self.audio_dir / f"{target.stem}{ext}").resolve())
+            for item in candidates:
+                if item in removed or item in protected or not item.exists():
+                    continue
+                try:
+                    size = item.stat().st_size
+                    item.unlink(missing_ok=True)
+                    removed.add(item)
+                    total_bytes = max(0, total_bytes - size)
+                    count += 1
+                except OSError:
+                    continue
+            return count
+
+        deleted = 0
+        if ttl > 0:
+            cutoff = now - ttl
+            for mtime, _size, path in entries:
+                if mtime < cutoff and path not in protected and path not in removed:
+                    deleted += _remove_with_pair(path)
+        if cap > 0 and total_bytes > cap:
+            for _mtime, _size, path in entries:
+                if total_bytes <= cap:
+                    break
+                if path not in protected and path not in removed:
+                    deleted += _remove_with_pair(path)
+        return deleted
 
     def get_job(self, job_id: str) -> JobStatus | None:
         with self._lock:

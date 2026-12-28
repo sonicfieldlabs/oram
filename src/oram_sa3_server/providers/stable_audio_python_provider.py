@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import gc
 import importlib.util
+import inspect
 import math
+import os
 from typing import Any
 
 import numpy as np
@@ -24,6 +27,8 @@ class StableAudioPythonProvider(AudioGenerationProvider):
     def __init__(self, storage) -> None:
         super().__init__(storage)
         self.model: Any | None = None
+        self._active_lora_key: tuple[str, tuple[str, ...]] | None = None
+        self.current_dtype: str = "float32"
 
     def is_available(self) -> bool:
         available = importlib.util.find_spec("stable_audio_3") is not None
@@ -45,6 +50,69 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             "medium-base",
         ]
 
+    @staticmethod
+    def _empty_device_cache() -> None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mps = getattr(torch, "mps", None)
+            if (
+                mps is not None
+                and hasattr(mps, "empty_cache")
+                and getattr(torch.backends, "mps", None)
+                and torch.backends.mps.is_available()
+            ):
+                mps.empty_cache()
+        except Exception:
+            pass
+
+    def _release_model(self) -> None:
+        if self.model is not None:
+            self.model = None
+            gc.collect()
+            self._empty_device_cache()
+        self.loaded_model_id = None
+        self.loaded_loras.clear()
+        self._active_lora_key = None
+        self.current_dtype = "float32"
+
+    def _apply_mps_precision(self, resolved_device: str) -> str:
+        """On Apple Silicon MPS, cast DiT/conditioner to fp16/bf16 while keeping pretransform in fp32."""
+        if resolved_device != "mps" or self.model is None:
+            return "float32"
+        raw = os.environ.get("ORAM_SA3_MPS_DTYPE", "float16").strip().lower()
+        if raw in {"", "float32", "fp32", "off", "0", "false", "none"}:
+            return "float32"
+        try:
+            import torch
+        except ImportError:
+            return "float32"
+
+        dtype_map = {
+            "float16": (torch.float16, "float16"),
+            "fp16": (torch.float16, "float16"),
+            "bfloat16": (torch.bfloat16, "bfloat16"),
+            "bf16": (torch.bfloat16, "bfloat16"),
+        }
+        chosen = dtype_map.get(raw)
+        if chosen is None:
+            return "float32"
+        target_dtype, label = chosen
+
+        inner = getattr(self.model, "model", self.model)
+        cast_any = False
+        for attr in ("model", "dit", "conditioner"):
+            module = getattr(inner, attr, None)
+            if module is not None and hasattr(module, "to"):
+                module.to(dtype=target_dtype)
+                cast_any = True
+        pretransform = getattr(inner, "pretransform", None)
+        if pretransform is not None and hasattr(pretransform, "to"):
+            pretransform.to(dtype=torch.float32)
+        return label if cast_any else "float32"
+
     def load_model(self, model_id: str, device: str = "auto") -> dict:
         if model_id not in self.list_models():
             raise ValueError(f"unknown Stable Audio Python model: {model_id}")
@@ -53,16 +121,22 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             self.model is not None
             and self.loaded_model_id == model_id
             and self.current_device == resolved_device
+            and not self.loaded_loras
         ):
             return {
                 "provider": self.provider_id,
                 "model": self.loaded_model_id,
                 "device": self.current_device,
+                "dtype": self.current_dtype,
                 "status": "loaded",
                 "detail": "model already loaded",
             }
         if not self.is_available():
             raise RuntimeError(self.last_error)
+
+        # Free previous model weights and device allocator cache BEFORE loading
+        # new weights to avoid peak-memory OOM during model switches.
+        self._release_model()
 
         from stable_audio_3 import StableAudioModel
 
@@ -70,11 +144,14 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         self.loaded_loras.clear()
         self.loaded_model_id = model_id
         self.current_device = resolved_device
+        self._active_lora_key = (model_id, ())
+        self.current_dtype = self._apply_mps_precision(resolved_device)
         self.last_error = None
         return {
             "provider": self.provider_id,
             "model": self.loaded_model_id,
             "device": self.current_device,
+            "dtype": self.current_dtype,
             "status": "loaded",
         }
 
@@ -113,6 +190,8 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         for path in resolved_paths:
             if path not in self.loaded_loras:
                 self.loaded_loras.append(path)
+        if self.loaded_model_id is not None:
+            self._active_lora_key = (self.loaded_model_id, tuple(self.loaded_loras))
         return {
             "status": "loaded",
             "provider": self.provider_id,
@@ -137,26 +216,69 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             "loaded_loras": self.loaded_loras,
         }
 
+    def _is_cancelled(self, job_id: str | None) -> bool:
+        if self.storage is None or not job_id:
+            return False
+        checker = getattr(self.storage, "is_job_cancelled", None)
+        return checker(job_id) is True if callable(checker) else False
+
+    @staticmethod
+    def _supports_truncate_param(generate_fn: Any) -> bool:
+        try:
+            sig = inspect.signature(generate_fn)
+        except (TypeError, ValueError):
+            return False
+        return "truncate_output_to_duration" in sig.parameters
+
     def _generate_with_model(self, request, mode: str) -> GenerationResult:
-        # Never inherit an earlier request's checkpoint or strength.
-        if self.loaded_loras:
-            self.model = None
-        if self.model is None or self.loaded_model_id != request.model:
-            device = self.current_device if self.current_device != "unknown" else "auto"
-            self.load_model(request.model, device)
-
-        for lora in request.lora:
-            resolved_lora = str(
-                self.storage.resolve_existing_model_file_path(lora.path, label="LoRA checkpoint")
-            )
-            if resolved_lora not in self.loaded_loras:
-                self.load_lora([resolved_lora])
-            if lora.strength is not None:
-                self.set_lora_strength(lora.strength)
-
         job_id = request.job_id or self.storage.new_job(
             mode, request.model_dump(exclude={"job_id"})
         )
+        ephemeral = bool(getattr(request, "ephemeral", False))
+        if self._is_cancelled(job_id):
+            result = GenerationResult(
+                job_id=job_id,
+                status="cancelled",
+                error="job cancelled",
+                provider=self.provider_id,
+                model=request.model,
+                mode=mode,
+                ephemeral=ephemeral,
+            )
+            self.storage.record_result(result)
+            return result
+
+        resolved_loras = [
+            (
+                str(self.storage.resolve_existing_model_file_path(lora.path, label="LoRA checkpoint")),
+                lora.strength,
+            )
+            for lora in request.lora
+        ]
+        requested_lora_paths = tuple(path for path, _ in resolved_loras)
+        current_key = (self.loaded_model_id, tuple(self.loaded_loras))
+        desired_key = (request.model, requested_lora_paths)
+
+        # Reuse the loaded model + LoRA checkpoint when the exact same
+        # (model_id, lora_paths) pair is requested; only reload when switching
+        # base models or swapping/removing previously loaded LoRA checkpoints.
+        need_reload = (
+            self.model is None
+            or self.loaded_model_id != request.model
+            or (bool(self.loaded_loras) and current_key != desired_key)
+        )
+        if need_reload:
+            device = self.current_device if self.current_device != "unknown" else "auto"
+            self.load_model(request.model, device)
+
+        for idx, (resolved_lora, strength) in enumerate(resolved_loras):
+            if resolved_lora not in self.loaded_loras:
+                self.load_lora([resolved_lora])
+            if strength is not None:
+                lora_index = None if len(resolved_loras) == 1 else idx
+                self.set_lora_strength(strength, lora_index=lora_index)
+        self._active_lora_key = (request.model, tuple(self.loaded_loras))
+
         seed = request.seed if request.seed >= 0 else self.storage.random_seed()
         count = request.batch_size if mode == "text-to-audio" else 1
         paths = self.storage.reserve_paths(request=request, mode=mode, job_id=job_id, count=count)
@@ -171,6 +293,8 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             "batch_size": count,
             "chunked_decode": request.chunked_decode,
         }
+        if self._supports_truncate_param(self.model.generate):
+            kwargs["truncate_output_to_duration"] = False
         # The pinned model adapts to duration + six seconds of context but
         # clamps to sample_size (default ~120 s). Give long renders an aligned
         # upper bound. The model computes its own smaller, chunk-aligned size.
@@ -188,12 +312,41 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             kwargs["inpaint_mask_start_seconds"] = starts
             kwargs["inpaint_mask_end_seconds"] = ends
 
+        if self._is_cancelled(job_id):
+            result = GenerationResult(
+                job_id=job_id,
+                status="cancelled",
+                error="job cancelled",
+                provider=self.provider_id,
+                model=request.model,
+                mode=mode,
+                ephemeral=ephemeral,
+            )
+            self.storage.record_result(result)
+            return result
+
         audio = self.model.generate(**kwargs)
+
+        if self._is_cancelled(job_id):
+            result = GenerationResult(
+                job_id=job_id,
+                status="cancelled",
+                error="job cancelled",
+                provider=self.provider_id,
+                model=request.model,
+                mode=mode,
+                ephemeral=ephemeral,
+            )
+            self.storage.record_result(result)
+            return result
+
         audio_files: list[str] = []
         metadata_files: list[str] = []
+        target_frames = max(1, round(request.duration * sample_rate))
 
         for index, (audio_path, metadata_path) in enumerate(paths):
             waveform = self._select_batch(audio, index)
+            waveform = waveform[:, :target_frames]
             # 24-bit stereo at 44.1 kHz still fits the 96 MiB transfer
             # limit at 380 s, and keeps quiet details below the 16-bit floor.
             sf.write(audio_path, waveform.T, sample_rate, subtype="PCM_24")
@@ -207,7 +360,15 @@ class StableAudioPythonProvider(AudioGenerationProvider):
                 output_audio_path=audio_path,
                 sample_rate=sample_rate,
                 status="done",
-                extra={"batch_index": index, "device": self.current_device},
+                extra={
+                    "batch_index": index,
+                    "batch_size": count,
+                    "batch_seed": seed,
+                    "variation_seed": seed + index if count > 1 else seed,
+                    "seed_mode": "shared_batch_seed" if count > 1 else "single",
+                    "device": self.current_device,
+                    "dtype": self.current_dtype,
+                },
             )
             audio_files.append(self.storage.relative_path(audio_path))
             metadata_files.append(self.storage.relative_path(metadata_path))
@@ -223,6 +384,7 @@ class StableAudioPythonProvider(AudioGenerationProvider):
             provider=self.provider_id,
             model=request.model,
             mode=mode,
+            ephemeral=ephemeral,
         )
         self.storage.record_result(result)
         return result

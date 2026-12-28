@@ -8,6 +8,7 @@ from pathlib import Path
 import soundfile as sf
 
 from oram_sa3_server.config import Settings
+from oram_sa3_server.job_runner import terminate_process
 from oram_sa3_server.providers.base import AudioGenerationProvider
 from oram_sa3_server.schemas import (
     AudioToAudioRequest,
@@ -33,7 +34,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         if platform.system() != "Darwin" or platform.machine() != "arm64":
             self.last_error = "MLX provider requires Apple Silicon."
             return False
-        if not self.sa3_binary().exists():
+        if not self.sa3_binary().is_file():
             self.last_error = (
                 "MLX sa3 binary was not found. Run scripts/install_local_engine.sh "
                 "or set GERMINATOR_MLX_REPO_DIR."
@@ -110,7 +111,10 @@ class StableAudioMLXProvider(AudioGenerationProvider):
 
         audio_files: list[str] = []
         metadata_files: list[str] = []
+        ephemeral = bool(getattr(request, "ephemeral", False))
         for index, (audio_path, metadata_path) in enumerate(paths):
+            if self._is_cancelled(job_id):
+                return self._record_cancelled(request, mode, job_id, first_seed, [audio_path])
             seed = (
                 first_seed + index
                 if request.seed >= 0
@@ -128,12 +132,33 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     model=request.model,
                 )
 
-            process = self._run_pass(request, command, audio_path)
+            process = self._run_pass(request, command, audio_path, job_id=job_id)
+            if process.get("cancelled") or self._is_cancelled(job_id):
+                self._cleanup_paths([audio_path])
+                return self._record_cancelled(request, mode, job_id, first_seed, [])
             command_text = process["command"]
             stdout, stderr = process["stdout"], process["stderr"]
             returncode, error = process["returncode"], process["error"]
             if error is not None or returncode != 0:
                 error = error or f"MLX sa3 exited with code {returncode}. stderr: {stderr.strip() or 'empty'}"
+                if ephemeral:
+                    self._cleanup_paths([audio_path])
+                    result = GenerationResult(
+                        job_id=job_id,
+                        status="error",
+                        audio_files=audio_files,
+                        metadata_files=metadata_files,
+                        seed=first_seed,
+                        duration=request.duration,
+                        sample_rate=self.sample_rate,
+                        error=error,
+                        provider=self.provider_id,
+                        model=request.model,
+                        mode=mode,
+                        ephemeral=True,
+                    )
+                    self.storage.record_result(result)
+                    return result
                 self.storage.write_metadata(
                     metadata_path=metadata_path,
                     request=request,
@@ -165,6 +190,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     provider=self.provider_id,
                     model=request.model,
                     mode=mode,
+                    ephemeral=ephemeral,
                 )
                 self.storage.record_result(result)
                 return result
@@ -200,6 +226,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             provider=self.provider_id,
             model=request.model,
             mode=mode,
+            ephemeral=ephemeral,
         )
         self.storage.record_result(result)
         return result
@@ -241,14 +268,15 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             input_path = self._resolve_input(request.input_audio_path)
             start, end = request.inpaint_ranges[0]
             # The MLX CLI rounds both edges to 4096-frame latent positions.
-            # A short edit can disappear entirely. Widen the conditioning
-            # mask only, leaving the exact session splice selection intact.
+            # Compute latent indices [lo, hi) directly so short selections
+            # (including in the trailing partial latent) are never dropped or
+            # shifted backward into the previous latent.
             step = 4096 / self.sample_rate
             if round(start / step) == round(end / step):
-                start = math.floor(start / step) * step
-                end = min(request.duration, math.ceil(end / step) * step)
-                if round(start / step) == round(end / step):
-                    start = max(0.0, start - step)
+                lo = math.floor(start / step)
+                hi = max(lo + 1, math.ceil(end / step))
+                start = lo * step
+                end = hi * step
             command.extend(["--init-audio", input_path])
             command.extend(["--inpaint-range", f"{start},{end}"])
         return command
@@ -309,7 +337,13 @@ class StableAudioMLXProvider(AudioGenerationProvider):
 
             if not is_last_range:
                 intermediate_paths.append(target_path)
-            process = self._run_pass(single_request, command, target_path)
+            if self._is_cancelled(job_id):
+                self._cleanup_paths(intermediate_paths + [audio_path])
+                return self._record_cancelled(request, mode, job_id, first_seed, [])
+            process = self._run_pass(single_request, command, target_path, job_id=job_id)
+            if process.get("cancelled") or self._is_cancelled(job_id):
+                self._cleanup_paths(intermediate_paths + [target_path, audio_path])
+                return self._record_cancelled(request, mode, job_id, first_seed, [])
             commands.append(process["command"])
             stdouts.append(process["stdout"])
             stderrs.append(process["stderr"])
@@ -324,6 +358,25 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 )
             if error is not None:
                 self._cleanup_paths(intermediate_paths)
+                ephemeral = bool(getattr(request, "ephemeral", False))
+                if ephemeral:
+                    self._cleanup_paths([target_path, audio_path])
+                    result = GenerationResult(
+                        job_id=job_id,
+                        status="error",
+                        audio_files=[],
+                        metadata_files=[],
+                        seed=first_seed,
+                        duration=request.duration,
+                        sample_rate=self.sample_rate,
+                        error=error,
+                        provider=self.provider_id,
+                        model=request.model,
+                        mode=mode,
+                        ephemeral=True,
+                    )
+                    self.storage.record_result(result)
+                    return result
                 self.storage.write_metadata(
                     metadata_path=metadata_path,
                     request=request,
@@ -358,6 +411,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     provider=self.provider_id,
                     model=request.model,
                     mode=mode,
+                    ephemeral=ephemeral,
                 )
                 self.storage.record_result(result)
                 return result
@@ -402,13 +456,51 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             provider=self.provider_id,
             model=request.model,
             mode=mode,
+            ephemeral=bool(getattr(request, "ephemeral", False)),
         )
         self.storage.record_result(result)
         return result
 
-    def _run_pass(self, request, command: list[str], target: Path) -> dict:
-        process = self._run_process(command, target, request.duration)
-        if isinstance(request, InpaintRequest) and process["error"] is None and process["returncode"] == 0:
+    def _is_cancelled(self, job_id: str | None) -> bool:
+        if self.storage is None or not job_id:
+            return False
+        checker = getattr(self.storage, "is_job_cancelled", None)
+        return checker(job_id) is True if callable(checker) else False
+
+    def _record_cancelled(
+        self,
+        request,
+        mode: str,
+        job_id: str,
+        seed: int,
+        cleanup_paths: list[Path],
+    ) -> GenerationResult:
+        self._cleanup_paths(cleanup_paths)
+        result = GenerationResult(
+            job_id=job_id,
+            status="cancelled",
+            audio_files=[],
+            metadata_files=[],
+            seed=seed,
+            duration=request.duration,
+            sample_rate=self.sample_rate,
+            error="job cancelled",
+            provider=self.provider_id,
+            model=request.model,
+            mode=mode,
+            ephemeral=bool(getattr(request, "ephemeral", False)),
+        )
+        self.storage.record_result(result)
+        return result
+
+    def _run_pass(self, request, command: list[str], target: Path, *, job_id: str | None = None) -> dict:
+        process = self._run_process(command, target, request.duration, job_id=job_id)
+        if (
+            isinstance(request, InpaintRequest)
+            and not process.get("cancelled")
+            and process["error"] is None
+            and process["returncode"] == 0
+        ):
             try:
                 source = self._resolve_input(request.input_audio_path)
                 self._restore_context(source, target, request.inpaint_ranges[0])
@@ -441,33 +533,91 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                         raise ValueError("incomplete input audio")
                     rendered.write(block.repeat(2, axis=1) if original.channels == 1 else block[:, :2])
 
-    def _run_process(self, command: list[str], target: Path, duration: float) -> dict:
+    def _run_process(
+        self,
+        command: list[str],
+        target: Path,
+        duration: float,
+        *,
+        job_id: str | None = None,
+    ) -> dict:
         command_text = " ".join(command)
+        if self._is_cancelled(job_id):
+            self._cleanup_paths([target])
+            return {
+                "command": command_text,
+                "stdout": "",
+                "stderr": "",
+                "returncode": -1,
+                "error": "job cancelled",
+                "cancelled": True,
+            }
+
+        def output_text(value) -> str:
+            return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
+
+        proc: subprocess.Popen[str] | None = None
+        unregister = lambda: None  # noqa: E731
         try:
             # Executable is the validated local sa3 binary. Arguments never pass through a shell.
-            process = subprocess.run(  # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
+            proc = subprocess.Popen(  # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
                 command,
                 cwd=str(self.mlx_dir()),
                 text=True,
-                capture_output=True,
-                check=False,
-                timeout=self.settings.provider_timeout_seconds,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            # TimeoutExpired can carry byte streams even in text mode.
-            def output_text(value):
-                return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
-
+            if self.storage is not None and job_id:
+                unregister = self.storage.register_cancel_hook(
+                    job_id,
+                    lambda p=proc: terminate_process(p, grace_seconds=1.0),
+                )
+            stdout, stderr = proc.communicate(timeout=self.settings.provider_timeout_seconds)
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            if proc is not None:
+                terminate_process(proc, grace_seconds=0.5)
+                try:
+                    out, err = proc.communicate(timeout=1.0)
+                except Exception:
+                    out, err = getattr(exc, "stdout", None), getattr(exc, "stderr", None)
+            else:
+                out, err = getattr(exc, "stdout", None), getattr(exc, "stderr", None)
+            self._cleanup_paths([target])
             return {
                 "command": command_text,
-                "stdout": output_text(getattr(exc, "stdout", None)),
-                "stderr": output_text(getattr(exc, "stderr", None)),
+                "stdout": output_text(out),
+                "stderr": output_text(err),
                 "returncode": -1,
-                "error": (f"MLX sa3 timed out after {self.settings.provider_timeout_seconds:.0f} seconds."
-                          if isinstance(exc, subprocess.TimeoutExpired) else str(exc)),
+                "error": f"MLX sa3 timed out after {self.settings.provider_timeout_seconds:.0f} seconds.",
+                "cancelled": False,
             }
+        except OSError as exc:
+            self._cleanup_paths([target])
+            return {
+                "command": command_text,
+                "stdout": "",
+                "stderr": "",
+                "returncode": -1,
+                "error": str(exc),
+                "cancelled": False,
+            }
+        finally:
+            unregister()
+
+        if self._is_cancelled(job_id):
+            self._cleanup_paths([target])
+            return {
+                "command": command_text,
+                "stdout": output_text(stdout),
+                "stderr": output_text(stderr),
+                "returncode": returncode if returncode is not None else -1,
+                "error": "job cancelled",
+                "cancelled": True,
+            }
+
         error = None
-        if process.returncode == 0:
+        if returncode == 0:
             try:
                 info = sf.info(target)
                 if (info.samplerate != self.sample_rate or info.channels != 2
@@ -477,10 +627,11 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 error = "MLX sa3 returned no readable WAV"
         return {
             "command": command_text,
-            "stdout": process.stdout,
-            "stderr": process.stderr,
-            "returncode": process.returncode,
+            "stdout": output_text(stdout),
+            "stderr": output_text(stderr),
+            "returncode": returncode,
             "error": error,
+            "cancelled": False,
         }
 
     @staticmethod
@@ -507,8 +658,11 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         return "medium" if model_id == "medium-mlx" else model_id
 
     def _decoder_for_model(self, model_id: str) -> str:
-        if self._map_model(model_id) == "medium" and self.settings.mlx_decoder == "same-s":
+        mapped = self._map_model(model_id)
+        if mapped == "medium":
             return "same-l"
+        if mapped in {"sm-music", "sm-sfx"}:
+            return "same-s"
         return self.settings.mlx_decoder
 
     def _resolve_input(self, path: str) -> str:

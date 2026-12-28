@@ -81,6 +81,14 @@ class Settings:
         self.max_image_upload_bytes = int(
             float(os.getenv("GERMINATOR_MAX_IMAGE_MB", "8")) * 1024 * 1024
         )
+        self.max_output_bytes = max(
+            0,
+            int(os.getenv("GERMINATOR_MAX_OUTPUT_BYTES", str(2 * 1024 * 1024 * 1024))),
+        )
+        self.retention_ttl_seconds = max(
+            0.0,
+            float(os.getenv("GERMINATOR_RETENTION_TTL_SECONDS", str(7 * 24 * 3600))),
+        )
 
     def _parse_allowed_hosts(self) -> list[str]:
         raw = os.getenv("GERMINATOR_ALLOWED_HOSTS")

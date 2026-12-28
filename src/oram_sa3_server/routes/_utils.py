@@ -108,13 +108,16 @@ def run_provider_method_with_existing_job(
     method_name: str,
 ) -> GenerationResult:
     request_model = request_model.model_copy(update={"job_id": job_id})
+    ephemeral = bool(getattr(request_model, "ephemeral", False))
     job = storage.get_job(job_id)
-    if job and job.status == "cancelled":
+    if (job and job.status == "cancelled") or storage.is_job_cancelled(job_id):
+        storage.update_job(job_id, status="cancelled", error="job cancelled before execution")
         return GenerationResult(
             job_id=job_id,
-            status="error",
+            status="cancelled",
             error="job cancelled before execution",
             mode=mode,
+            ephemeral=ephemeral,
         )
     storage.update_job(job_id, status="running")
     started = time.perf_counter()
@@ -122,13 +125,56 @@ def run_provider_method_with_existing_job(
         provider = registry.get(getattr(request_model, "provider"))
         method = getattr(provider, method_name)
         with registry.lock_for(provider.provider_id):
+            if storage.is_job_cancelled(job_id):
+                storage.update_job(job_id, status="cancelled", error="job cancelled")
+                return GenerationResult(
+                    job_id=job_id,
+                    status="cancelled",
+                    error="job cancelled",
+                    provider=provider.provider_id,
+                    model=getattr(request_model, "model", None),
+                    mode=mode,
+                    ephemeral=ephemeral,
+                )
             result = method(request_model)
+        if storage.is_job_cancelled(job_id) or result.status == "cancelled":
+            storage.update_job(
+                job_id,
+                status="cancelled",
+                error=result.error or "job cancelled",
+                metrics={"elapsed_seconds": round(time.perf_counter() - started, 6)},
+            )
+            return GenerationResult(
+                job_id=job_id,
+                status="cancelled",
+                error=result.error or "job cancelled",
+                provider=provider.provider_id,
+                model=getattr(request_model, "model", None),
+                mode=mode,
+                ephemeral=ephemeral,
+            )
         storage.update_job(
             job_id,
             metrics={"elapsed_seconds": round(time.perf_counter() - started, 6)},
         )
         return result
     except Exception as exc:
+        if storage.is_job_cancelled(job_id):
+            storage.update_job(
+                job_id,
+                status="cancelled",
+                error="job cancelled",
+                metrics={"elapsed_seconds": round(time.perf_counter() - started, 6)},
+            )
+            return GenerationResult(
+                job_id=job_id,
+                status="cancelled",
+                error="job cancelled",
+                provider=getattr(request_model, "provider", None),
+                model=getattr(request_model, "model", None),
+                mode=mode,
+                ephemeral=ephemeral,
+            )
         result = storage.write_error_metadata(
             request=request_model,
             mode=mode,
