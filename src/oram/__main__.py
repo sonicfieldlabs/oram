@@ -121,12 +121,9 @@ def run(
     )
 
 
-@cli.command()
-def export(session_path: str = typer.Argument(..., help="path to session folder")) -> None:
-    """refresh a session archive's mix, waveform, and listening report."""
-
+def _validate_session_archive_path(session_path: str, command_name: str) -> Path:
+    """Validate that a session archive sits inside an allowed local session root."""
     from oram.archive.safety import validate_export_path
-    from oram.archive.session import refresh_session_folder
     from oram_library.library import default_library_root
 
     load_dotenv()
@@ -142,9 +139,17 @@ def export(session_path: str = typer.Argument(..., help="path to session folder"
         except ValueError as exc:
             error = exc
     if validated is None:
-        typer.echo(f"export blocked: {error}", err=True)
+        typer.echo(f"{command_name} blocked: {error}", err=True)
         raise typer.Exit(code=1) from error
+    return validated
 
+
+@cli.command()
+def export(session_path: str = typer.Argument(..., help="path to session folder")) -> None:
+    """refresh a session archive's mix, waveform, and listening report."""
+    from oram.archive.session import refresh_session_folder
+
+    validated = _validate_session_archive_path(session_path, "export")
     try:
         folder = refresh_session_folder(validated)
     except Exception as exc:
@@ -152,6 +157,265 @@ def export(session_path: str = typer.Argument(..., help="path to session folder"
         raise typer.Exit(code=1) from exc
 
     typer.echo(f"session archive ready: {folder}")
+    raise typer.Exit()
+
+
+@cli.command("export-auditum")
+def export_auditum(
+    session_path: str = typer.Argument(..., help="path to saved session folder"),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="output JSON path (use '-' for stdout), .auditum archive, .auditum.d bundle, or directory",
+    ),
+    bundle: bool = typer.Option(
+        False,
+        "--bundle",
+        help="materialize verified .auditum.d/ bundle(s) and packed .auditum archive(s) (requires optional 'auditum')",
+    ),
+    slot: int | None = typer.Option(
+        None,
+        "--slot",
+        min=1,
+        help="select a single 1-based layer slot when exporting a .auditum archive or bundle",
+    ),
+    embed_audio: bool = typer.Option(
+        False,
+        "--embed-audio",
+        help="embed verified session stem audio into .auditum bundle(s) (default: metadata-only)",
+    ),
+    include_analysis: bool = typer.Option(
+        True,
+        "--analysis/--no-analysis",
+        help="include automated observation telemetry layers",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="overwrite existing output file or bundle target",
+    ),
+) -> None:
+    """export a saved ORAM session as an Auditum Record collection JSON or .auditum bundle(s)."""
+    import hashlib
+    import json
+    import tempfile
+
+    from oram.archive.log import read_command_log
+    from oram.archive.safety import safe_segment
+    from oram.auditum_bridge import export_encounter_bundle, session_to_auditum
+
+    validated = _validate_session_archive_path(session_path, "export-auditum")
+    if not validated.is_dir():
+        typer.echo(f"export-auditum failed: {validated} is not a directory", err=True)
+        raise typer.Exit(code=1)
+
+    meta_file = validated / "session.json"
+    if not meta_file.is_file():
+        typer.echo(f"export-auditum failed: no session.json in {validated}", err=True)
+        raise typer.Exit(code=1)
+
+    is_single_archive = output is not None and output.suffix == ".auditum"
+    is_single_bundle_dir = output is not None and output.name.endswith(".auditum.d")
+    bundle_mode = bundle or is_single_archive or is_single_bundle_dir
+
+    if not bundle_mode and slot is not None:
+        typer.echo(
+            "export-auditum failed: --slot is only supported with --bundle or a .auditum / .auditum.d target",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if not bundle_mode and embed_audio:
+        typer.echo(
+            "export-auditum failed: --embed-audio requires --bundle or a .auditum / .auditum.d target",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if bundle_mode:
+        try:
+            import auditum as _auditum_pkg  # noqa: F401
+        except ImportError:
+            typer.echo(
+                "export-auditum failed: optional package 'auditum' is required to materialize or pack .auditum bundles. "
+                "Install 'auditum' (from sonicfieldlabs/auditum-record) or run without --bundle for standalone JSON export.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+
+    try:
+        manifest_json = json.loads(meta_file.read_text(encoding="utf-8"))
+        cmd_log_path = validated / "commands.log"
+        cmd_entries = read_command_log(cmd_log_path) if cmd_log_path.is_file() else []
+
+        media_entries_by_slot: dict[int, dict[str, object]] | None = None
+        media_files_by_slot: dict[int, list[tuple[str, Path, str, str]]] = {}
+
+        if embed_audio:
+            mime_by_ext = {"wav": "audio/wav", "flac": "audio/flac", "aiff": "audio/aiff", "aif": "audio/aiff"}
+            stems_root = (validated / "stems").resolve()
+            media_entries_by_slot = {}
+            for entry in manifest_json.get("layers") or []:
+                if not isinstance(entry, dict):
+                    continue
+                raw_slot = entry.get("id")
+                slot_num = raw_slot if type(raw_slot) is int and raw_slot >= 1 else None
+                if slot_num is None:
+                    raw_zero = entry.get("slot")
+                    if type(raw_zero) is int and raw_zero >= 0:
+                        slot_num = raw_zero + 1
+                if slot_num is None or (slot is not None and slot_num != slot):
+                    continue
+                stem_name = entry.get("stem")
+                if not isinstance(stem_name, str) or not stem_name.strip():
+                    raise ValueError(f"slot {slot_num}: missing stem filename in session.json")
+                safe_stem = safe_segment(stem_name, fallback="")
+                if not safe_stem or safe_stem != stem_name.strip():
+                    raise ValueError(f"slot {slot_num}: unsafe stem filename {stem_name!r}")
+                stem_path = (stems_root / safe_stem).resolve()
+                try:
+                    stem_path.relative_to(stems_root)
+                except ValueError as exc:
+                    raise ValueError(f"slot {slot_num}: stem path escapes session stems directory") from exc
+                if not stem_path.is_file():
+                    raise ValueError(f"slot {slot_num}: stem file not found ({safe_stem})")
+                ext = stem_path.suffix.lstrip(".").lower()
+                mime = mime_by_ext.get(ext)
+                if mime is None:
+                    raise ValueError(f"slot {slot_num}: unsupported stem audio extension '.{ext}'")
+                stem_bytes = stem_path.read_bytes()
+                stem_sha = hashlib.sha256(stem_bytes).hexdigest()
+                declared_sha = entry.get("sha256")
+                if isinstance(declared_sha, str) and declared_sha and declared_sha.lower() != stem_sha:
+                    raise ValueError(f"slot {slot_num}: stem SHA-256 mismatch against session.json")
+                media_entries_by_slot[slot_num] = {
+                    "id": "m0",
+                    "status": "embedded",
+                    "sha256": stem_sha,
+                    "bytes": len(stem_bytes),
+                    "mime": mime,
+                    "path": f"media/sha256/{stem_sha}.{ext}",
+                }
+                media_files_by_slot[slot_num] = [("m0", stem_path, ext, mime)]
+
+        exported = session_to_auditum(
+            manifest_json,
+            commands=cmd_entries,
+            include_analysis=include_analysis,
+            media_entries_by_slot=media_entries_by_slot,
+        )
+    except Exception as exc:
+        typer.echo(f"export-auditum failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    # Standalone collection + encounters JSON export (default, zero optional deps)
+    if not bundle_mode:
+        payload = json.dumps(exported, indent=2, ensure_ascii=False) + "\n"
+        if output is not None and str(output) == "-":
+            typer.echo(payload, nl=False)
+            raise typer.Exit()
+        target_json = output if output is not None else validated / f"{validated.name}.auditum.json"
+        if target_json.exists() and not overwrite:
+            typer.echo(
+                f"export-auditum failed: target already exists ({target_json}); pass --overwrite to replace",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        try:
+            target_json.parent.mkdir(parents=True, exist_ok=True)
+            target_json.write_text(payload, encoding="utf-8")
+        except Exception as exc:
+            typer.echo(f"export-auditum failed: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        typer.echo(f"auditum collection ready: {target_json} ({len(exported['encounters'])} encounter(s))")
+        raise typer.Exit()
+
+    # Verified .auditum bundle / archive export (requires optional 'auditum' package)
+    encounters = exported["encounters"]
+    if slot is not None:
+        encounters = [enc for enc in encounters if enc["slot"] == slot]
+        if not encounters:
+            avail = ", ".join(str(enc["slot"]) for enc in exported["encounters"])
+            typer.echo(
+                f"export-auditum failed: slot {slot} not found in session (available slots: {avail})",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+    try:
+        if is_single_archive or is_single_bundle_dir:
+            if len(encounters) != 1:
+                avail = ", ".join(str(enc["slot"]) for enc in encounters)
+                raise ValueError(
+                    f"session has {len(encounters)} active layers (slots: {avail}); "
+                    "pass --slot N to export a single .auditum archive/bundle, "
+                    "or pass a directory target with --bundle to export all slots"
+                )
+            enc = encounters[0]
+            slot_files = media_files_by_slot.get(enc["slot"])
+            assert output is not None
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if is_single_archive:
+                with tempfile.TemporaryDirectory(prefix="oram-auditum-") as tmp_dir:
+                    tmp_bundle = Path(tmp_dir) / f"slot_{enc['slot']}.auditum.d"
+                    res = export_encounter_bundle(
+                        enc,
+                        tmp_bundle,
+                        pack_archive=output,
+                        media_files=slot_files,
+                        overwrite=overwrite,
+                    )
+                typer.echo(f"auditum archive ready: {res['archive_path']} ({res['genesis_id']})")
+            else:
+                res = export_encounter_bundle(
+                    enc,
+                    output,
+                    pack_archive=None,
+                    media_files=slot_files,
+                    overwrite=overwrite,
+                )
+                typer.echo(f"auditum bundle ready: {res['bundle_dir']} ({res['genesis_id']})")
+            raise typer.Exit()
+
+        target_dir = output if output is not None else validated / "auditum"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        written_archives: list[Path] = []
+        for enc in encounters:
+            slot_num = enc["slot"]
+            res = export_encounter_bundle(
+                enc,
+                target_dir / f"slot_{slot_num}.auditum.d",
+                pack_archive=target_dir / f"slot_{slot_num}.auditum",
+                media_files=media_files_by_slot.get(slot_num),
+                overwrite=overwrite,
+            )
+            if res["archive_path"] is not None:
+                written_archives.append(res["archive_path"])
+
+        collection_file = target_dir / "collection.auditum.json"
+        if collection_file.exists() and not overwrite:
+            raise FileExistsError(f"target already exists ({collection_file}); pass --overwrite to replace")
+        collection_file.write_text(
+            json.dumps(exported["collection"], indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except typer.Exit:
+        raise
+    except ImportError as exc:
+        typer.echo(
+            f"export-auditum failed: {exc}. "
+            "Install 'auditum' (from sonicfieldlabs/auditum-record) or run without --bundle for standalone JSON export.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"export-auditum failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"auditum bundles ready: {target_dir} ({len(written_archives)} archive(s), collection.auditum.json)"
+    )
     raise typer.Exit()
 
 
