@@ -921,19 +921,22 @@ def test_deadline_releases_target_without_resubmitting(runtime, monkeypatch):
 @pytest.mark.parametrize("method", ["post_json", "async_post_json", "post_multipart"])
 def test_elevenlabs_ambiguous_timeout_never_replays(monkeypatch, method):
     import asyncio
-    from unittest.mock import AsyncMock
 
     import httpx
 
     from oram.gateway.client import ElevenLabsHTTPClient
 
     asynchronous = method.startswith("async")
-    spy = (AsyncMock if asynchronous else Mock)(side_effect=httpx.ReadTimeout("unknown outcome"))
-    monkeypatch.setattr(httpx.AsyncClient if asynchronous else httpx, "post", spy)
-    with pytest.raises(httpx.ReadTimeout):
-        reply = getattr(ElevenLabsHTTPClient("test"), method)("/render", {})
-        if asynchronous:
-            asyncio.run(reply)
+    spy = Mock(side_effect=httpx.ReadTimeout("unknown outcome"))
+    monkeypatch.setattr(httpx.AsyncClient if asynchronous else httpx.Client, "stream", spy)
+    client = ElevenLabsHTTPClient("test")
+    try:
+        with pytest.raises(httpx.ReadTimeout):
+            reply = getattr(client, method)("/render", {})
+            if asynchronous:
+                asyncio.run(reply)
+    finally:
+        client.close()
     assert spy.call_count == 1
 
 

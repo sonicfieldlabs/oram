@@ -380,7 +380,9 @@ class LocalOramService(OramRuntime):
 
 def _ok_or_400(payload: dict[str, Any]):
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else 400)
+        error = payload.get("error")
+        status_code = 409 if error in {"busy", "conflict"} else 403 if error == "forbidden" else 400
+        return JSONResponse(payload, status_code=status_code)
     return payload
 
 

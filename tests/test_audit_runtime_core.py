@@ -513,6 +513,25 @@ def test_r5_daemon_http_error_mappings(tmp_path, monkeypatch):
         assert empty_src.status_code == 400
         assert empty_src.json()["error"] == "invalid_request"
 
+        # /stable-audio/render forbidden init_audio_path -> 403
+        forbidden = client.post(
+            "/stable-audio/render",
+            json={
+                "prompt": "morph",
+                "mode": "morph",
+                "model": "stable-audio-3-local",
+                "init_audio_path": "/etc/hosts",
+            },
+        )
+        assert forbidden.status_code == 403
+        assert forbidden.json()["error"] == "forbidden"
+
+        # web server _respond also maps error=="forbidden" -> 403
+        from oram.web.server import _respond
+
+        web_forbidden = _respond({"status": "error", "error": "forbidden", "message": "denied"})
+        assert web_forbidden.status_code == 403
+
         # /stable-audio/render busy -> 409
         service.layers.assign_buffer(service.layers.layers[0], np.zeros((4410, 2), dtype=np.float32))
         service.layers.layers[0].state = LayerState.RECORDING
