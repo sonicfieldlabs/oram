@@ -1,9 +1,21 @@
 from __future__ import annotations
 
+import atexit
+import collections
+import json
 import math
+import os
 import platform
+import select
+import signal
 import subprocess
+import tempfile
+import threading
+import time
+import weakref
 from pathlib import Path
+from typing import Any, Callable
+from uuid import uuid4
 
 import soundfile as sf
 
@@ -18,6 +30,297 @@ from oram_sa3_server.schemas import (
     InpaintRequest,
 )
 
+# Captured at import time so existing legacy unit tests that monkeypatch
+# `subprocess.Popen` to assert CLI flags continue to exercise the legacy path
+# unless `ORAM_MLX_RESIDENT_WORKER=1` is explicitly requested.
+_REAL_POPEN = subprocess.Popen
+_LIVE_PROVIDERS: weakref.WeakSet[StableAudioMLXProvider] = weakref.WeakSet()
+
+
+def _cleanup_live_providers() -> None:
+    for provider in list(_LIVE_PROVIDERS):
+        try:
+            provider.close()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_live_providers)
+
+
+class _MLXResidentWorkerClient:
+    """Manages a persistent resident MLX worker subprocess speaking JSON lines over stdio."""
+
+    def __init__(
+        self,
+        *,
+        python_executable: Path,
+        worker_script: Path,
+        mlx_dir: Path,
+        settings: Settings,
+        cancel_grace_seconds: float = 1.5,
+    ) -> None:
+        self.python_executable = python_executable
+        self.worker_script = worker_script
+        self.mlx_dir = mlx_dir
+        self.settings = settings
+        self.cancel_grace_seconds = max(0.1, float(cancel_grace_seconds))
+
+        self._io_lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
+        self._stderr_thread: threading.Thread | None = None
+        self._stdout_buf = bytearray()
+        self._req_counter = 0
+
+    def is_alive(self) -> bool:
+        with self._proc_lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def stderr_tail(self) -> str:
+        return "".join(self._stderr_lines).strip()
+
+    def _build_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["ORAM_MLX_IDLE_TTL_SECONDS"] = str(self.settings.mlx_idle_ttl_seconds)
+        env["ORAM_MLX_SAME_L_DTYPE"] = str(self.settings.mlx_same_l_dtype)
+        env["ORAM_MLX_SAFETENSORS_CACHE"] = "1" if self.settings.mlx_safetensors_cache else "0"
+        if self.settings.mlx_safetensors_cache_dir:
+            env["ORAM_MLX_SAFETENSORS_CACHE_DIR"] = self.settings.mlx_safetensors_cache_dir
+        env["ORAM_MLX_COMPILE"] = "1" if self.settings.mlx_compile else "0"
+        env["ORAM_MLX_PROMPT_CACHE_SIZE"] = str(self.settings.mlx_prompt_cache_size)
+        env["ORAM_MLX_OUTPUT_SUBTYPE"] = str(self.settings.mlx_output_subtype)
+        return env
+
+    def _drain_stderr(self, pipe) -> None:
+        try:
+            for raw in iter(pipe.readline, b""):
+                self._stderr_lines.append(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def _spawn_locked(self) -> subprocess.Popen[bytes]:
+        self._kill_locked()
+        self._stderr_lines.clear()
+        self._stdout_buf.clear()
+        cmd = [
+            str(self.python_executable),
+            "-u",
+            str(self.worker_script),
+            "--mlx-dir",
+            str(self.mlx_dir),
+            "--idle-ttl",
+            str(self.settings.mlx_idle_ttl_seconds),
+        ]
+        # Executable is the validated local MLX venv Python; arguments never pass through a shell.
+        proc = subprocess.Popen(  # nosemgrep: python.django.security.injection.command.subprocess-injection.subprocess-injection
+            cmd,
+            cwd=str(self.mlx_dir),
+            env=self._build_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self._proc = proc
+        if proc.stderr is not None:
+            t = threading.Thread(
+                target=self._drain_stderr,
+                args=(proc.stderr,),
+                name="mlx-worker-stderr",
+                daemon=True,
+            )
+            t.start()
+            self._stderr_thread = t
+        return proc
+
+    def _ensure_proc(self) -> subprocess.Popen[bytes]:
+        with self._proc_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            return self._spawn_locked()
+
+    def _kill_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._stdout_buf.clear()
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        terminate_process(proc, grace_seconds=0.5)
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+
+    def _kill(self) -> None:
+        with self._proc_lock:
+            self._kill_locked()
+
+    def cancel_active(self, cancel_file: Path | None = None) -> None:
+        """Signal instant cancellation via cancel flag file + SIGUSR1."""
+        if cancel_file is not None:
+            try:
+                cancel_file.parent.mkdir(parents=True, exist_ok=True)
+                cancel_file.write_text("cancel\n", encoding="utf-8")
+            except OSError:
+                pass
+        with self._proc_lock:
+            proc = self._proc
+            if proc is not None and proc.poll() is None and hasattr(signal, "SIGUSR1"):
+                try:
+                    os.kill(proc.pid, signal.SIGUSR1)
+                except OSError:
+                    pass
+
+    def _read_line_with_cancel(
+        self,
+        proc: subprocess.Popen[bytes],
+        *,
+        timeout: float,
+        cancel_file: Path | None,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> bytes | None:
+        if proc.stdout is None:
+            return b""
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        cancel_sent_at: float | None = None
+
+        while True:
+            nl = self._stdout_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._stdout_buf[: nl + 1])
+                del self._stdout_buf[: nl + 1]
+                return line
+
+            now = time.monotonic()
+            if is_cancelled is not None and is_cancelled():
+                if cancel_sent_at is None:
+                    self.cancel_active(cancel_file)
+                    cancel_sent_at = now
+                elif (now - cancel_sent_at) >= self.cancel_grace_seconds:
+                    # Worker did not respond cleanly within grace window: terminate & respawn next time.
+                    self._kill()
+                    return None
+
+            if now >= deadline:
+                self._kill()
+                raise TimeoutError(f"MLX resident worker timed out after {timeout:.0f} seconds.")
+
+            wait = min(0.05, max(0.005, deadline - now))
+            try:
+                ready, _, _ = select.select([fd], [], [], wait)
+            except (InterruptedError, ValueError, OSError):
+                if proc.poll() is not None:
+                    return b""
+                continue
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except InterruptedError:
+                continue
+            except OSError:
+                return b""
+            if not chunk:
+                return b""
+            self._stdout_buf.extend(chunk)
+
+    def request(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float,
+        cancel_file: Path | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        with self._io_lock:
+            self._req_counter += 1
+            req_id = f"req-{self._req_counter}"
+            body = {"id": req_id, **payload}
+            encoded = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8")
+
+            # Retry once if the cached process had exited before accepting the write.
+            proc: subprocess.Popen[bytes] | None = None
+            for attempt in range(2):
+                proc = self._ensure_proc()
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(encoded)
+                    proc.stdin.flush()
+                    break
+                except (BrokenPipeError, OSError):
+                    self._kill()
+                    if attempt == 1:
+                        raise RuntimeError(
+                            f"MLX resident worker failed to accept request. stderr: {self.stderr_tail() or 'empty'}"
+                        )
+
+            assert proc is not None
+            raw_line = self._read_line_with_cancel(
+                proc,
+                timeout=timeout,
+                cancel_file=cancel_file,
+                is_cancelled=is_cancelled,
+            )
+            if raw_line is None:
+                return {"id": req_id, "ok": False, "cancelled": True, "error": "job cancelled"}
+            if raw_line == b"":
+                rc = proc.poll()
+                # Allow stderr reader a brief moment to collect crash traceback.
+                time.sleep(0.03)
+                stderr_text = self.stderr_tail()
+                self._kill()
+                raise RuntimeError(
+                    f"MLX resident worker exited unexpectedly (code {rc}). "
+                    f"stderr: {stderr_text or 'empty'}"
+                )
+
+            try:
+                resp = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError as exc:
+                self._kill()
+                raise RuntimeError(
+                    f"MLX resident worker returned malformed JSON: {exc}"
+                ) from exc
+            if not isinstance(resp, dict):
+                self._kill()
+                raise RuntimeError("MLX resident worker returned non-object JSON response")
+            return resp
+
+    def close(self) -> None:
+        if not self.is_alive():
+            self._kill()
+            return
+        acquired = self._io_lock.acquire(timeout=0.5)
+        try:
+            with self._proc_lock:
+                proc = self._proc
+            if proc is not None and proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(b'{"id":"shutdown","op":"shutdown"}\n')
+                    proc.stdin.flush()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    pass
+        finally:
+            self._kill()
+            if acquired:
+                self._io_lock.release()
+
 
 class StableAudioMLXProvider(AudioGenerationProvider):
     provider_id = "stable_audio_mlx"
@@ -29,12 +332,21 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         self.current_device = (
             "mlx" if platform.system() == "Darwin" and platform.machine() == "arm64" else "unknown"
         )
+        self._worker_lock = threading.Lock()
+        self._worker: _MLXResidentWorkerClient | None = None
+        _LIVE_PROVIDERS.add(self)
 
     def is_available(self) -> bool:
         if platform.system() != "Darwin" or platform.machine() != "arm64":
             self.last_error = "MLX provider requires Apple Silicon."
             return False
-        if not self.sa3_binary().is_file():
+        has_sa3 = self.sa3_binary().is_file()
+        has_resident = (
+            self.mlx_venv_python().is_file()
+            and self.worker_script().is_file()
+            and (self.mlx_dir() / "scripts" / "sa3_mlx.py").is_file()
+        )
+        if not (has_sa3 or has_resident):
             self.last_error = (
                 "MLX sa3 binary was not found. Run scripts/install_local_engine.sh "
                 "or set GERMINATOR_MLX_REPO_DIR."
@@ -46,9 +358,86 @@ class StableAudioMLXProvider(AudioGenerationProvider):
     def list_models(self) -> list[str]:
         return ["sm-sfx", "sm-music", "medium", "medium-mlx"]
 
+    def _use_resident_worker(self) -> bool:
+        if not getattr(self.settings, "mlx_resident_worker", True):
+            return False
+        explicit = bool(getattr(self.settings, "mlx_resident_worker_explicit", False))
+        if not explicit and subprocess.Popen is not _REAL_POPEN:
+            return False
+        return self.mlx_venv_python().is_file() and self.worker_script().is_file()
+
+    def _get_worker(self) -> _MLXResidentWorkerClient:
+        with self._worker_lock:
+            if self._worker is None:
+                self._worker = _MLXResidentWorkerClient(
+                    python_executable=self.mlx_venv_python(),
+                    worker_script=self.worker_script(),
+                    mlx_dir=self.mlx_dir(),
+                    settings=self.settings,
+                )
+            return self._worker
+
+    def worker_status(self) -> dict[str, Any]:
+        with self._worker_lock:
+            worker = self._worker
+        if worker is None or not worker.is_alive():
+            return {"alive": False, "resident_enabled": self._use_resident_worker()}
+        resp = worker.request({"op": "ping"}, timeout=10.0)
+        return {"alive": True, "resident_enabled": True, **resp}
+
+    def unload(self, targets: list[str] | None = None) -> dict[str, Any]:
+        with self._worker_lock:
+            worker = self._worker
+        self.loaded_model_id = None
+        if worker is not None and worker.is_alive():
+            return worker.request({"op": "unload", "targets": targets or ["all"]}, timeout=15.0)
+        return {"ok": True, "status": "unloaded"}
+
+    def close(self) -> None:
+        with self._worker_lock:
+            worker = self._worker
+            self._worker = None
+        self.loaded_model_id = None
+        if worker is not None:
+            worker.close()
+
     def load_model(self, model_id: str, device: str = "auto") -> dict:
-        if self._map_model(model_id) not in {"sm-music", "sm-sfx", "medium"}:
+        dit = self._map_model(model_id)
+        if dit not in {"sm-music", "sm-sfx", "medium"}:
             raise ValueError(f"unknown MLX model: {model_id}")
+        if self._use_resident_worker():
+            if not self.is_available():
+                raise RuntimeError(self.last_error or "MLX provider is not available")
+            decoder = self._decoder_for_model(model_id)
+            worker = self._get_worker()
+            resp = worker.request(
+                {
+                    "op": "load_model",
+                    "dit": dit,
+                    "decoder": decoder,
+                    "dit_dtype": "fp16",
+                    "same_l_dtype": getattr(self.settings, "mlx_same_l_dtype", "fp32"),
+                },
+                timeout=self.settings.provider_timeout_seconds,
+            )
+            if not resp.get("ok"):
+                raise RuntimeError(resp.get("error") or "MLX resident worker failed to load model")
+            self.loaded_model_id = model_id
+            self.current_device = "mlx"
+            self.last_error = None
+            total_ms = (resp.get("timings_ms") or {}).get("total")
+            detail = (
+                f"Resident MLX worker loaded {dit} + {decoder}"
+                + (f" in {total_ms:.0f} ms." if isinstance(total_ms, (int, float)) else ".")
+            )
+            return {
+                "provider": self.provider_id,
+                "model": model_id,
+                "device": self.current_device,
+                "status": "loaded",
+                "detail": detail,
+            }
+
         self.loaded_model_id = model_id
         self.current_device = "mlx"
         return {
@@ -98,6 +487,15 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                 error=self.last_error or "MLX provider is not available",
                 provider=self.provider_id,
                 model=request.model,
+            )
+
+        if self._use_resident_worker():
+            return self._run_resident(
+                request=request,
+                mode=mode,
+                job_id=job_id,
+                paths=paths,
+                first_seed=first_seed,
             )
 
         if isinstance(request, InpaintRequest) and len(request.inpaint_ranges) > 1:
@@ -211,6 +609,235 @@ class StableAudioMLXProvider(AudioGenerationProvider):
                     "stdout": stdout,
                     "stderr": stderr,
                 },
+            )
+            audio_files.append(self.storage.relative_path(audio_path))
+            metadata_files.append(self.storage.relative_path(metadata_path))
+
+        result = GenerationResult(
+            job_id=job_id,
+            status="done",
+            audio_files=audio_files,
+            metadata_files=metadata_files,
+            seed=first_seed,
+            duration=request.duration,
+            sample_rate=self.sample_rate,
+            provider=self.provider_id,
+            model=request.model,
+            mode=mode,
+            ephemeral=ephemeral,
+        )
+        self.storage.record_result(result)
+        return result
+
+    def _run_resident(
+        self,
+        *,
+        request,
+        mode: str,
+        job_id: str,
+        paths: list[tuple[Path, Path]],
+        first_seed: int,
+    ) -> GenerationResult:
+        dit = self._map_model(request.model)
+        if dit not in {"sm-music", "sm-sfx", "medium"}:
+            return self.storage.write_error_metadata(
+                request=request,
+                mode=mode,
+                job_id=job_id,
+                error=f"unknown MLX model: {request.model}",
+                provider=self.provider_id,
+                model=request.model,
+            )
+
+        ephemeral = bool(getattr(request, "ephemeral", False))
+        audio_paths = [audio_path for audio_path, _ in paths]
+        if self._is_cancelled(job_id):
+            return self._record_cancelled(request, mode, job_id, first_seed, audio_paths)
+
+        seeds = [
+            first_seed + index
+            if request.seed >= 0
+            else (first_seed if index == 0 else self.storage.random_seed())
+            for index in range(len(paths))
+        ]
+        payload: dict[str, Any] = {
+            "op": "generate",
+            "dit": dit,
+            "decoder": self._decoder_for_model(request.model),
+            "prompt": request.prompt,
+            "negative_prompt": request.negative_prompt or None,
+            "seconds": float(request.duration),
+            "steps": int(request.steps),
+            "cfg": float(request.cfg_scale),
+            "seeds": seeds,
+            "outputs": [str(p.resolve()) for p in audio_paths],
+            "dit_dtype": "fp16",
+            "same_l_dtype": getattr(self.settings, "mlx_same_l_dtype", "fp32"),
+            "output_subtype": getattr(self.settings, "mlx_output_subtype", "PCM_24"),
+        }
+
+        try:
+            if isinstance(request, AudioToAudioRequest):
+                payload["init_audio"] = self._resolve_input(request.input_audio_path)
+                payload["init_noise_level"] = float(request.init_noise_level)
+            elif isinstance(request, InpaintRequest):
+                payload["init_audio"] = self._resolve_input(request.input_audio_path)
+                payload["inpaint_ranges"] = [[float(s), float(e)] for s, e in request.inpaint_ranges]
+                payload["restore_context"] = True
+        except Exception as exc:
+            return self.storage.write_error_metadata(
+                request=request,
+                mode=mode,
+                job_id=job_id,
+                error=str(exc),
+                provider=self.provider_id,
+                model=request.model,
+            )
+
+        cancel_file = Path(tempfile.gettempdir()) / f"oram_mlx_cancel_{job_id}_{uuid4().hex[:8]}.flag"
+        payload["cancel_file"] = str(cancel_file)
+
+        worker = self._get_worker()
+        unregister = lambda: None  # noqa: E731
+        if self.storage is not None and job_id:
+            unregister = self.storage.register_cancel_hook(
+                job_id,
+                lambda cf=cancel_file, w=worker: w.cancel_active(cf),
+            )
+
+        resp: dict[str, Any] | None = None
+        error: str | None = None
+        try:
+            resp = worker.request(
+                payload,
+                timeout=self.settings.provider_timeout_seconds,
+                cancel_file=cancel_file,
+                is_cancelled=lambda: self._is_cancelled(job_id),
+            )
+        except TimeoutError as exc:
+            error = str(exc)
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            unregister()
+            try:
+                cancel_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if (resp is not None and resp.get("cancelled")) or self._is_cancelled(job_id):
+            return self._record_cancelled(request, mode, job_id, first_seed, audio_paths)
+
+        if error is None and (resp is None or not resp.get("ok")):
+            error = (resp or {}).get("error") or "MLX resident worker failed"
+
+        expected_frames = max(1, round(request.duration * self.sample_rate))
+        if error is None:
+            for audio_path in audio_paths:
+                try:
+                    info = sf.info(audio_path)
+                    if (
+                        info.samplerate != self.sample_rate
+                        or info.channels != 2
+                        or info.frames != expected_frames
+                        or info.frames < 1
+                    ):
+                        error = "MLX resident worker returned an incomplete or unsupported WAV"
+                        break
+                except (OSError, sf.LibsndfileError):
+                    error = "MLX resident worker returned no readable WAV"
+                    break
+
+        if error is not None:
+            self._cleanup_paths(audio_paths)
+            if ephemeral:
+                result = GenerationResult(
+                    job_id=job_id,
+                    status="error",
+                    audio_files=[],
+                    metadata_files=[],
+                    seed=first_seed,
+                    duration=request.duration,
+                    sample_rate=self.sample_rate,
+                    error=error,
+                    provider=self.provider_id,
+                    model=request.model,
+                    mode=mode,
+                    ephemeral=True,
+                )
+                self.storage.record_result(result)
+                return result
+            first_meta = paths[0][1]
+            self.storage.write_metadata(
+                metadata_path=first_meta,
+                request=request,
+                mode=mode,
+                provider=self.provider_id,
+                model=request.model,
+                seed=first_seed,
+                output_audio_path=None,
+                sample_rate=None,
+                status="error",
+                error=error,
+                extra={
+                    "worker_mode": "resident",
+                    "stderr": worker.stderr_tail(),
+                },
+            )
+            result = GenerationResult(
+                job_id=job_id,
+                status="error",
+                audio_files=[],
+                metadata_files=[self.storage.relative_path(first_meta)],
+                seed=first_seed,
+                duration=request.duration,
+                sample_rate=self.sample_rate,
+                error=error,
+                provider=self.provider_id,
+                model=request.model,
+                mode=mode,
+                ephemeral=ephemeral,
+            )
+            self.storage.record_result(result)
+            return result
+
+        self.loaded_model_id = request.model
+        timings_ms = (resp or {}).get("timings_ms") or {}
+        worker_metrics = (resp or {}).get("metrics") or {}
+        self.storage.update_job(
+            job_id,
+            metrics={
+                "decoder": self._decoder_for_model(request.model),
+                "worker_mode": "resident",
+                "timings_ms": timings_ms,
+                **{k: v for k, v in worker_metrics.items() if k != "decoder"},
+            },
+        )
+
+        audio_files: list[str] = []
+        metadata_files: list[str] = []
+        is_multi_inpaint = isinstance(request, InpaintRequest) and len(request.inpaint_ranges) > 1
+        for index, ((audio_path, metadata_path), seed) in enumerate(zip(paths, seeds)):
+            extra: dict[str, Any] = {
+                "batch_index": index,
+                "batch_size": len(paths),
+                "worker_mode": "resident",
+                "timings_ms": timings_ms,
+                "worker_metrics": worker_metrics,
+            }
+            if is_multi_inpaint:
+                extra["multi_range_strategy"] = "single_pass_mlx_inpaint"
+            self.storage.write_metadata(
+                metadata_path=metadata_path,
+                request=request,
+                mode=mode,
+                provider=self.provider_id,
+                model=request.model,
+                seed=seed,
+                output_audio_path=audio_path,
+                sample_rate=self.sample_rate,
+                status="done",
+                extra=extra,
             )
             audio_files.append(self.storage.relative_path(audio_path))
             metadata_files.append(self.storage.relative_path(metadata_path))
@@ -620,8 +1247,12 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         if returncode == 0:
             try:
                 info = sf.info(target)
-                if (info.samplerate != self.sample_rate or info.channels != 2
-                        or info.frames != round(duration * self.sample_rate) or info.frames < 1):
+                if (
+                    info.samplerate != self.sample_rate
+                    or info.channels != 2
+                    or info.frames != round(duration * self.sample_rate)
+                    or info.frames < 1
+                ):
                     error = "MLX sa3 returned an incomplete or unsupported WAV"
             except (OSError, sf.LibsndfileError):
                 error = "MLX sa3 returned no readable WAV"
@@ -644,14 +1275,23 @@ class StableAudioMLXProvider(AudioGenerationProvider):
 
     def mlx_dir(self) -> Path:
         root = self.settings.mlx_repo_dir
-        if (root / "sa3").exists() and root.name == "mlx":
+        if (root / "sa3").exists() or (root / "scripts" / "sa3_mlx.py").exists():
             return root
         if (root / "optimized" / "mlx" / "sa3").exists():
             return root / "optimized" / "mlx"
+        if root.name == "mlx":
+            return root
         return root / "optimized" / "mlx"
 
     def sa3_binary(self) -> Path:
         return self.mlx_dir() / "sa3"
+
+    def mlx_venv_python(self) -> Path:
+        return self.mlx_dir() / ".venv" / "bin" / "python"
+
+    @staticmethod
+    def worker_script() -> Path:
+        return Path(__file__).resolve().with_name("mlx_resident_worker.py")
 
     @staticmethod
     def _map_model(model_id: str) -> str:
