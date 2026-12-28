@@ -21,10 +21,21 @@ from scipy.signal import butter, sosfilt, sosfiltfilt
 from oram.dsp.safety import sanitize_signal
 
 
-def _zero_phase_channel(sos_half: np.ndarray, sos_full: np.ndarray, channel: np.ndarray) -> np.ndarray:
-    """forward-backward with the half-order design; single pass of the full
-    design when the signal is too short for filtfilt padding."""
-    if channel.shape[0] >= max(16, sos_half.shape[0] * 9):
+def _zero_phase_channel(
+    sos_half: np.ndarray,
+    sos_full: np.ndarray,
+    channel: np.ndarray,
+    *,
+    loop: bool = False,
+    pad: int = 0,
+) -> np.ndarray:
+    """forward-backward with the half-order design; circularly padded for
+    seamless loops when loop=True, or single pass when too short."""
+    n = channel.shape[0]
+    if loop and pad > 0 and n > 0:
+        padded = np.pad(channel, (pad, pad), mode="wrap")
+        return sosfiltfilt(sos_half, padded, padlen=0)[pad:pad + n].astype(np.float32)
+    if n >= max(16, sos_half.shape[0] * 9):
         try:
             return sosfiltfilt(sos_half, channel).astype(np.float32)
         except ValueError:
@@ -74,13 +85,29 @@ def _forward_backward_cutoff(cutoff_norm: float, half_order: int, btype: str) ->
     return float(2.0 * np.arctan(omega) / np.pi)
 
 
-def _apply_butterworth(buffer: np.ndarray, order: int, cutoff_norm: float, btype: str,
-                       gain: float = 1.0) -> np.ndarray:
+def _apply_butterworth(
+    buffer: np.ndarray,
+    order: int,
+    cutoff_norm: float,
+    btype: str,
+    sample_rate: int = 44100,
+    loop: bool = True,
+    gain: float = 1.0,
+) -> np.ndarray:
     half_order = max(1, order // 2)
     half = butter(half_order, _forward_backward_cutoff(cutoff_norm, half_order, btype), btype=btype,
                   output="sos")
     full = butter(max(1, order), cutoff_norm, btype=btype, output="sos")
-    return _apply_per_channel(buffer, lambda ch: _zero_phase_channel(half, full, ch), gain)
+    pad = 0
+    if loop:
+        max_radius = max(max(abs(np.roots(row[3:]))) for row in half)
+        ring = int(np.ceil(-10.0 / np.log(np.clip(max_radius, 1e-9, 1.0 - 1e-9))))
+        pad = max(16, min(ring, sample_rate * 2))
+    return _apply_per_channel(
+        buffer,
+        lambda ch: _zero_phase_channel(half, full, ch, loop=loop, pad=pad),
+        gain,
+    )
 
 
 def _apply_resonant(buffer: np.ndarray, sos: np.ndarray, sample_rate: int, loop: bool,
@@ -138,7 +165,7 @@ def lowpass(
 
     nyquist = sample_rate / 2
     cutoff_norm = min(max(1.0, cutoff_hz) / nyquist, 0.99)
-    return _apply_butterworth(buffer, order, cutoff_norm, "low")
+    return _apply_butterworth(buffer, order, cutoff_norm, "low", sample_rate=sample_rate, loop=loop)
 
 
 def highpass(
@@ -158,7 +185,9 @@ def highpass(
 
     nyquist = sample_rate / 2
     cutoff_norm = min(max(1.0, cutoff_hz) / nyquist, 0.99)
-    return _apply_butterworth(buffer, order, cutoff_norm, "high", gain_reduction)
+    return _apply_butterworth(
+        buffer, order, cutoff_norm, "high", sample_rate=sample_rate, loop=loop, gain=gain_reduction,
+    )
 
 
 def bandpass(

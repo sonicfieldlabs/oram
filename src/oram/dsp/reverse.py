@@ -8,6 +8,9 @@ import numpy as np
 def reverse(buffer: np.ndarray) -> np.ndarray:
     """reverse audio buffer along the time axis.
 
-    preserves channel layout. returns a new array.
+    preserves channel layout. returns a new finite array.
     """
-    return np.flip(buffer, axis=0).copy()
+    result = np.flip(buffer, axis=0).copy()
+    if result.size > 0 and not np.isfinite(result).all():
+        np.nan_to_num(result, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    return result

@@ -55,6 +55,8 @@ def spatial_wide(
     sample_rate: int = 44100,
     width: float = 1.5,
     haas_ms: float = 12.0,
+    *,
+    loop: bool = True,
 ) -> np.ndarray:
     """widen the stereo image: Haas offset + mid/side widening.
 
@@ -67,8 +69,11 @@ def spatial_wide(
         return audio
 
     haas = max(1, min(int(haas_ms * sample_rate / 1000.0), n - 1))
-    delayed_left = np.zeros(n, dtype=np.float32)
-    delayed_left[haas:] = audio[:-haas, 1]
+    if loop:
+        delayed_left = np.roll(audio[:, 1], haas)
+    else:
+        delayed_left = np.zeros(n, dtype=np.float32)
+        delayed_left[haas:] = audio[:-haas, 1]
     wide = audio.copy()
     wide[:, 0] += delayed_left * 0.2
 

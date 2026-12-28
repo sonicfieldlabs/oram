@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 
 from oram.dsp.safety import sanitize_signal
-from oram.dsp.util import equal_power_mix
+from oram.dsp.util import linear_mix
 
 
 def bitcrush(
@@ -39,4 +39,4 @@ def bitcrush(
     levels = float(2 ** (bits - 1))
     crushed = np.round(crushed * levels) / levels
 
-    return sanitize_signal(equal_power_mix(dry, crushed.astype(np.float32), wet))
+    return sanitize_signal(linear_mix(dry, crushed.astype(np.float32), wet))

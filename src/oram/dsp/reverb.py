@@ -57,6 +57,27 @@ def _reverb_channel(
     return wet
 
 
+def _reverb_block(
+    x: np.ndarray,
+    sample_rate: int,
+    feedback: float,
+    damp: float,
+) -> np.ndarray:
+    """Batched multi-channel Freeverb network sharing 2D lfilter passes."""
+    scale = sample_rate / 44100.0
+    channels = x.shape[1]
+    spreads = [_STEREO_SPREAD if ch % 2 == 1 else 0 for ch in range(channels)]
+    wet = np.zeros_like(x)
+    for base in _COMB_DELAYS_44K:
+        delays = [max(1, int(round((base + s) * scale))) for s in spreads]
+        wet += feedback_comb(x, delays, feedback, damp)
+    wet /= len(_COMB_DELAYS_44K)
+    for base in _ALLPASS_DELAYS_44K:
+        delays = [max(1, int(round((base + s) * scale))) for s in spreads]
+        wet = allpass_diffuser(wet, delays, 0.5)
+    return wet
+
+
 def render_reverb_tail(
     buffer: np.ndarray,
     wet: float = 0.3,
@@ -90,12 +111,7 @@ def _render_wet(dry: np.ndarray, decay: str, sample_rate: int, width: float,
     x = np.zeros((padded_len, channels), dtype=np.float32)
     body_len = min(dry.shape[0], max(0, padded_len - predelay))
     x[predelay:predelay + body_len] = dry[:body_len]
-    wet_sig = np.zeros_like(x)
-    for ch in range(channels):
-        spread = _STEREO_SPREAD if ch % 2 == 1 else 0
-        wet_sig[:, ch] = _reverb_channel(
-            np.ascontiguousarray(x[:, ch]), sample_rate, feedback, damp, spread
-        )
+    wet_sig = _reverb_block(x, sample_rate, feedback, damp)
 
     if channels == 2 and width < 1.0:
         mid = (wet_sig[:, 0] + wet_sig[:, 1]) * 0.5

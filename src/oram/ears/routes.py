@@ -19,7 +19,7 @@ from typing import Protocol
 
 import numpy as np
 
-from oram.ears.analyzer import AnalysisResult, analyze_buffer
+from oram.ears.analyzer import AnalysisResult, analysis_mono, analyze_buffer
 
 log = logging.getLogger(__name__)
 
@@ -125,13 +125,22 @@ class TechnicalRoute:
     _cache: OrderedDict[tuple, ListeningReport] = OrderedDict()
 
     def _measure(self, buffer, sample_rate, key=None):
-        analysis = analyze_buffer(buffer, sample_rate)
+        mono, retention = analysis_mono(buffer) if buffer.size else (np.empty(0, dtype=np.float32), 1.0)
+        flux = None
+        if len(mono) > 1024:
+            from oram.ears.musical_features import _spectral_flux_envelope
+
+            flux = _spectral_flux_envelope(mono, sample_rate)
+        try:
+            analysis = analyze_buffer(buffer, sample_rate, mono=mono, mono_retention=retention, flux=flux)
+        except TypeError:
+            analysis = analyze_buffer(buffer, sample_rate)
         duration = len(buffer) / sample_rate
 
-        # extract concrete musical features
+        # extract concrete musical features sharing (mono, flux)
         try:
             from oram.ears.musical_features import extract_musical_features
-            mf = extract_musical_features(buffer, sample_rate)
+            mf = extract_musical_features(buffer, sample_rate, mono=mono, flux=flux)
         except Exception:
             key = None
             log.warning("musical feature extraction failed", exc_info=True)
@@ -306,13 +315,21 @@ class TechnicalRoute:
 
         # ── possible source inference from feature combinations ──
         channels = buffer.T if buffer.ndim == 2 else (buffer,)
+        speech_cues = (
+            analysis.onset_density >= 1.5
+            and analysis.silence_ratio >= 0.08
+            and analysis.dynamic_range_db >= 8.0
+            and not (mf.bpm_confidence > 0.5 and crest > 5.0)
+        )
         if not buffer.size or all(channel.max() == channel.min() for channel in channels):
             tech.possible_source = "silence" if not analysis.peak else "constant offset"
             tech.texture = tech.pitch_tendency = "none"
             tech.pitch_confidence = 0.0
         elif mf.pitch_confidence > 0.9 and len(mf.harmonic_ratios) == 1 and crest < 2:
             tech.possible_source = "sustained tone"
-        elif tech.contains_speech or (sf < 0.15 and 200 < centroid < 3000 and zcr < 3000):
+        elif tech.contains_speech or (
+            sf < 0.15 and 200 < centroid < 3000 and zcr < 3000 and speech_cues
+        ):
             tech.possible_source = "voice or speech"
             tech.contains_voice = True
         elif crest > 5 and mf.bpm_confidence > 0.3:
@@ -331,7 +348,7 @@ class TechnicalRoute:
             tech.possible_source = "wind / breath / environmental noise"
         elif sf > 0.25 and analysis.onset_density < 1:
             tech.possible_source = "ambient noise floor"
-        elif 500 < centroid < 2000 and sf < 0.2:
+        elif 500 <= centroid <= 3000 and sf < 0.2:
             tech.possible_source = "tonal instrument or resonant body"
         else:
             tech.possible_source = "unclassified sound material"

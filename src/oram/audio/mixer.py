@@ -35,7 +35,14 @@ import numpy as np
 # Resolve NumPy's lazy FFT import before any audio callback is possible.
 from numpy.fft import irfft, rfft
 
-from oram.audio.transport import PHASE_EPSILON, Playback, antialias_key, playback_transport, waiting_for_filter
+from oram.audio.transport import (
+    LIVE_FILTER_LIMIT,
+    PHASE_EPSILON,
+    Playback,
+    antialias_key,
+    playback_transport,
+    waiting_for_filter,
+)
 from oram.types import LayerMode, LoopLayer
 
 # limiter release time constant (seconds): the gain recovers ~63% of the way
@@ -43,12 +50,11 @@ from oram.types import LayerMode, LoopLayer
 LIMITER_RELEASE_SECONDS = 0.15
 
 
-# Source frames per tile, independent of take length. The archive schema
-# permits up to 2048x (+120 semitones and +1200 cents). Two settling
-# margins surround each periodic tile, plus four interpolation neighbours.
+# Source frames per tile, independent of take length. Live cold-cache
+# filtering is bounded by LIVE_FILTER_LIMIT (8x); higher speeds use the
+# offline prepared cache or grow lazily if invoked offline.
 _TILE = 65536
-_MAX_SPEED = 2048
-_FFT_MAX = 1 << (_TILE + 3 + 2 * 32 * _MAX_SPEED).bit_length()
+_FFT_MAX = 1 << (_TILE + 3 + 2 * 32 * int(LIVE_FILTER_LIMIT)).bit_length()
 # Sample the bilinear frequency mapping once. Every smaller transform
 # takes an integer stride through this same table, including Nyquist.
 _WARP = np.tan(np.linspace(0, math.pi / 2, _FFT_MAX // 2 + 1)) ** 12
@@ -60,7 +66,8 @@ class MixerWorkspace:
     """pre-allocated arrays for the audio callback.
 
     constructed once at engine start.  the mixer fills these in-place
-    instead of allocating per-callback.
+    instead of allocating per-callback.  Cold-cache FFT buffers are
+    allocated lazily on first use (sized for LIVE_FILTER_LIMIT, not 2048x).
     """
 
     master: np.ndarray   # (max_block, channels), float32
@@ -70,16 +77,18 @@ class MixerWorkspace:
     scratch_next2: np.ndarray  # (max_block, channels), float32 — p3
     poly_a: np.ndarray   # (max_block, channels), float32 — cubic temp
     poly_b: np.ndarray   # (max_block, channels), float32 — cubic temp
+    poly_c: np.ndarray   # (max_block, channels), float32 — cubic temp
     frame_offsets: np.ndarray  # (max_block,), float64
     positions: np.ndarray  # (max_block,), float64 — block-relative read positions
     fractions: np.ndarray  # (max_block,), float64 — floor of positions / fade temp
     interp: np.ndarray  # (max_block,), float32 — Catmull-Rom fraction t
     gains: np.ndarray  # (max_block,), float32
+    limiter_scratch: np.ndarray  # (max_block,), float32 — peak abs temp
     over: np.ndarray
-    window: np.ndarray
-    spectrum: np.ndarray
-    response: np.ndarray
-    cold: np.ndarray
+    window: np.ndarray | None
+    spectrum: np.ndarray | None
+    response: np.ndarray | None
+    cold: np.ndarray | None
     indices: np.ndarray  # (max_block,), intp
     prev_indices: np.ndarray   # (max_block,), intp
     next_indices: np.ndarray   # (max_block,), intp
@@ -101,21 +110,38 @@ class MixerWorkspace:
             scratch_next2=_f2(),
             poly_a=_f2(),
             poly_b=_f2(),
+            poly_c=_f2(),
             frame_offsets=np.arange(max_block, dtype=np.float64),
             positions=np.zeros(max_block, dtype=np.float64),
             fractions=np.zeros(max_block, dtype=np.float64),
             interp=np.zeros(max_block, dtype=np.float32),
             gains=np.zeros(max_block, dtype=np.float32),
+            limiter_scratch=np.zeros(max_block, dtype=np.float32),
             over=np.zeros(max_block, dtype=bool),
-            cold=np.empty((_TILE + 4, channels), np.float32),
-            window=np.empty(_FFT_MAX, np.float64),
-            spectrum=np.empty(_FFT_MAX // 2 + 1, np.complex128),
-            response=np.empty(_FFT_MAX // 2 + 1, np.float64),
+            cold=None,
+            window=None,
+            spectrum=None,
+            response=None,
             indices=_idx(),
             prev_indices=_idx(),
             next_indices=_idx(),
             next2_indices=_idx(),
         )
+
+    def ensure_cold(self, size: int, width: int, channels: int) -> None:
+        """Lazily allocate or grow cold-cache FFT scratch buffers."""
+        max_block = self.master.shape[0]
+        live_size = min(_TILE, math.ceil(max_block * LIVE_FILTER_LIMIT)) + 4
+        live_pad = max(256, math.ceil(32 * LIVE_FILTER_LIMIT))
+        live_width = 1 << (live_size + 2 * live_pad - 1).bit_length()
+        need_size = max(size, live_size)
+        need_width = max(width, live_width)
+        if self.cold is None or self.cold.shape[0] < need_size or self.cold.shape[1] != channels:
+            self.cold = np.empty((need_size, channels), np.float32)
+        if self.window is None or len(self.window) < need_width:
+            self.window = np.empty(need_width, np.float64)
+            self.spectrum = np.empty(need_width // 2 + 1, np.complex128)
+            self.response = np.empty(need_width // 2 + 1, np.float64)
 
 
 class Mixer:
@@ -160,7 +186,8 @@ class Mixer:
             self._apply_swap_fade(layer, block)
             self._apply_volume_inplace(block, layer.volume)
             self._apply_pan_inplace(block, layer.pan)
-            layer.output_level = max(float(block.max()), -float(block.min()))
+            peak = max(float(block.max()), -float(block.min()))
+            layer.output_level = peak if math.isfinite(peak) else 0.0
             master += block
 
         self._apply_limiter_inplace(master)
@@ -199,7 +226,8 @@ class Mixer:
             if not self.realtime:
                 self._apply_volume_inplace(block, volume)
                 self._apply_pan_inplace(block, pan)
-            layer.output_level = max(float(block.max()), -float(block.min()))
+            peak = max(float(block.max()), -float(block.min()))
+            layer.output_level = peak if math.isfinite(peak) else 0.0
             master += block
 
         self._apply_limiter_inplace(master, workspace)
@@ -380,10 +408,15 @@ class Mixer:
             phase = playback.phase + offset * speed
             size = math.ceil(count * speed) + 4
             width = 1 << (size + 2 * pad - 1).bit_length()
+            workspace.ensure_cold(size, width, channels)
             window = workspace.window[:width]
             spectrum = workspace.spectrum[:width // 2 + 1]
             response = workspace.response[:len(spectrum)]
-            np.multiply(_WARP[::_FFT_MAX // width], scale, out=response)
+            if width <= _FFT_MAX:
+                warp = _WARP[::_FFT_MAX // width]
+            else:
+                warp = np.tan(np.linspace(0, math.pi / 2, width // 2 + 1)) ** 12
+            np.multiply(warp, scale, out=response)
             response += 1
             np.reciprocal(response, out=response)
             base = math.floor(phase) - pad - 1
@@ -457,6 +490,7 @@ class Mixer:
         p3 = workspace.scratch_next2[:block_size]
         poly_a = workspace.poly_a[:block_size]
         poly_b = workspace.poly_b[:block_size]
+        poly_c = workspace.poly_c[:block_size]
 
         # positions = phase + i*speed. The integer part of the phase stays an
         # exact integer and only the block-local remainder is floating point,
@@ -512,15 +546,10 @@ class Mixer:
         poly_a -= p0                          # c3
 
         np.multiply(p0, np.float32(2.0), out=poly_b)
-        poly_b -= out
-        poly_b -= out
-        poly_b -= out
-        poly_b -= out
-        poly_b -= out                         # 2p0 − 5p1
-        poly_b += p2
-        poly_b += p2
-        poly_b += p2
-        poly_b += p2                          # + 4p2
+        np.multiply(out, np.float32(5.0), out=poly_c)
+        poly_b -= poly_c                      # 2p0 − 5p1
+        np.multiply(p2, np.float32(4.0), out=poly_c)
+        poly_b += poly_c                      # + 4p2
         poly_b -= p3                          # c2
 
         np.subtract(p2, p0, out=p3)           # reuse p3 as c1
@@ -645,7 +674,7 @@ class Mixer:
             magnitude = workspace.interp[:n]
             np.abs(block if block.ndim == 1 else block[:, 0], out=magnitude)
             if block.ndim > 1 and block.shape[1] > 1:
-                other = workspace.fractions[:n]
+                other = workspace.limiter_scratch[:n]
                 for channel in range(1, block.shape[1]):
                     np.abs(block[:, channel], out=other)
                     np.maximum(magnitude, other, out=magnitude)
@@ -654,6 +683,20 @@ class Mixer:
         else:
             magnitude = np.max(np.abs(block), axis=1)
         peak = float(magnitude.max())
+        if not math.isfinite(peak):
+            np.nan_to_num(block, copy=False, nan=0.0, posinf=threshold, neginf=-threshold)
+            if workspace is not None:
+                np.abs(block if block.ndim == 1 else block[:, 0], out=magnitude)
+                if block.ndim > 1 and block.shape[1] > 1:
+                    other = workspace.limiter_scratch[:n]
+                    for channel in range(1, block.shape[1]):
+                        np.abs(block[:, channel], out=other)
+                        np.maximum(magnitude, other, out=magnitude)
+            elif block.ndim == 1:
+                magnitude = np.abs(block)
+            else:
+                magnitude = np.max(np.abs(block), axis=1)
+            peak = float(magnitude.max())
 
         ramp_end = n
         if peak * previous > threshold:

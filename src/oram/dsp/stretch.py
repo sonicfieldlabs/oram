@@ -7,9 +7,12 @@ locking) so a loop can stretch or transpose without losing its length.
 
 from __future__ import annotations
 
+import math
 import os
 
 import numpy as np
+
+from oram.dsp.safety import sanitize_signal
 
 _EPS = 1e-12
 
@@ -39,7 +42,11 @@ def time_stretch(
     ratio > 1.0 = longer, ratio < 1.0 = shorter.  phase-locked vocoder;
     falls back to a plain copy for degenerate inputs.
     """
+    if not math.isfinite(ratio):
+        ratio = 1.0
     ratio = float(max(0.25, min(4.0, ratio)))
+    if buffer.size > 0 and not np.isfinite(buffer).all():
+        buffer = sanitize_signal(buffer, peak=0)
     if ratio == 1.0 or buffer.shape[0] == 0:
         return buffer.astype(np.float32, copy=True)
 
@@ -150,6 +157,8 @@ def _stretch_linked(buffer, ratio, rate, size):
     centre from it so rounding never accumulates across long recordings.
     """
     x = np.asarray(buffer, np.float32).reshape(len(buffer), -1)
+    if x.size > 0 and not np.isfinite(x).all():
+        x = np.nan_to_num(x, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
     length = max(1, round(len(x) * ratio))
     if len(x) < 4:
         return x[np.minimum((np.arange(length) / ratio).astype(int), len(x) - 1)].reshape(
