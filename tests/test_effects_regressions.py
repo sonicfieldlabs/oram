@@ -29,7 +29,12 @@ def test_trim_gives_a_single_stereo_event_equal_margins():
 
 def test_modulated_delay_interpolates_from_silence():
     x = np.array([0.5, -0.25, 0, 0], dtype="f")
-    np.testing.assert_allclose(modulated_delay_read(x, np.full(len(x), 1.5)), [0, 0.25, 0.125, -0.125])
+    # 4-point Catmull-Rom with loop=False interpolates smoothly from silence
+    # rather than holding x[0] or pre-ringing before pos=-1.
+    np.testing.assert_allclose(
+        modulated_delay_read(x, np.full(len(x), 1.5), loop=False),
+        [0.0, 0.296875, 0.140625, -0.171875],
+    )
 
 
 @pytest.mark.parametrize("effect", [chorus, flanger])
@@ -178,10 +183,15 @@ def test_stutter_crossfades_both_ends_without_level_dips():
 def test_bad_samples_do_not_silence_valid_audio(mode):
     x = np.array([0.25, np.nan, 0, -0.25, np.inf, -np.inf], dtype="f")
     clean = np.where(np.isfinite(x), x, 0)
-    for effect in (lambda y: normalize(y, mode=mode), lowpass):
+    for effect in (lambda y: normalize(y, mode=mode), lambda y: lowpass(y, loop=False)):
         out = effect(x)
         assert abs(out).max() > 0.01
         np.testing.assert_array_equal(out, effect(clean))
+    # Circular loop=True on a 6-sample zero-mean periodic wave (7.35 kHz at 44.1 kHz)
+    # attenuates above 2 kHz cleanly without silencing or differing from clean input.
+    loop_out = lowpass(x, loop=True)
+    assert abs(loop_out).max() > 1e-3
+    np.testing.assert_array_equal(loop_out, lowpass(clean, loop=True))
 
 
 def test_near_applies_the_presence_shelf_once():

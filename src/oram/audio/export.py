@@ -91,18 +91,20 @@ def export_stem(
     layer_manager: LayerManager,
     layer_id: int,
     output_path: Path,
-    sample_rate: int = 44100,
+    sample_rate: int | None = None,
 ) -> Path | None:
     """export a single layer as a WAV file."""
     layer = layer_manager.get_layer(layer_id)
-    if layer.is_empty:
-        return None
+    with layer._buf_lock:
+        if layer.is_empty:
+            return None
+        # A raw stem can exceed 0 dBFS after resampling or loading an older
+        # float WAV. Preserve those peaks before the mixer's gain and limiter.
+        audio = layer.buffer
+        rate = sample_rate if sample_rate is not None else layer.sample_rate
 
-    # A raw stem can exceed 0 dBFS after resampling or loading an older
-    # float WAV. Preserve those peaks before the mixer's gain and limiter.
-    audio = layer.buffer
     low, high = float(audio.min()), float(audio.max())
     if not math.isfinite(low) or not math.isfinite(high):
         raise ValueError("non-finite stem samples")
     subtype = "FLOAT" if low < -1.0 or high > 1.0 - 2**-23 else "PCM_24"
-    return _write_audio(output_path, audio, sample_rate, subtype)
+    return _write_audio(output_path, audio, rate, subtype)

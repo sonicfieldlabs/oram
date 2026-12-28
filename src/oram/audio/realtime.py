@@ -12,6 +12,7 @@ File I/O, take publication and full-region filtering run on other threads.
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -440,7 +441,15 @@ class RealAudioEngine:
 
         # input: capture for recording and level metering
         if indata is not None:
-            self._input_level = max(float(indata[:frames].max()), -float(indata[:frames].min())) if frames else 0.0
+            in_slice = indata[:frames]
+            in_peak = max(float(in_slice.max()), -float(in_slice.min())) if frames else 0.0
+            if not math.isfinite(in_peak):
+                if in_slice.flags.writeable:
+                    np.nan_to_num(in_slice, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                else:
+                    in_slice = np.nan_to_num(in_slice, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+                in_peak = max(float(in_slice.max()), -float(in_slice.min())) if frames else 0.0
+            self._input_level = in_peak
 
             capture_id = self._capture_id
             if self._recording and not self._auto_stop_pending:
@@ -450,7 +459,7 @@ class RealAudioEngine:
                             if self._overdub_anchor_pending:
                                 self._anchor_overdub(time_info)
                             remaining = self._record_max_samples - self._record_ring.samples_written
-                            self._record_ring.write(indata[:min(frames, remaining)])
+                            self._record_ring.write(in_slice[:min(frames, remaining)])
                             if frames >= remaining or self._record_ring.is_full:
                                 self._auto_stop_pending = True
                                 self._maintenance_wake.set()
@@ -466,11 +475,11 @@ class RealAudioEngine:
                     try:
                         if self._command_capture and command_id == self._command_id:
                             mono = self._command_mono_scratch[:frames]
-                            if indata.shape[1] >= 2:
-                                np.add(indata[:, 0:1], indata[:, 1:2], out=mono)
+                            if in_slice.shape[1] >= 2:
+                                np.add(in_slice[:, 0:1], in_slice[:, 1:2], out=mono)
                                 mono *= 0.5
                             else:
-                                mono[:] = indata[:, 0:1]
+                                mono[:] = in_slice[:, 0:1]
                             remaining = self._command_limit - self._command_ring.samples_written
                             self._command_ring.write(mono[:remaining])
                     finally:
@@ -486,6 +495,9 @@ class RealAudioEngine:
         )
         outdata[:frames] = mixed[:frames]
         peak = max(float(outdata[:frames].max()), -float(outdata[:frames].min())) if frames > 0 else 0.0
+        if not math.isfinite(peak):
+            np.nan_to_num(outdata[:frames], copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            peak = max(float(outdata[:frames].max()), -float(outdata[:frames].min()))
         self._output_level = peak if peak > 0.0 else self._output_level * 0.95
 
         if self._master_recorder.active:
@@ -542,6 +554,9 @@ class RealAudioEngine:
         )
         outdata[:frames] = mixed[:frames]
         peak = max(float(outdata[:frames].max()), -float(outdata[:frames].min())) if frames > 0 else 0.0
+        if not math.isfinite(peak):
+            np.nan_to_num(outdata[:frames], copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            peak = max(float(outdata[:frames].max()), -float(outdata[:frames].min()))
         self._output_level = peak if peak > 0.0 else self._output_level * 0.95
 
         if self._master_recorder.active:
@@ -567,3 +582,10 @@ class RealAudioEngine:
                     self.stop_recording()
             finally:
                 self._master_recorder.abort()
+                stream = self._stream
+                self._stream = None
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception as exc:
+                        log.debug("closing disconnected audio stream failed: %s", exc)

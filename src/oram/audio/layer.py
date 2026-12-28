@@ -11,11 +11,12 @@ import math
 import threading
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import fields, replace
 
 import numpy as np
 
-from oram.audio.mixer import Mixer
+from oram.audio.mixer import Mixer, MixerWorkspace
 from oram.audio.transport import (
     LIVE_FILTER_LIMIT,
     FilteredRegion,
@@ -68,6 +69,9 @@ class LayerManager:
         ]
         # Control-side only. The audio callback never acquires this lock.
         self.edit_lock = threading.RLock()
+        self._swap_ws_lock = threading.Lock()
+        self._swap_mixer = Mixer(sample_rate=sample_rate, channels=channels)
+        self._swap_workspace: MixerWorkspace | None = None
         self._capture: tuple[str, int, int] | None = None
         self._capture_muted = False
         self.on_take_finished: Callable[[bool], None] | None = None
@@ -274,51 +278,141 @@ class LayerManager:
         if new_buf.shape[0] == 0:
             raise ValueError("audio buffer must contain at least one sample")
 
-        with layer._buf_lock:
-            if expected_revision is not None and layer.waveform_revision != expected_revision:
-                raise ValueError("take changed during effect processing")
-            old_buf = layer.buffer
-            old_length = source_length if source_length is not None else layer.length_samples
-            old_playhead = source_playhead if source_playhead is not None else absolute_position(layer)
-            fade = 0
-            if crossfade_ms > 0.0 and old_buf.shape[0] > 0 and layer.sample_rate > 0:
-                fade = int(layer.sample_rate * crossfade_ms / 1000.0)
-                fade = min(fade, old_buf.shape[0], new_buf.shape[0])
-            playback = playback_transport(layer)
-            if fade >= 2 and (layer._ended or waiting_for_filter(layer, playback)):
-                fade = 0  # no outgoing audio
-            swap_fade = self._capture_swap_fade(layer, fade) if fade >= 2 else None
-            layer.buffer = new_buf
-            if layer.sample_rate > 0:
-                layer.duration_seconds = len(new_buf) / layer.sample_rate
-            else:
-                layer.duration_seconds = 0.0
-            layer._clock = None
-            if preserve_playhead and appended_tail and old_length:
-                # Adding echoes does not stretch the dry signal. In reverse the
-                # new tail precedes the old samples in playback coordinates.
-                extra = playback_transport(layer).end - playback.end if playback.reverse else 0
-                layer._phase = old_playhead + extra
-                layer.playhead = int(layer._phase)
-            elif preserve_playhead and old_length:
-                layer._phase = (old_playhead % old_length) * (len(new_buf) / old_length)
-                layer.playhead = int(layer._phase)
-            else:
-                layer.playhead = 0
-                layer._phase = 0.0
-            if metadata_update is not None:
-                metadata_update(layer)
-            self._clamp_loop_region(layer)
-            layer._swap_fade = swap_fade
-            new_buf.setflags(write=False)
-            self._new_audio(layer, new_take=False)
-            layer._aa_cache = prepared
+        # Capture the outgoing swap crossfade outside layer._buf_lock so
+        # workspace sizing and any cold-cache FFT never block the audio callback.
+        precomputed_fade: SwapFade | None = None
+        committed = False
+        if crossfade_ms > 0.0:
+            for _attempt in range(2):
+                with layer._buf_lock:
+                    if expected_revision is not None and layer.waveform_revision != expected_revision:
+                        raise ValueError("take changed during effect processing")
+                    old_buf = layer.buffer
+                    fade = 0
+                    if old_buf.shape[0] > 0 and layer.sample_rate > 0:
+                        fade = int(layer.sample_rate * crossfade_ms / 1000.0)
+                        fade = min(fade, old_buf.shape[0], new_buf.shape[0])
+                    playback = playback_transport(layer)
+                    if fade >= 2 and (layer._ended or waiting_for_filter(layer, playback)):
+                        fade = 0  # no outgoing audio
+                    if fade < 2:
+                        precomputed_fade = None
+                        break
+                    source, filtered, fades = Mixer._source(layer, playback)
+                    one_shot = layer.one_shot
+                    snap_state = (layer.waveform_revision, id(old_buf), playback, fade, filtered, fades, one_shot)
+                precomputed_fade = self._render_swap_fade(source, filtered, fades, playback, fade, one_shot)
+                # Confirm the snapshot is still current before committing below.
+                with layer._buf_lock:
+                    if expected_revision is not None and layer.waveform_revision != expected_revision:
+                        raise ValueError("take changed during effect processing")
+                    cur_playback = playback_transport(layer)
+                    _, cur_filtered, cur_fades = Mixer._source(layer, cur_playback)
+                    cur_fade = (
+                        min(int(layer.sample_rate * crossfade_ms / 1000.0), layer.buffer.shape[0], new_buf.shape[0])
+                        if layer.buffer.shape[0] > 0 and layer.sample_rate > 0 else 0
+                    )
+                    cur_state = (
+                        layer.waveform_revision, id(layer.buffer), cur_playback,
+                        cur_fade, cur_filtered, cur_fades, layer.one_shot,
+                    )
+                    if cur_state == snap_state or _attempt == 1:
+                        self._commit_swap_locked(
+                            layer, new_buf,
+                            preserve_playhead=preserve_playhead,
+                            source_playhead=source_playhead,
+                            source_length=source_length,
+                            metadata_update=metadata_update,
+                            prepared=prepared,
+                            appended_tail=appended_tail,
+                            playback=cur_playback,
+                            swap_fade=precomputed_fade if cur_fade >= 2 and not (
+                                layer._ended or waiting_for_filter(layer, cur_playback)
+                            ) else None,
+                        )
+                        committed = True
+                        break
+
+        if not committed:
+            with layer._buf_lock:
+                if expected_revision is not None and layer.waveform_revision != expected_revision:
+                    raise ValueError("take changed during effect processing")
+                playback = playback_transport(layer)
+                self._commit_swap_locked(
+                    layer, new_buf,
+                    preserve_playhead=preserve_playhead,
+                    source_playhead=source_playhead,
+                    source_length=source_length,
+                    metadata_update=metadata_update,
+                    prepared=prepared,
+                    appended_tail=appended_tail,
+                    playback=playback,
+                    swap_fade=precomputed_fade,
+                )
         layer.compute_waveform()
+
+    def _commit_swap_locked(
+        self,
+        layer: Layer,
+        new_buf: np.ndarray,
+        *,
+        preserve_playhead: bool,
+        source_playhead: int | None,
+        source_length: int | None,
+        metadata_update,
+        prepared: FilteredRegion | None,
+        appended_tail: bool,
+        playback,
+        swap_fade: SwapFade | None,
+    ) -> None:
+        old_length = source_length if source_length is not None else layer.length_samples
+        old_playhead = source_playhead if source_playhead is not None else absolute_position(layer)
+        layer.buffer = new_buf
+        if layer.sample_rate > 0:
+            layer.duration_seconds = len(new_buf) / layer.sample_rate
+        else:
+            layer.duration_seconds = 0.0
+        layer._clock = None
+        if preserve_playhead and appended_tail and old_length:
+            # Adding echoes does not stretch the dry signal. In reverse the
+            # new tail precedes the old samples in playback coordinates.
+            extra = playback_transport(layer).end - playback.end if playback.reverse else 0
+            layer._phase = old_playhead + extra
+            layer.playhead = int(layer._phase)
+        elif preserve_playhead and old_length:
+            layer._phase = (old_playhead % old_length) * (len(new_buf) / old_length)
+            layer.playhead = int(layer._phase)
+        else:
+            layer.playhead = 0
+            layer._phase = 0.0
+        if metadata_update is not None:
+            metadata_update(layer)
+        self._clamp_loop_region(layer)
+        layer._swap_fade = swap_fade
+        new_buf.setflags(write=False)
+        self._new_audio(layer, new_take=False)
+        layer._aa_cache = prepared
+
+    def _render_swap_fade(self, source, filtered, fades, playback, fade: int, one_shot: bool) -> SwapFade:
+        """Render outgoing crossfade tail using a tiny reusable workspace."""
+        channels = source.shape[1] if source.ndim > 1 else 1
+        with self._swap_ws_lock:
+            ws = self._swap_workspace
+            if ws is None or ws.master.shape[0] < fade or ws.master.shape[1] != channels:
+                ws = MixerWorkspace.create(max(fade, 512), channels=channels)
+                self._swap_workspace = ws
+            tail = self._swap_mixer._render(source, filtered, fades, playback, fade, ws, one_shot)
+            if one_shot:
+                tail[playback.remaining():] = 0
+            ramp = smoothstep(fade)
+            faded_tail = np.ascontiguousarray(tail * (1.0 - ramp)[:, np.newaxis], dtype=np.float32)
+        return SwapFade(faded_tail=faded_tail, ramp=ramp[:, np.newaxis].astype(np.float32))
 
     @staticmethod
     def _capture_swap_fade(layer: Layer, fade: int) -> SwapFade:
         """Read the outgoing signal with the same phase, filter and fades as playback."""
-        tail = Mixer()._pull_block(layer, fade)
+        ws = MixerWorkspace.create(fade, channels=layer.buffer.shape[1] if layer.buffer.ndim > 1 else 2)
+        tail = Mixer()._pull_block(layer, fade, workspace=ws)
         ramp = smoothstep(fade)
         faded_tail = np.ascontiguousarray(tail * (1.0 - ramp)[:, np.newaxis], dtype=np.float32)
         return SwapFade(faded_tail=faded_tail, ramp=ramp[:, np.newaxis].astype(np.float32))
@@ -404,24 +498,28 @@ class LayerManager:
 
     def mute(self, layer: Layer) -> None:
         """toggle mute on a layer."""
-        if layer.state == LayerState.EMPTY:
-            return
-        layer.muted = not layer.muted
-        if layer.state == LayerState.RECORDING:
-            self._capture_muted = layer.muted
-            return  # the take owns the state until it stops
-        layer.state = LayerState.MUTED if layer.muted else LayerState.ACTIVE
+        with layer._buf_lock:
+            if layer.state == LayerState.EMPTY:
+                return
+            layer.muted = not layer.muted
+            if layer.state == LayerState.RECORDING:
+                self._capture_muted = layer.muted
+                return  # the take owns the state until it stops
+            layer.state = LayerState.MUTED if layer.muted else LayerState.ACTIVE
 
     def solo(self, layer: Layer) -> None:
-        """toggle solo on a layer. unsolos all others."""
-        if layer.state == LayerState.EMPTY:
-            return
-        was_solo = layer.solo
-        # unsolo everything first
-        for l in self.layers:
-            l.solo = False
-        if not was_solo:
-            layer.solo = True
+        """toggle solo on a layer. unsolos all others atomically."""
+        with ExitStack() as stack:
+            for slot_layer in sorted(self.layers, key=lambda l: l.slot):
+                stack.enter_context(slot_layer._buf_lock)
+            if layer.state == LayerState.EMPTY:
+                return
+            was_solo = layer.solo
+            # unsolo everything first
+            for l in self.layers:
+                l.solo = False
+            if not was_solo:
+                layer.solo = True
 
     def clear(self, layer: Layer) -> None:
         """clear a layer's buffer. Undo is the session history's job."""

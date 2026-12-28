@@ -8,6 +8,7 @@ tape-style mode (duration changes with pitch) stays available via
 
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 
 import numpy as np
@@ -43,9 +44,17 @@ def pitch_shift(
     resample — the buffer keeps its length, so loops stay in time.
     preserve_duration=False: legacy varispeed behavior (duration changes).
     """
-    semitones = max(-12.0, min(12.0, semitones))
+    if not math.isfinite(semitones):
+        semitones = 0.0
+    semitones = max(-12.0, min(12.0, float(semitones)))
 
-    if semitones == 0.0 or not len(buffer):
+    if not len(buffer):
+        return buffer.copy()
+
+    if not np.isfinite(buffer).all():
+        buffer = sanitize_signal(buffer, peak=0)
+
+    if semitones == 0.0:
         return buffer.copy()
 
     # ratio: higher pitch = shorter buffer after resampling

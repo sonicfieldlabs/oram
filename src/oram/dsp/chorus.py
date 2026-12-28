@@ -20,6 +20,8 @@ def chorus(
     voices: int = 3,
     wet: float = 0.5,
     sample_rate: int = 44100,
+    *,
+    loop: bool = True,
 ) -> np.ndarray:
     """classic chorus: short modulated delays around ~20 ms.
 
@@ -48,7 +50,7 @@ def chorus(
             voice_rate = rate_hz * (1.0 + 0.13 * v)
             lfo = np.sin(2.0 * np.pi * voice_rate * t + phase)
             delays = base_samples * (1.0 + 0.2 * v) + depth_samples * (0.5 + 0.5 * lfo)
-            out += modulated_delay_read(x, delays)
+            out += modulated_delay_read(x, delays, loop=loop)
         return out / np.float32(voices)
 
     wet_sig = per_channel(_one_channel, dry)
