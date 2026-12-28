@@ -47,6 +47,7 @@ STT_BACKENDS = ("off", "whisper", "elevenlabs", "mock")
 GENERATOR_BACKENDS = ("local", "mock", "elevenlabs", "auto")
 LLM_BACKENDS = ("none", "codex", "opencode")
 ROUTER_MODES = ("auto", "manual")
+PREFERRED_PROVIDERS = ("auto", "local", "elevenlabs", "stability", "huggingface", "fal", "replicate")
 
 
 def validate_export_format(rec_format: str, bit_depth: int) -> None:
@@ -159,8 +160,9 @@ class OramConfig:
     @classmethod
     def from_env(cls) -> OramConfig:
         """build config from environment variables, falling back to defaults."""
-        from oram_security.credentials import resolve_provider_secret
+        from oram_security.credentials import default_credential_store, resolve_provider_secret
 
+        store = default_credential_store()
         cfg = cls()
         if (v := _int_env("ORAM_SAMPLE_RATE", allowed=SAMPLE_RATES)) is not None:
             cfg.sample_rate = v
@@ -183,7 +185,7 @@ class OramConfig:
             cfg.generator_backend = v
         if v := _choice_env("ORAM_LLM_BACKEND", LLM_BACKENDS):
             cfg.llm_backend = v
-        if v := resolve_provider_secret("elevenlabs"):
+        if v := resolve_provider_secret("elevenlabs", store=store):
             cfg.elevenlabs_api_key = v
         if v := os.environ.get("ORAM_DEFAULT_LISTENING_ROUTE", "").strip():
             from oram.command.schemas import _normalize_route
@@ -195,23 +197,28 @@ class OramConfig:
                     "ORAM_DEFAULT_LISTENING_ROUTE must be one of technical, descriptive, speculative, "
                     f"hybrid (or spectral, llm) (got {v!r})"
                 ) from None
-        if v := os.environ.get("ORAM_DEFAULT_ENGINE"):
-            cfg.default_engine = v
+        if v := os.environ.get("ORAM_DEFAULT_ENGINE", "").strip():
+            from oram.command.schemas import _is_valid_engine
+
+            engine = v.lower()
+            if not _is_valid_engine(engine):
+                raise ConfigError(f"ORAM_DEFAULT_ENGINE is not a recognized engine (got {v!r})")
+            cfg.default_engine = engine
         if v := os.environ.get("ORAM_DASHBOARD_TOKEN"):
             cfg.dashboard_token = v
 
         # v3: multi-provider keys
-        if v := resolve_provider_secret("stability"):
+        if v := resolve_provider_secret("stability", store=store):
             cfg.stability_api_key = v
-        if v := resolve_provider_secret("huggingface"):
+        if v := resolve_provider_secret("huggingface", store=store):
             cfg.hf_token = v
-        if v := resolve_provider_secret("fal"):
+        if v := resolve_provider_secret("fal", store=store):
             cfg.fal_key = v
-        if v := resolve_provider_secret("replicate"):
+        if v := resolve_provider_secret("replicate", store=store):
             cfg.replicate_api_token = v
         if v := _choice_env("ORAM_ENGINE_ROUTER_MODE", ROUTER_MODES):
             cfg.engine_router_mode = v
-        if v := os.environ.get("ORAM_PREFERRED_PROVIDER"):
+        if v := _choice_env("ORAM_PREFERRED_PROVIDER", PREFERRED_PROVIDERS):
             cfg.preferred_provider = v
         if v := os.environ.get("ORAM_STABLE_AUDIO_SERVICE_URL"):
             cfg.stable_audio_service_url = v

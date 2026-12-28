@@ -5,14 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-
-import httpx
 
 from oram.command.result import ActionResult, Outcome
 from oram_security import redact_text
@@ -190,7 +189,8 @@ class GenerationJobs:
                     owns_slot = False
                     self.router._background_slots.release()
                     self._release(job)
-                    return job.snapshot() if wait else self.ack(job)
+                    with self.lock:
+                        return job.snapshot() if wait else self.ack(job)
                 owns_slot = False  # _run_reserved handles thread startup failure
                 self.router._run_reserved(self._run, job, worker)
             except Exception:
@@ -215,11 +215,15 @@ class GenerationJobs:
         except Exception as exc:
             if job.done.is_set():
                 return
+            httpx_mod = sys.modules.get("httpx")
+            timeout_types: tuple[type[BaseException], ...] = (TimeoutError,)
+            if httpx_mod is not None and hasattr(httpx_mod, "TimeoutException"):
+                timeout_types = (TimeoutError, httpx_mod.TimeoutException)
             cause = exc
             visited = set()
             while cause is not None and id(cause) not in visited:
                 visited.add(id(cause))
-                if isinstance(cause, (TimeoutError, httpx.TimeoutException)):
+                if isinstance(cause, timeout_types):
                     self.finish(job, "timed_out", "generation timed out, provider may still finish", error="timeout")
                     return
                 cause = cause.__cause__

@@ -9,8 +9,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-# only allow alphanumeric, dot, underscore, hyphen — max 64 chars
-_SAFE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# only allow alphanumeric, underscore, hyphen at start; dot allowed after — max 64 chars
+_SAFE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$")
 
 
 def safe_segment(name: str, fallback: str = "untitled") -> str:
@@ -20,7 +20,7 @@ def safe_segment(name: str, fallback: str = "untitled") -> str:
     otherwise returns the fallback.
     """
     name = name.strip()
-    return name if name not in {".", ".."} and _SAFE.fullmatch(name) else fallback
+    return name if _SAFE.fullmatch(name) else fallback
 
 
 def validate_export_path(path: Path, session_dir: Path | None = None) -> Path:

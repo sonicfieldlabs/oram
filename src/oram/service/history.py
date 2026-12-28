@@ -204,18 +204,18 @@ class SessionHistory:
 
     @property
     def can_undo(self) -> bool:
-        return bool(self._undo)
+        with self._lock:
+            return bool(self._undo)
 
     @property
     def can_redo(self) -> bool:
-        return bool(self._redo)
+        with self._lock:
+            return bool(self._redo)
 
     @property
     def undo_label(self) -> str:
         with self._lock:
-            if self._undo:
-                return self._undo[-1].label
-            return self._pending_take.label if self._pending_take else ""
+            return self._undo[-1].label if self._undo else ""
 
     @property
     def redo_label(self) -> str:
@@ -223,7 +223,8 @@ class SessionHistory:
             return self._redo[-1].label if self._redo else ""
 
     def __len__(self) -> int:
-        return len(self._undo)
+        with self._lock:
+            return len(self._undo)
 
     def held_bytes(self) -> int:
         with self._lock:
@@ -236,19 +237,32 @@ class SessionHistory:
             self._redo.clear()
 
     def begin_take(self, label: str, layer: Layer) -> None:
-        self._pending_take = self._capture(label, [layer.slot])
+        with self.mutate_lock:
+            entry = self._capture(label, [layer.slot])
+            with self._lock:
+                self._pending_take = entry
 
     def finish_take(self, committed: bool) -> None:
-        entry, self._pending_take = self._pending_take, None
-        if committed and entry is not None:
-            self._commit(entry)
+        with self.mutate_lock:
+            with self._lock:
+                entry, self._pending_take = self._pending_take, None
+            if committed and entry is not None:
+                self._commit(entry)
 
     def push_session(self, label: str) -> None:
         """Explicit checkpoint for callers managing their own transaction."""
-        self._push(self._capture(label, range(len(self.layers.layers)), whole_session=True))
+        with self.mutate_lock:
+            entry = self._capture(label, range(len(self.layers.layers)), whole_session=True)
+            self.session.edit_revision += 1
+            self._push(entry)
+            self.last_changed = entry.paths()
 
     def push_layer(self, label: str, layer: Layer, *, coalesce: str = "") -> None:
-        self._push(self._capture(label, [layer.slot], coalesce=coalesce))
+        with self.mutate_lock:
+            entry = self._capture(label, [layer.slot], coalesce=coalesce)
+            self.session.edit_revision += 1
+            self._push(entry)
+            self.last_changed = entry.paths()
 
     @contextmanager
     def step(
@@ -311,11 +325,13 @@ class SessionHistory:
                         # every other field that this inverse would overwrite.
                         keys = (diff.keys() | {"take_id", "audio_id", "effects_applied"}) - {"buffer"}
                         entry.applied_to[slot] = _matching_fields(after, keys)
-                    if self._pending_take and slot in self._pending_take.layers:
-                        # A live control is its own edit. Undoing a later take
-                        # must return to the mix as it was just before Stop.
-                        for key in diff.keys() & {"volume", "pan", "muted"}:
-                            self._pending_take.layers[slot][key] = after[key]
+                    with self._lock:
+                        pending = self._pending_take
+                        if pending and slot in pending.layers:
+                            # A live control is its own edit. Undoing a later take
+                            # must return to the mix as it was just before Stop.
+                            for key in diff.keys() & {"volume", "pan", "muted"}:
+                                pending.layers[slot][key] = after[key]
             entry.layers = changes
             entry.session = {k: v for k, v in entry.session.items() if getattr(self.session, k) != v}
             if not entry.layers and not entry.session:
@@ -371,11 +387,12 @@ class SessionHistory:
 
     def _step(self, source: list[HistoryEntry], target: list[HistoryEntry]) -> str | None:
         with self.mutate_lock:
-            if not source:
-                if self._pending_take and source is self._undo:
-                    raise HistoryBusy("busy: finish recording before undoing this take")
-                return None
-            entry = source[-1]
+            with self._lock:
+                if not source:
+                    if self._pending_take and source is self._undo:
+                        raise HistoryBusy("busy: finish recording before undoing this take")
+                    return None
+                entry = source[-1]
             if (entry.whole_session and self._capture_active and self._capture_active()) or any(
                 self.layers.layers[slot].state == LayerState.RECORDING for slot in entry.layers
             ):
@@ -427,10 +444,12 @@ class SessionHistory:
         return sum(buffers.values())
 
     def _trim_locked(self, recent: list, other: list) -> None:
-        # Trim from the far ends. Never let an oversized inverse leave a gap
-        # through which Undo could jump to an incompatible older take.
+        # Trim from the far ends, preserving at least the newest entry when
+        # only one entry remains so the latest edit stays undoable/redoable.
         while len(recent) + len(other) > self.limit or (self.max_bytes and self._held_bytes_locked() > self.max_bytes):
-            if len(recent) > 1 or not other:
+            if len(recent) > 1:
                 recent.pop(0)
-            else:
+            elif other:
                 other.pop(0)
+            else:
+                break

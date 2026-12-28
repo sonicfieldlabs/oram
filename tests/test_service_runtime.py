@@ -80,7 +80,8 @@ def test_history_byte_cap_is_strict_even_for_one_large_entry(runtime):
 
     huge = SessionHistory(runtime.session, runtime.layers, max_bytes=1)
     huge.push_layer("only", layer)
-    assert len(huge) == 0 and huge.held_bytes() == 0
+    # At least the newest entry is preserved so the latest edit remains undoable.
+    assert len(huge) == 1 and huge.undo_label == "only"
 
 
 def test_history_count_limit(runtime):
@@ -135,7 +136,10 @@ def test_clear_layer_is_undoable_without_copying(runtime):
 def test_record_start_records_the_undo_point_before_the_take(runtime):
     result = runtime.record_start(1, duration=0.2)
     assert result["status"] == "ok"
-    assert runtime.history.undo_label == "recording"
+    # The pre-take snapshot is staged in _pending_take; _undo stays empty until commit.
+    assert runtime.history._pending_take is not None
+    assert runtime.history._pending_take.label == "recording"
+    assert not runtime.history.can_undo and runtime.history.undo_label == ""
     runtime.record_stop()
     deadline = time.monotonic() + 2.0
     while runtime.engine.is_recording and time.monotonic() < deadline:

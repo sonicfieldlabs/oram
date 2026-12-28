@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 from oram.types import CommandLogEntry
@@ -23,22 +22,6 @@ def write_command_log(commands: list[CommandLogEntry], path: Path) -> None:
             if cmd.message:
                 entry["message"] = redact_text(cmd.message)
             f.write(json.dumps(entry) + "\n")
-
-
-def append_command(cmd: CommandLogEntry, path: Path) -> None:
-    """append a single command to the log file."""
-    entry = {
-        "time": cmd.timestamp.isoformat(),
-        "raw": redact_text(cmd.raw_text),
-        "action": redact_mapping(cmd.action_json),
-        "status": cmd.status,
-    }
-    if cmd.message:
-        entry["message"] = redact_text(cmd.message)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
 
 
 def read_command_log(path: Path) -> list[dict]:

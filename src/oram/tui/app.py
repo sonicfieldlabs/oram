@@ -15,14 +15,12 @@ from __future__ import annotations
 from collections import deque
 from typing import TYPE_CHECKING
 
-from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
 from oram import __version__
-from oram.archive.waveform_text import layer_to_text
+from oram.archive.waveform_text import buffer_to_text
 from oram.tui.meters import render_meter
-from oram.tui.theme import ORAM_THEME
 
 if TYPE_CHECKING:
     from oram.audio.engine import MockAudioEngine
@@ -46,16 +44,21 @@ class OramTUI:
         session: OramSession,
         layer_manager: LayerManager,
         engine: MockAudioEngine,
+        runtime=None,
     ):
         self.session = session
         self.layers = layer_manager
-        self.engine = engine
-        self.console = Console(theme=ORAM_THEME)
+        self._engine = engine
+        self.runtime = runtime
         self._log: deque[str] = deque(maxlen=5)
         self._current_cmd: str = ""
         self._status: str = ""
-        self._waveform_cache = {}
+        self._waveform_cache: dict[int, tuple[tuple[int, int], str]] = {}
         self._ptt_active: bool = False
+
+    @property
+    def engine(self):
+        return self.runtime.engine if self.runtime is not None else self._engine
 
     def add_log(self, message: str) -> None:
         """add a message to the log."""
@@ -111,53 +114,84 @@ class OramTUI:
 
         for i, layer in enumerate(self.layers.layers):
             selected = ">" if i == self.layers.selected else " "
-            lid = f"L{layer.slot + 1}"
+            with layer._buf_lock:
+                slot = layer.slot
+                cache_key = (layer.waveform_revision, layer.take_version)
+                buf = layer.buffer
+                is_empty = layer.is_empty
+                layer_mode = _MODE_LABELS.get(layer.layer_mode.value, "rec")
+                layer_state = layer.state.value
+                duration_seconds = layer.duration_seconds
+                muted = layer.muted
+                solo = layer.solo
+                is_generated = layer.is_generated
+                generation_depth = layer.generation_depth
+                source_type = layer.source_type.value
+                reverse = layer.reverse
+                effects_applied = list(layer.effects_applied[:2])
+                layer_id = layer.id
+                parent_layer_id = layer.parent_layer_id
+                parent_take_id = layer.parent_take_id
+
+            lid = f"L{slot + 1}"
             cached = self._waveform_cache.get(i)
-            if cached is None or cached[0] != layer.waveform_revision:
-                cached = (layer.waveform_revision, layer_to_text(layer, width=24))
+            if cached is None or cached[0] != cache_key:
+                wf_text = "-" * 24 if is_empty else buffer_to_text(buf, width=24)
+                cached = (cache_key, wf_text)
                 self._waveform_cache[i] = cached
             waveform = cached[1]
-            layer_mode = _MODE_LABELS.get(layer.layer_mode.value, "rec")
 
-            if layer.state.value == "recording":
-                dur, state, style = "", "recording", "oram.layer.active"
-            elif layer.is_empty:
+            is_recording = layer_state == "recording"
+            if is_recording:
+                dur, state, style = "", "recording", "oram.layer.recording"
+            elif is_empty:
                 dur = ""
                 state = "empty"
                 style = "oram.layer.empty"
             else:
-                dur = f"{layer.duration_seconds:.1f}s"
-                if layer.muted:
+                dur = f"{duration_seconds:.1f}s"
+                if muted:
                     state = "muted"
                     style = "oram.layer.muted"
-                elif layer.solo:
+                elif solo:
                     state = "solo"
                     style = "oram.layer.solo"
-                elif layer.is_generated:
-                    state = f"gen d{layer.generation_depth}"
+                elif is_generated:
+                    state = f"gen d{generation_depth}"
                     style = "oram.layer.generated"
                 else:
-                    state = layer.source_type.value
+                    state = source_type
                     style = "oram.layer.active"
 
-            if i == self.layers.selected:
+            if i == self.layers.selected and not is_recording:
                 style = "oram.layer.selected"
 
             # info column: effects + lineage
             info_parts = []
-            if layer.reverse:
+            if reverse:
                 info_parts.append("rev")
-            if parent_id := layer.live_parent_id(self.layers.layers):
+            parent_id = None
+            if parent_layer_id and parent_layer_id != layer_id:
+                for source in self.layers.layers:
+                    if source is layer:
+                        continue
+                    with source._buf_lock:
+                        if source.id == parent_layer_id and not source.is_empty:
+                            if parent_take_id is None or source.take_id == parent_take_id:
+                                parent_id = source.id
+                                break
+            if parent_id:
                 info_parts.append(f"←{parent_id[-3:]}")
-            if layer.effects_applied:
-                info_parts.extend(layer.effects_applied[:2])
+            if effects_applied:
+                info_parts.extend(effects_applied)
             info = " ".join(info_parts)
 
             layer_table.add_row(selected, lid, waveform, dur, layer_mode, state, info, style=style)
 
         # meters
-        input_meter = render_meter(self.engine.get_input_level(), width=20, label="input   ")
-        master_meter = render_meter(self.engine.get_output_level(), width=20, label="master  ")
+        live_engine = self.engine
+        input_meter = render_meter(live_engine.get_input_level(), width=20, label="input   ")
+        master_meter = render_meter(live_engine.get_output_level(), width=20, label="master  ")
 
         # command/log
         ptt_indicator = " [●]" if self._ptt_active else ""
