@@ -164,7 +164,12 @@ def _build_rich_session() -> tuple[OramSession, LayerManager, str]:
     # Slot 1: Recorded looper layer with real overdub, loop region, and DSP effect
     l1 = manager.layers[0]
     manager.assign_recording(l1, _pulse_stereo(duration_s=1.0, sample_rate=44100))
+    l1_take_before = l1.take_id
+    l1_audio_before = l1.audio_id
+    l1_version_before = l1.take_version
     manager.overdub(l1, _sine_stereo(freq_hz=880.0, duration_s=0.25, sample_rate=44100))
+    l1_audio_after = l1.audio_id
+    l1_version_after = l1.take_version
     l1.name = "perc_loop"
     l1.layer_mode = LayerMode.LOOPER
     l1.looper = LooperParams(
@@ -216,7 +221,16 @@ def _build_rich_session() -> tuple[OramSession, LayerManager, str]:
         CommandLogEntry(
             timestamp=T1,
             raw_text="overdub layer 1",
-            action_json={"action": "overdub", "target": 1},
+            action_json={
+                "action": "overdub",
+                "target": 1,
+                "before_take_id": l1_take_before,
+                "after_take_id": l1.take_id,
+                "before_audio_id": l1_audio_before,
+                "after_audio_id": l1_audio_after,
+                "before_version": l1_version_before,
+                "after_version": l1_version_after,
+            },
             status="ok",
         ),
         CommandLogEntry(
@@ -859,7 +873,10 @@ def test_failed_and_rejected_overdub_commands_do_not_create_derivations():
     session.layers = manager.layers
 
     # Slot 1 receives only error/rejected/cancelled/queued/unchanged/noop overdub attempts (never mutated);
-    # Slot 2 receives a real completed overdub (take_version >= 2)
+    # Slot 2 receives a real completed overdub retaining take_id while changing audio_id and take_version
+    s2_take_before = manager.layers[1].take_id
+    s2_audio_before = manager.layers[1].audio_id
+    s2_ver_before = manager.layers[1].take_version
     manager.overdub(manager.layers[1], _sine_stereo(freq_hz=660.0, duration_s=0.25))
     commands = [
         CommandLogEntry(timestamp=T0, raw_text="overdub 1", action_json={"action": "overdub", "target": 1}, status="error"),
@@ -872,7 +889,21 @@ def test_failed_and_rejected_overdub_commands_do_not_create_derivations():
         {"time": "2026-12-28T19:00:22Z", "action": {"action": "overdub", "target": 1}, "status": "pending"},
         {"time": "2026-12-28T19:00:23Z", "action": {"action": "overdub", "target": 1}, "status": "skipped"},
         CommandLogEntry(timestamp=T1 + timedelta(seconds=12), raw_text="overdub 1", action_json={"action": "overdub", "target": 1}, status="ok", message="overdubbing layer 1"),
-        CommandLogEntry(timestamp=T2, raw_text="overdub 2", action_json={"action": "overdub", "target": 2}, status="ok"),
+        CommandLogEntry(
+            timestamp=T2,
+            raw_text="overdub 2",
+            action_json={
+                "action": "overdub",
+                "target": 2,
+                "before_take_id": s2_take_before,
+                "after_take_id": manager.layers[1].take_id,
+                "before_audio_id": s2_audio_before,
+                "after_audio_id": manager.layers[1].audio_id,
+                "before_version": s2_ver_before,
+                "after_version": manager.layers[1].take_version,
+            },
+            status="ok",
+        ),
     ]
     exported = session_to_auditum(session, created_at=T3, commands=commands)
     _assert_valid_collection(exported["collection"])
@@ -1301,3 +1332,191 @@ def test_standalone_validates_media_entries_schema_bounds():
                     }
                 },
             )
+
+        # Unexpected 'url' key on restricted and non-restricted media descriptors fails closed
+        with pytest.raises(ValueError, match="unsupported keys"):
+            session_to_auditum(
+                session,
+                created_at=T1,
+                media_entries_by_slot={
+                    1: {
+                        "id": "m0",
+                        "status": "withheld",
+                        "absence_kind": "refused",
+                        "attributed_to": "oram-policy",
+                        "url": "https://example.org/leaked.wav",
+                    }
+                },
+            )
+        with pytest.raises(ValueError, match="restricted descriptor"):
+            session_to_auditum(
+                session,
+                created_at=T1,
+                media_entries_by_slot={
+                    1: {
+                        "id": "m0",
+                        "status": "absent",
+                        "absence_kind": "not_retained",
+                        "attributed_to": "oram-policy",
+                        "ext": {"org.sonicfieldlabs.oram/1": {"note": "url"}},
+                    }
+                },
+            )
+
+        # Embedded path with invalid extension (uppercase, multi-dot, or > 16 chars) fails closed
+        for bad_path in (
+            f"media/sha256/{'e' * 64}.WAV",
+            f"media/sha256/{'e' * 64}.wav.bak",
+            f"media/sha256/{'e' * 64}.{'a' * 17}",
+        ):
+            with pytest.raises(ValueError, match="media.path"):
+                session_to_auditum(
+                    session,
+                    created_at=T1,
+                    media_entries_by_slot={
+                        1: {
+                            "id": "m0",
+                            "status": "embedded",
+                            "sha256": "e" * 64,
+                            "bytes": 1024,
+                            "mime": "audio/wav",
+                            "path": bad_path,
+                        }
+                    },
+                )
+
+        # Tiny sample_rate_hz=1e-7 that would round to 0 fails closed
+        with pytest.raises(ValueError, match="sample_rate_hz"):
+            session_to_auditum(
+                session,
+                created_at=T1,
+                media_entries_by_slot={
+                    1: {
+                        "id": "m0",
+                        "status": "external",
+                        "sha256": "e" * 64,
+                        "bytes": 1024,
+                        "mime": "audio/wav",
+                        "sample_rate_hz": 1e-7,
+                        "resolvers": [f"cas:sha256:{'e' * 64}"],
+                    }
+                },
+            )
+
+
+def test_short_cjk_prompt_redacted_across_all_media_descriptor_statuses():
+    cjk_prompt = "雨音"
+    gen_layer = Layer(
+        id="layer-001",
+        name="study",
+        slot=0,
+        source_type=SourceType.GENERATED,
+        is_generated=True,
+        generation_prompt=cjk_prompt,
+        buffer=_sine_stereo(freq_hz=220.0, duration_s=0.25),
+        duration_seconds=0.25,
+        state=LayerState.ACTIVE,
+    )
+    session = OramSession(id="oram_cjk", scene="night 雨音 study", created_at=T0, sample_rate=44100)
+    session.layers[0] = gen_layer
+
+    media_cases = [
+        {
+            "id": "m0",
+            "status": "withheld",
+            "absence_kind": "refused",
+            "attributed_to": "oram-policy",
+            "note": "保留メモ: 雨音テスト",
+        },
+        {
+            "id": "m0",
+            "status": "external",
+            "sha256": "f" * 64,
+            "bytes": 2048,
+            "mime": "audio/wav",
+            "resolvers": [f"cas:sha256:{'f' * 64}"],
+            "note": "External stem for 雨音 session",
+        },
+        {
+            "id": "m0",
+            "status": "absent",
+            "absence_kind": "not_retained",
+            "attributed_to": "oram-policy",
+            "note": "Discarded 雨音 buffer",
+        },
+    ]
+    for media_entry in media_cases:
+        exported = session_to_auditum(session, created_at=T1, media_entries_by_slot={1: media_entry})
+        _assert_valid_collection(exported["collection"])
+        assert cjk_prompt not in json.dumps(exported, ensure_ascii=False)
+        assert "[redacted-prompt]" in exported["encounters"][0]["media_entries"][0]["note"]
+
+
+def test_nested_action_outcomes_two_recordings_without_overdub_and_same_take_overdub():
+    # 1. Nested action.outcome (queued/unchanged) and two ordinary recordings (take_version==2)
+    #    must NOT produce an overdub derivation without explicit overdub transition evidence.
+    session = OramSession(id="oram_nested_overdub", scene="nested", created_at=T0, sample_rate=44100)
+    mgr = LayerManager(sample_rate=44100, channels=2)
+    mgr.assign_recording(mgr.layers[0], _sine_stereo(freq_hz=220.0, duration_s=0.25))
+    mgr.assign_recording(mgr.layers[0], _sine_stereo(freq_hz=330.0, duration_s=0.25))
+    assert mgr.layers[0].take_version == 2
+    session.layers = mgr.layers
+
+    nested_cmds = [
+        {"time": "2026-12-28T19:00:01Z", "action": {"action": "overdub", "target": 1, "outcome": "queued"}, "status": "ok"},
+        {"time": "2026-12-28T19:00:02Z", "action": {"action": "overdub", "target": 1, "outcome": "unchanged"}, "status": "ok"},
+        {"time": "2026-12-28T19:00:03Z", "action": {"action": "overdub", "target": 1}, "response": {"outcome": "queued"}, "status": "ok"},
+        {"time": "2026-12-28T19:00:04Z", "action": {"action": "overdub", "target": 1}, "status": "ok"},
+    ]
+    exported_none = session_to_auditum(session, created_at=T1, commands=nested_cmds)
+    _assert_valid_collection(exported_none["collection"])
+    enc0 = exported_none["encounters"][0]
+    assert [enc0["layers"][lid]["kind"] for lid in enc0["layer_order"]] == ["encounter", "observation"]
+    assert [m["decision_outcome"] for m in exported_none["collection"]["moves"]] == [
+        "queued",
+        "unchanged",
+        "queued",
+        "accepted",
+    ]
+
+    # 2. Real overdub keeping identical take_id while changing audio_id/audio_sha256/samples/version IS accepted.
+    take_id_same = mgr.layers[0].take_id
+    audio_before = mgr.layers[0].audio_id
+    ver_before = mgr.layers[0].take_version
+    mgr.overdub(mgr.layers[0], _sine_stereo(freq_hz=440.0, duration_s=0.25))
+    assert mgr.layers[0].take_id == take_id_same
+    assert mgr.layers[0].audio_id != audio_before
+    assert mgr.layers[0].take_version == ver_before + 1
+
+    real_overdub_cmd = [
+        {
+            "time": "2026-12-28T19:00:05Z",
+            "action": {"action": "overdub", "target": 1},
+            "status": "ok",
+            "result": {
+                "before": {
+                    "take_id": take_id_same,
+                    "audio_id": audio_before,
+                    "audio_sha256": "1" * 64,
+                    "samples": 11025,
+                    "version": ver_before,
+                },
+                "after": {
+                    "take_id": take_id_same,
+                    "audio_id": mgr.layers[0].audio_id,
+                    "audio_sha256": "2" * 64,
+                    "samples": 11025,
+                    "version": mgr.layers[0].take_version,
+                },
+            },
+        }
+    ]
+    exported_real = session_to_auditum(session, created_at=T1, commands=real_overdub_cmd)
+    _assert_valid_collection(exported_real["collection"])
+    enc_real = exported_real["encounters"][0]
+    assert [enc_real["layers"][lid]["kind"] for lid in enc_real["layer_order"]] == [
+        "encounter",
+        "derivation",
+        "observation",
+    ]
+    assert enc_real["layers"][enc_real["layer_order"][1]]["operation"] == "overdub"

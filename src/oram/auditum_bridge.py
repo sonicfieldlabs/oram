@@ -209,6 +209,9 @@ _MEDIA_ENTRY_ALLOWED_KEYS = frozenset({
     "ext",
 })
 _EMBEDDED_MEDIA_PATH_RE = re.compile(r"^media/sha256/[0-9a-f]{64}\.[a-z0-9]{1,16}$")
+_PROFILE_ID_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+/[0-9]+(?:\.[0-9]+)?$"
+)
 _ISO_NS_RE = re.compile(
     r"^(?!0000)(?P<base>[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
     r"[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
@@ -730,6 +733,19 @@ def _collect_known_prompts(
     return tuple(prompts)
 
 
+def _has_non_ascii(text: str) -> bool:
+    return any(ord(ch) > 0x7F for ch in text)
+
+
+def _prompt_match_pattern(norm: str) -> re.Pattern[str]:
+    tokens = norm.split()
+    if len(tokens) > 1:
+        return re.compile(r"\s+".join(re.escape(tok) for tok in tokens), re.IGNORECASE)
+    if _has_non_ascii(norm) or len(norm) >= 4:
+        return re.compile(re.escape(norm), re.IGNORECASE)
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(norm)}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
 def _redact_known_prompts(text: str, prompts: Sequence[str]) -> str:
     if not text or not prompts:
         return text
@@ -740,12 +756,7 @@ def _redact_known_prompts(text: str, prompts: Sequence[str]) -> str:
             continue
         if out.strip().lower() == norm.lower():
             return "[redacted-prompt]"
-        if len(norm) >= 4:
-            pattern = re.compile(r"\s+".join(re.escape(tok) for tok in norm.split()), re.IGNORECASE)
-            out = pattern.sub("[redacted-prompt]", out)
-        elif len(norm) == 3:
-            pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(norm)}(?![A-Za-z0-9_])", re.IGNORECASE)
-            out = pattern.sub("[redacted-prompt]", out)
+        out = _prompt_match_pattern(norm).sub("[redacted-prompt]", out)
     return out
 
 
@@ -754,14 +765,12 @@ def _contains_known_prompt(text: str, prompts: Sequence[str]) -> bool:
         return False
     lowered = " ".join(text.split()).lower()
     for prompt in prompts:
-        norm = " ".join(prompt.split()).strip().lower()
+        norm = " ".join(prompt.split()).strip()
         if not norm:
             continue
-        if lowered == norm:
+        if lowered == norm.lower():
             return True
-        if len(norm) >= 4 and norm in lowered:
-            return True
-        if len(norm) == 3 and re.search(rf"(?<![a-z0-9_]){re.escape(norm)}(?![a-z0-9_])", lowered):
+        if _prompt_match_pattern(norm).search(text):
             return True
     return False
 
@@ -895,6 +904,33 @@ def _iter_labeled_strings(obj: Any, *, parent_key: str | None = None):
             yield val, key
 
 
+_STATIC_BOILERPLATE_STRINGS = frozenset({
+    "Exported from ORAM session metadata without embedded audio payload.",
+    "Deterministic local DSP measurements over the layer buffer.",
+    "Automated pitch, tempo, harmonic, spectral envelope, and key heuristics.",
+    "Measured ORAM looper, sampler, and playback control state.",
+    "Automated MIDI control and clock telemetry.",
+    "Automated DSP, loop, and MIDI telemetry only; heard_allowed is false because no embodied human audition occurred.",
+    "Spectral and musical feature heuristics depend on the effective buffer sample rate and mono mixdown.",
+    "Metadata-only telemetry pass; no audio waveform bytes were decoded or verified during this observation.",
+    "No convincing periodic fundamental detected above threshold.",
+    "Insufficient onset periodicity for tempo estimation.",
+    "Spectrum did not support a stable major or minor key profile.",
+    "No explicit session BPM was set.",
+    "Both loop_start_offset and loop_end_offset (plus frames) must be present in source layer metadata.",
+    "Multi-layer ORAM performance session weave with non-destructive derivation lineage and automated telemetry.",
+    "ORAM automated audio, loop, and MIDI telemetry",
+    "ORAM real-time looper",
+    "ORAM offline DSP processor",
+    "oram",
+    "oram-ears",
+    "oram-ears-telemetry",
+    "oram-looper",
+    "oram-dsp",
+    "oram-metadata-export",
+})
+
+
 def _assert_portable_safety(obj: Any, *, forbidden_prompts: Sequence[str] = ()) -> None:
     """Final fail-closed recursive safety gate over every emitted portable string."""
     for text, key in _iter_labeled_strings(obj):
@@ -902,7 +938,11 @@ def _assert_portable_safety(obj: Any, *, forbidden_prompts: Sequence[str] = ()) 
             raise ValueError("Portable export failed safety gate: credential pattern detected in output")
         if _is_unsafe_auditum_text(text):
             raise ValueError(f"Portable export failed safety gate: unsafe path or URI text {text!r}")
-        if key not in _STRUCTURAL_PROMPT_SKIP_KEYS and key != "__key__":
+        if (
+            key not in _STRUCTURAL_PROMPT_SKIP_KEYS
+            and key != "__key__"
+            and text not in _STATIC_BOILERPLATE_STRINGS
+        ):
             if _contains_known_prompt(text, forbidden_prompts):
                 raise ValueError("Portable export failed safety gate: known prompt text detected in output")
 
@@ -1015,66 +1055,131 @@ def _validate_onset_grid(value: Any) -> tuple[Any, str]:
     )
 
 
+def _command_scopes(cmd: CommandLogEntry | Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Collect top-level and nested action/result/response mappings from a command record."""
+    scopes: list[Mapping[str, Any]] = []
+    if isinstance(cmd, CommandLogEntry):
+        if isinstance(cmd.action_json, Mapping):
+            scopes.append(cmd.action_json)
+            for sub_key in ("result", "response"):
+                sub = cmd.action_json.get(sub_key)
+                if isinstance(sub, Mapping):
+                    scopes.append(sub)
+        return scopes
+    if not isinstance(cmd, Mapping):
+        return scopes
+    scopes.append(cmd)
+    for sub_key in ("action", "result", "response"):
+        sub = cmd.get(sub_key)
+        if isinstance(sub, Mapping):
+            scopes.append(sub)
+            for nested_key in ("result", "response"):
+                nested = sub.get(nested_key)
+                if isinstance(nested, Mapping):
+                    scopes.append(nested)
+    return scopes
+
+
+_TRANSITION_PAIR_KEYS: tuple[tuple[str, str], ...] = (
+    ("before_audio_id", "after_audio_id"),
+    ("before_audio_sha256", "after_audio_sha256"),
+    ("before_sha256", "after_sha256"),
+    ("before_samples", "after_samples"),
+    ("before_frames", "after_frames"),
+    ("before_version", "after_version"),
+    ("before_take_version", "after_take_version"),
+    ("before_take_id", "after_take_id"),
+)
+_TRANSITION_NESTED_FIELDS: tuple[str, ...] = (
+    "audio_id",
+    "audio_sha256",
+    "sha256",
+    "samples",
+    "frames",
+    "version",
+    "take_version",
+    "take_id",
+)
+
+
+def _extract_transition_comparisons(cmd: CommandLogEntry | Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return (has_any_before_after_pair, any_transition_field_changed)."""
+    has_pair = False
+    any_changed = False
+    for scope in _command_scopes(cmd):
+        for before_k, after_k in _TRANSITION_PAIR_KEYS:
+            if before_k in scope and after_k in scope:
+                has_pair = True
+                if scope[before_k] != scope[after_k]:
+                    any_changed = True
+        before_obj = scope.get("before")
+        after_obj = scope.get("after")
+        if isinstance(before_obj, Mapping) and isinstance(after_obj, Mapping):
+            for field_name in _TRANSITION_NESTED_FIELDS:
+                if field_name in before_obj and field_name in after_obj:
+                    has_pair = True
+                    if before_obj[field_name] != after_obj[field_name]:
+                        any_changed = True
+    return has_pair, any_changed
+
+
 def _command_not_failed(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
     """Return True when a command did not fail/reject/cancel."""
     if isinstance(cmd, CommandLogEntry):
         status = str(cmd.status or "").strip().lower()
-        return status not in _FAILED_COMMAND_STATUSES and status in _SUCCEEDED_COMMAND_STATUSES
+        if status in _FAILED_COMMAND_STATUSES or status not in _SUCCEEDED_COMMAND_STATUSES:
+            return False
+        for scope in _command_scopes(cmd):
+            if scope.get("ok") is False:
+                return False
+            if str(scope.get("status") or "").strip().lower() in _FAILED_COMMAND_STATUSES:
+                return False
+            if str(scope.get("outcome") or "").strip().lower() in _FAILED_COMMAND_STATUSES:
+                return False
+        return True
     if not isinstance(cmd, Mapping):
         return False
-    if cmd.get("ok") is False:
-        return False
-    status = str(cmd.get("status") or "").strip().lower()
-    outcome = str(cmd.get("outcome") or "").strip().lower()
-    if status in _FAILED_COMMAND_STATUSES or outcome in _FAILED_COMMAND_STATUSES:
-        return False
-    return bool(cmd.get("ok") is True or status in _SUCCEEDED_COMMAND_STATUSES or outcome in _SUCCEEDED_COMMAND_STATUSES)
+    has_positive = False
+    for scope in _command_scopes(cmd):
+        if scope.get("ok") is False:
+            return False
+        st = str(scope.get("status") or "").strip().lower()
+        oc = str(scope.get("outcome") or "").strip().lower()
+        if st in _FAILED_COMMAND_STATUSES or oc in _FAILED_COMMAND_STATUSES:
+            return False
+        if scope.get("ok") is True or st in _SUCCEEDED_COMMAND_STATUSES or oc in _SUCCEEDED_COMMAND_STATUSES:
+            has_positive = True
+    return has_positive
 
 
 def _command_explicit_transition(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
     """Return True if a command carries explicit committed/mutated transition evidence."""
+    has_pair, any_changed = _extract_transition_comparisons(cmd)
+    if has_pair:
+        return any_changed
+
     if isinstance(cmd, CommandLogEntry):
         status = str(cmd.status or "").strip().lower()
         if status in ("committed", "applied"):
             return True
-        return False
-    if not isinstance(cmd, Mapping):
-        return False
-    status = str(cmd.get("status") or "").strip().lower()
-    outcome = str(cmd.get("outcome") or "").strip().lower()
-    if status in ("committed", "applied") or outcome in ("committed", "applied"):
-        return True
-    if cmd.get("applied") is True or cmd.get("changed") is True:
-        return True
-    changed = cmd.get("changed")
-    if isinstance(changed, Sequence) and not isinstance(changed, (str, bytes)) and len(changed) > 0:
-        return True
-    result = cmd.get("result")
-    if isinstance(result, Mapping):
-        if result.get("applied") is True or result.get("changed") is True:
+    for scope in _command_scopes(cmd):
+        st = str(scope.get("status") or "").strip().lower()
+        oc = str(scope.get("outcome") or "").strip().lower()
+        if st in ("committed", "applied") or oc in ("committed", "applied"):
             return True
-        r_changed = result.get("changed")
-        if isinstance(r_changed, Sequence) and not isinstance(r_changed, (str, bytes)) and len(r_changed) > 0:
+        if scope.get("applied") is True or scope.get("changed") is True:
             return True
-        if str(result.get("outcome") or "").strip().lower() in ("committed", "applied"):
-            return True
-        if str(result.get("status") or "").strip().lower() in ("committed", "applied"):
-            return True
-    for before_k, after_k in (
-        ("before_audio_id", "after_audio_id"),
-        ("before_take_id", "after_take_id"),
-        ("before_sha256", "after_sha256"),
-        ("before_version", "after_version"),
-        ("before_frames", "after_frames"),
-    ):
-        src = result if (isinstance(result, Mapping) and before_k in result and after_k in result) else cmd
-        if before_k in src and after_k in src and src[before_k] != src[after_k]:
+        changed = scope.get("changed")
+        if isinstance(changed, Sequence) and not isinstance(changed, (str, bytes)) and len(changed) > 0:
             return True
     return False
 
 
 def _command_succeeded(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
     """Return True only when explicit applied/succeeded evidence is present and no queued/noop/failure marker exists."""
+    scopes = _command_scopes(cmd)
+    has_positive = False
+
     if isinstance(cmd, CommandLogEntry):
         status = str(cmd.status or "").strip().lower()
         if status in _NON_APPLIED_COMMAND_STATUSES or status not in _SUCCEEDED_COMMAND_STATUSES:
@@ -1082,50 +1187,35 @@ def _command_succeeded(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
         msg = str(cmd.message or "").strip().lower()
         if any(msg.startswith(prefix) for prefix in _QUEUED_OR_NOOP_MSG_PREFIXES):
             return False
-        act = cmd.action_json if isinstance(cmd.action_json, Mapping) else {}
-        if str(act.get("outcome") or "").strip().lower() in _NON_APPLIED_COMMAND_STATUSES:
-            return False
-        if act.get("changed") is False or act.get("applied") is False:
-            return False
-        return True
-    if not isinstance(cmd, Mapping):
+        has_positive = True
+    elif not isinstance(cmd, Mapping):
         return False
-    if cmd.get("ok") is False or cmd.get("applied") is False or cmd.get("changed") is False:
-        return False
-    changed = cmd.get("changed")
-    if isinstance(changed, Sequence) and not isinstance(changed, (str, bytes)) and len(changed) == 0:
-        return False
-    status = str(cmd.get("status") or "").strip().lower()
-    outcome = str(cmd.get("outcome") or "").strip().lower()
-    if status in _NON_APPLIED_COMMAND_STATUSES or outcome in _NON_APPLIED_COMMAND_STATUSES:
-        return False
-    msg = str(cmd.get("message") or "").strip().lower()
-    if any(msg.startswith(prefix) for prefix in _QUEUED_OR_NOOP_MSG_PREFIXES):
-        return False
-    result = cmd.get("result")
-    if isinstance(result, Mapping):
-        if result.get("ok") is False or result.get("applied") is False or result.get("changed") is False:
+
+    for scope in scopes:
+        if scope.get("ok") is False or scope.get("applied") is False or scope.get("changed") is False:
             return False
-        r_changed = result.get("changed")
-        if isinstance(r_changed, Sequence) and not isinstance(r_changed, (str, bytes)) and len(r_changed) == 0:
+        changed = scope.get("changed")
+        if isinstance(changed, Sequence) and not isinstance(changed, (str, bytes)) and len(changed) == 0:
             return False
-        r_status = str(result.get("status") or "").strip().lower()
-        r_outcome = str(result.get("outcome") or "").strip().lower()
-        if r_status in _NON_APPLIED_COMMAND_STATUSES or r_outcome in _NON_APPLIED_COMMAND_STATUSES:
+        st = str(scope.get("status") or "").strip().lower()
+        oc = str(scope.get("outcome") or "").strip().lower()
+        if st in _NON_APPLIED_COMMAND_STATUSES or oc in _NON_APPLIED_COMMAND_STATUSES:
             return False
-    for before_k, after_k in (
-        ("before_audio_id", "after_audio_id"),
-        ("before_take_id", "after_take_id"),
-        ("before_sha256", "after_sha256"),
-        ("before_version", "after_version"),
-        ("before_frames", "after_frames"),
-    ):
-        src = result if (isinstance(result, Mapping) and before_k in result and after_k in result) else cmd
-        if before_k in src and after_k in src and src[before_k] == src[after_k]:
+        msg = str(scope.get("message") or "").strip().lower()
+        if any(msg.startswith(prefix) for prefix in _QUEUED_OR_NOOP_MSG_PREFIXES):
             return False
-    if cmd.get("applied") is True or cmd.get("ok") is True:
-        return True
-    return status in _SUCCEEDED_COMMAND_STATUSES or outcome in _SUCCEEDED_COMMAND_STATUSES
+        if (
+            scope.get("applied") is True
+            or scope.get("ok") is True
+            or st in _SUCCEEDED_COMMAND_STATUSES
+            or oc in _SUCCEEDED_COMMAND_STATUSES
+        ):
+            has_positive = True
+
+    has_pair, any_changed = _extract_transition_comparisons(cmd)
+    if has_pair and not any_changed:
+        return False
+    return has_positive
 
 
 def _validate_and_sanitize_media_entry(
@@ -1164,9 +1254,13 @@ def _validate_and_sanitize_media_entry(
             raise ValueError("media.duration_ms: expected finite number >= 0")
         out["duration_ms"] = _round_num(float(raw_entry["duration_ms"]), 6)
     if "sample_rate_hz" in raw_entry and raw_entry["sample_rate_hz"] is not None:
-        if not _is_finite_number(raw_entry["sample_rate_hz"]) or float(raw_entry["sample_rate_hz"]) <= 0:
-            raise ValueError("media.sample_rate_hz: expected finite number > 0")
-        out["sample_rate_hz"] = _round_num(float(raw_entry["sample_rate_hz"]), 6)
+        raw_sr = raw_entry["sample_rate_hz"]
+        if not _is_finite_number(raw_sr) or float(raw_sr) < 1.0:
+            raise ValueError("media.sample_rate_hz: expected positive finite sample rate >= 1 Hz")
+        rounded_sr = _round_num(float(raw_sr), 6)
+        if not isinstance(rounded_sr, int) or rounded_sr < 1:
+            raise ValueError("media.sample_rate_hz: expected positive integer >= 1 Hz")
+        out["sample_rate_hz"] = rounded_sr
     if "channels" in raw_entry and raw_entry["channels"] is not None:
         out["channels"] = _check_safe_int(raw_entry["channels"], "media.channels", minimum=1)
     if "seektable_present" in raw_entry and raw_entry["seektable_present"] is not None:
@@ -1240,7 +1334,14 @@ def _validate_and_sanitize_media_entry(
     if "ext" in raw_entry and raw_entry["ext"] is not None:
         if not isinstance(raw_entry["ext"], Mapping):
             raise ValueError("media.ext: expected mapping")
-        out["ext"] = _sanitize_nested_value(raw_entry["ext"], forbidden_prompts=forbidden_prompts)
+        cleaned_ext: dict[str, dict[str, Any]] = {}
+        for prof_k, prof_v in raw_entry["ext"].items():
+            if not isinstance(prof_k, str) or len(prof_k) > 128 or not _PROFILE_ID_RE.fullmatch(prof_k):
+                raise ValueError(f"media.ext: invalid reverse-DNS profile key {prof_k!r}")
+            if not isinstance(prof_v, Mapping):
+                raise ValueError(f"media.ext[{prof_k!r}]: expected object")
+            cleaned_ext[prof_k] = _sanitize_nested_value(prof_v, forbidden_prompts=forbidden_prompts)
+        out["ext"] = cleaned_ext
 
     # Enforce status-specific manifest.schema.json requirements and prohibitions.
     if status == "embedded":
@@ -1273,7 +1374,9 @@ def _validate_and_sanitize_media_entry(
             if "resolver_uri" in sb_item:
                 raise ValueError(f"media ({status}): soft_bindings.resolver_uri is forbidden")
         for text, key in _iter_labeled_strings(out):
-            if key in ("id", "status", "sha256", "mime", "absence_kind", "__key__"):
+            if key in ("id", "status", "sha256", "mime", "absence_kind"):
+                continue
+            if key == "__key__" and text in _MEDIA_ENTRY_ALLOWED_KEYS:
                 continue
             if _AUDITUM_RESTRICTED_SCHEME.search(text) or text.lower() in (
                 "path",
@@ -2829,26 +2932,36 @@ def command_to_collection_move(
         ts = _format_rfc3339_utc(entry.timestamp, "command.timestamp")
         action_obj = entry.action_json if isinstance(entry.action_json, Mapping) else {}
         status = str(entry.status or "").strip().lower()
-        outcome = str(action_obj.get("outcome") or "").strip().lower()
+        outcome = ""
         msg_lower = str(entry.message or "").strip().lower()
-        if not outcome and status in ("ok", "accepted") and any(msg_lower.startswith(p) for p in ("overdubbing ", "recording ", "queued")):
-            outcome = "queued"
     elif isinstance(entry, Mapping):
         raw_ts = entry.get("time") or entry.get("timestamp")
         ts = _format_rfc3339_utc(raw_ts, "command.time")
         action_obj = entry.get("action") if isinstance(entry.get("action"), Mapping) else {}
         status = str(entry.get("status") or "").strip().lower()
         outcome = str(entry.get("outcome") or "").strip().lower()
-        res_obj = entry.get("result")
-        if not outcome and isinstance(res_obj, Mapping):
-            outcome = str(res_obj.get("outcome") or "").strip().lower()
         msg_lower = str(entry.get("message") or "").strip().lower()
-        if not outcome and status in ("ok", "accepted") and any(msg_lower.startswith(p) for p in ("overdubbing ", "recording ", "queued")):
-            outcome = "queued"
-        if entry.get("ok") is False and status not in _FAILED_COMMAND_STATUSES and outcome not in _FAILED_COMMAND_STATUSES:
-            status = "failed"
     else:
         raise ValueError("entry: expected CommandLogEntry or mapping")
+
+    # Inspect nested action/result/response scopes for specific outcomes or failures.
+    for scope in _command_scopes(entry):
+        sc_outcome = str(scope.get("outcome") or "").strip().lower()
+        sc_status = str(scope.get("status") or "").strip().lower()
+        if sc_outcome in _NON_APPLIED_COMMAND_STATUSES:
+            outcome = sc_outcome
+            break
+        if sc_status in _NON_APPLIED_COMMAND_STATUSES:
+            outcome = sc_status
+            break
+        if not outcome and sc_outcome in _COMMAND_STATUS_TO_OUTCOME:
+            outcome = sc_outcome
+        if not status and sc_status in _COMMAND_STATUS_TO_OUTCOME:
+            status = sc_status
+        if scope.get("ok") is False and status not in _FAILED_COMMAND_STATUSES and outcome not in _FAILED_COMMAND_STATUSES:
+            outcome = "failed"
+    if not outcome and status in ("ok", "accepted") and any(msg_lower.startswith(p) for p in ("overdubbing ", "recording ", "queued")):
+        outcome = "queued"
 
     prompts = _collect_known_prompts(entry, forbidden_prompts=forbidden_prompts)
     raw_action = str(action_obj.get("action") or "").strip().lower()
@@ -2951,15 +3064,10 @@ def _has_overdub_transition_evidence(
     info: dict[str, Any],
     cmd: CommandLogEntry | Mapping[str, Any],
 ) -> bool:
-    """Require positive evidence that an overdub mutated the layer's audio/take."""
+    """Require explicit overdub command transition evidence plus non-empty layer audio/take."""
     if not _layer_has_audio_or_take_evidence(info):
         return False
-    if _command_explicit_transition(cmd):
-        return True
-    take_ver = info.get("take_version")
-    if _is_int(take_ver) and take_ver >= 2:
-        return True
-    return False
+    return _command_explicit_transition(cmd)
 
 
 def session_to_auditum(
