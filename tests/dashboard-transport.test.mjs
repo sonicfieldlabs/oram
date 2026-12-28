@@ -227,3 +227,114 @@ for (const entry of transportCases) {
     assert.deepEqual(actions, [{url: entry.action === 'kill_audio' ? '/api/silence' : '/api/stop', body: {}}]);
   });
 }
+
+test('C5: apiGet sends Bearer token and loadDevices survives 401/error payloads', async () => {
+  const fetches = [];
+  const elements = new Map();
+  const byId = id => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  const document = {
+    ...element(), body: element(), documentElement: element(), createElement: element,
+    getElementById: byId, querySelectorAll: () => [], querySelector: () => null,
+  };
+  class Socket {
+    static OPEN = 1;
+    readyState = Socket.OPEN;
+    send() {}
+  }
+  byId('runtime-mode-selector').value = 'local';
+  const window = element();
+  script.runInNewContext({
+    document, window, navigator: {}, location: { search: '?token=topsecret' }, URLSearchParams,
+    WebSocket: Socket, performance, setTimeout: () => 1, clearTimeout() {},
+    async fetch(url, options) {
+      fetches.push({ url, headers: options?.headers || {} });
+      if (url === '/api/devices') {
+        return { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ engines: [] }) };
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  const devFetch = fetches.find(f => f.url === '/api/devices');
+  const engFetch = fetches.find(f => f.url === '/api/engines');
+  assert.equal(devFetch?.headers?.Authorization, 'Bearer topsecret');
+  assert.equal(engFetch?.headers?.Authorization, 'Bearer topsecret');
+  const logTexts = byId('log-lines').children.map(line => line.children[2]?.textContent || '');
+  assert.ok(logTexts.some(t => t.includes('auth failed')), '401 should be logged without crashing');
+});
+
+test('C7: structural layer diff skips playhead-only redraws and uses translateX compositor transform', () => {
+  const { byId, socket } = dashboard('local');
+  const durEl = element();
+  const tagEl = element();
+  const playhead = element();
+  const shell = element();
+  shell.querySelector = q => q === '.playhead' ? playhead : null;
+  const row0 = byId('layer-0');
+  row0.querySelector = q => {
+    if (q === '.waveform-shell') return shell;
+    if (q === '.layer-dur') return durEl;
+    if (q === '.layer-state-tag') return tagEl;
+    return null;
+  };
+  const makeLayer = (playheadPct, outputLevel) => ({
+    id: 'l1', slot: 1, state: 'active', duration: 2.5, muted: false, solo: false,
+    volume: 1, pan: 0, waveform: [0.1, 0.2], waveform_revision: 1,
+    playhead_pct: playheadPct, output_level: outputLevel,
+  });
+  socket.onmessage({ data: JSON.stringify({ selected_layer: 0, layers: [makeLayer(10, 0.1)] }) });
+  assert.equal(durEl.textContent, '2.5s');
+  assert.equal(playhead.style.transform, 'translateX(10%)');
+
+  // Sentinel to prove renderLayer does NOT rewrite .layer-dur when only playhead_pct/output_level changed
+  durEl.textContent = 'UNCHANGED';
+  socket.onmessage({ data: JSON.stringify({ selected_layer: 0, layers: [makeLayer(25, 0.4)] }) });
+  assert.equal(durEl.textContent, 'UNCHANGED');
+  assert.equal(playhead.style.transform, 'translateX(25%)');
+});
+
+test('C7: mixer panel updates from queueMeters without spawning setInterval', () => {
+  let intervalCalls = 0;
+  const elements = new Map();
+  const byId = id => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  const mixerPanel = byId('mixer-panel');
+  let mixerHidden = true;
+  mixerPanel.classList = {
+    add(c) { if (c === 'hidden') mixerHidden = true; },
+    remove(c) { if (c === 'hidden') mixerHidden = false; },
+    toggle() {},
+    contains: c => c === 'hidden' ? mixerHidden : false,
+  };
+  let socket;
+  class Socket {
+    constructor() { socket = this; }
+    static OPEN = 1;
+    readyState = Socket.OPEN;
+    send() {}
+  }
+  const document = {
+    ...element(), body: element(), documentElement: element(), createElement: element,
+    getElementById: byId, querySelectorAll: () => [], querySelector: () => null,
+  };
+  byId('runtime-mode-selector').value = 'local';
+  const window = element();
+  script.runInNewContext({
+    document, window, navigator: {}, location: { search: '' }, URLSearchParams,
+    WebSocket: Socket, performance,
+    setTimeout: () => 1, clearTimeout() {},
+    setInterval() { intervalCalls++; return 1; }, clearInterval() {},
+    async fetch() { return { ok: true, status: 200, json: async () => null }; },
+  });
+  socket.onmessage({ data: JSON.stringify({
+    selected_layer: 0,
+    layers: [{ id: 'l1', slot: 1, state: 'active', duration: 2, volume: 1, pan: 0, output_level: 0.5 }],
+  }) });
+  byId('btn-mixer').emit('click', {});
+  assert.equal(intervalCalls, 0, 'mixer must be driven by queueMeters, not setInterval');
+});

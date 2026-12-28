@@ -7,7 +7,18 @@ final class DaemonClient {
 
     private let discoveryFile: URL
 
-    init(session: URLSession = .shared, discoveryFile: URL = DaemonClient.metadataURL) {
+    nonisolated static let healthTimeout: TimeInterval = 3
+    nonisolated static let controlTimeout: TimeInterval = 15
+
+    nonisolated static func defaultSession() -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = controlTimeout
+        config.timeoutIntervalForResource = 30
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }
+
+    init(session: URLSession = DaemonClient.defaultSession(), discoveryFile: URL = DaemonClient.metadataURL) {
         self.session = session
         self.discoveryFile = discoveryFile
     }
@@ -44,7 +55,7 @@ final class DaemonClient {
     }
 
     func health() async throws -> Health {
-        try await get("/health")
+        try await get("/health", timeout: Self.healthTimeout)
     }
 
     func state() async throws -> EngineState {
@@ -162,6 +173,10 @@ final class DaemonClient {
         try await action("/record/stop", payload: EmptyPayload())
     }
 
+    func silence() async throws {
+        try await action("/silence", payload: EmptyPayload())
+    }
+
     func masterRecord(action: String) async throws {
         try await self.action("/master-record", payload: MasterRecordPayload(action: action))
     }
@@ -174,8 +189,8 @@ final class DaemonClient {
         try await action("/layer/export", payload: TargetPayload(target: target))
     }
 
-    func generateFromLayer(_ target: Int, engine: String = "auto") async throws {
-        let payload = GenerateFromPayload(target: target, route: "hybrid", engine: engine, duration: nil)
+    func generateFromLayer(_ target: Int, engine: String = "auto", provider: String = "") async throws {
+        let payload = GenerateFromPayload(target: target, route: "hybrid", engine: engine, duration: nil, provider: provider)
         try await action("/layer/generate", payload: payload)
     }
 
@@ -270,8 +285,8 @@ final class DaemonClient {
         try await post("/library/sounds/\(soundID)/tags", payload: ["tags": tags])
     }
 
-    private func get<T: Decodable>(_ path: String) async throws -> T {
-        var request = try request(path: path, method: "GET")
+    private func get<T: Decodable>(_ path: String, timeout: TimeInterval = DaemonClient.controlTimeout) async throws -> T {
+        var request = try request(path: path, method: "GET", timeout: timeout)
         request.httpBody = nil
         let (data, response) = try await send(request)
         try validate(response: response, data: data)
@@ -313,14 +328,14 @@ final class DaemonClient {
         return result
     }
 
-    private func request(path: String, method: String) throws -> URLRequest {
+    private func request(path: String, method: String, timeout: TimeInterval = DaemonClient.controlTimeout) throws -> URLRequest {
         guard let metadata else {
             throw DaemonError.missingMetadata
         }
         guard let url = URL(string: path, relativeTo: metadata.baseURL) else {
             throw DaemonError.missingMetadata
         }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method
         if method == "POST" {
             request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
@@ -357,6 +372,7 @@ private struct GenerateFromPayload: Encodable {
     let route: String
     let engine: String
     let duration: Double?
+    let provider: String
 }
 
 private struct MasterRecordPayload: Encodable {

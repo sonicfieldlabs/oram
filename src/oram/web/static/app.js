@@ -161,22 +161,30 @@
     }
   }
 
-  async function apiGetDevices() {
+  async function apiGet(endpoint) {
     try {
-      const res = await fetch('/api/devices');
+      const headers = {};
+      if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
+      const res = await fetch(endpoint, { headers });
+      if (res.status === 401) {
+        addLog('auth failed — set ?token= in URL', 'error', '✕');
+        return null;
+      }
+      if (res.ok === false || (typeof res.status === 'number' && (res.status < 200 || res.status >= 300))) {
+        return null;
+      }
       return await res.json();
     } catch (e) {
       return null;
     }
   }
 
+  async function apiGetDevices() {
+    return apiGet('/api/devices');
+  }
+
   async function apiGetEngines() {
-    try {
-      const res = await fetch('/api/engines');
-      return await res.json();
-    } catch (e) {
-      return null;
-    }
+    return apiGet('/api/engines');
   }
 
   async function apiUploadLayer(target, file) {
@@ -418,6 +426,7 @@
       if (state.recording) updateTakeClock(state);
       if (state.master_recording) updateMasterRecordButton(true, state.master_recording_seconds || 0);
       state.layers?.forEach((layer, i) => paintCursor(i, layer));
+      updateMixerLive();
     };
     meterPending = true;
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(paint);
@@ -450,14 +459,69 @@
     if (meterDotOut) meterDotOut.className = dotClass(outDb) + ' meter-dot-out';
   }
 
-  function paintCursor(i, layer) {
-    const shell = document.getElementById('layer-' + i)?.querySelector('.waveform-shell');
-    if (shell) renderPlayhead(shell, layer);
+  const _layerDomCache = new Map();
+  function getLayerRefs(index) {
+    let refs = _layerDomCache.get(index);
+    const row = refs?.row || document.getElementById('layer-' + index);
+    if (!row) return null;
+    if (!refs || refs.row !== row) {
+      const shell = row.querySelector('.waveform-shell');
+      refs = {
+        row,
+        shell,
+        playhead: shell?.querySelector('.playhead') || null,
+        canvas: row.querySelector('.waveform-canvas'),
+        durEl: row.querySelector('.layer-dur'),
+        tagEl: row.querySelector('.layer-state-tag'),
+        loopReadout: row.querySelector('.loop-readout-inline'),
+        chipContainer: row.querySelector('.effect-chips'),
+        cornerTl: row.querySelector('.corner-tl'),
+        reverseBtn: row.querySelector('.corner-tl2'),
+        volStrip: row.querySelector('.vol-strip'),
+        loopSelection: shell?.querySelector('.loop-selection') || null,
+        readout: shell?.querySelector('.loop-readout') || null,
+      };
+      _layerDomCache.set(index, refs);
+    }
+    return refs;
   }
 
-  function renderPlayhead(shell, layer) {
-    // DOM playhead — smooth interpolation, skips transition on transport wraps
-    const playhead = shell.querySelector('.playhead');
+  function layerStructuralEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    const skipRevisionWaveform = a.waveform_revision != null && a.waveform_revision === b.waveform_revision;
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    for (let i = 0; i < keysA.length; i++) {
+      const key = keysA[i];
+      if (key === 'playhead_pct' || key === 'output_level') continue;
+      if (skipRevisionWaveform && key === 'waveform') continue;
+      const va = a[key];
+      const vb = b[key];
+      if (va === vb) continue;
+      if (va && vb && typeof va === 'object' && typeof vb === 'object') {
+        if (JSON.stringify(va) !== JSON.stringify(vb)) return false;
+      } else {
+        return false;
+      }
+    }
+    for (let i = 0; i < keysB.length; i++) {
+      const key = keysB[i];
+      if (key === 'playhead_pct' || key === 'output_level') continue;
+      if (skipRevisionWaveform && key === 'waveform') continue;
+      if (!(key in a)) return false;
+    }
+    return true;
+  }
+
+  function paintCursor(i, layer) {
+    const refs = getLayerRefs(i);
+    if (refs?.shell) renderPlayhead(refs.shell, layer, refs.playhead);
+  }
+
+  function renderPlayhead(shell, layer, cachedPlayhead) {
+    // DOM playhead — compositor-only translateX, skips transition on transport wraps
+    const playhead = cachedPlayhead || shell.querySelector('.playhead');
     if (playhead) {
       const newPct = visualPlayheadPct(layer);
       const isPlaying = layer.state !== 'empty' && newPct > 0;
@@ -469,10 +533,11 @@
       const crossedWrap = layer.playback_reverse
         ? newPct > oldPct + 1.5
         : newPct < oldPct - 1.5;
+      const transform = `translateX(${newPct}%)`;
       // A loop wrap, seek/reset, or reverse toggle should not animate through the audio.
       if (reverseChanged || Math.abs(newPct - oldPct) > 8 || crossedWrap) {
         shell.classList.add('playhead-jump');
-        playhead.style.left = newPct + '%';
+        playhead.style.transform = transform;
         // Keep transition suppression through paint without a layout read.
         if (typeof requestAnimationFrame === 'function') {
           requestAnimationFrame(() => requestAnimationFrame(() => shell.classList.remove('playhead-jump')));
@@ -480,7 +545,7 @@
           shell.classList.remove('playhead-jump');
         }
       } else {
-        playhead.style.left = newPct + '%';
+        playhead.style.transform = transform;
       }
       playhead.dataset.pct = String(newPct);
       playhead.dataset.reverse = String(!!layer.playback_reverse);
@@ -542,7 +607,10 @@
       s.layers.forEach((layer, i) => {
         const before = previous?.layers?.[i];
         if (before && (i === s.selected_layer) === (i === previous.selected_layer) &&
-            JSON.stringify(before) === JSON.stringify(layer)) return;
+            layerStructuralEqual(before, layer)) {
+          paintCursor(i, layer);
+          return;
+        }
         renderLayer(i, layer, s.selected_layer);
       });
 
@@ -557,6 +625,8 @@
         }
       }
     }
+
+    updateMixerLive();
 
     // server log sync
     syncServerLog(s.log_events || s.log || []);
@@ -602,8 +672,9 @@
   }
 
   function renderLayer(index, layer, selectedIndex) {
-    const row = document.getElementById('layer-' + index);
-    if (!row) return;
+    const refs = getLayerRefs(index);
+    if (!refs) return;
+    const { row, shell, playhead, canvas, durEl, tagEl, loopReadout, chipContainer, cornerTl, reverseBtn, volStrip, loopSelection, readout } = refs;
 
     row.classList.toggle('selected', index === selectedIndex);
     row.classList.toggle('recording', layer.state === 'recording');
@@ -612,22 +683,21 @@
     // (mode tag and mode-btn removed in v3.1 — per-layer mode controls dropped)
 
     // duration
-    const durEl = row.querySelector('.layer-dur');
-    durEl.textContent = layer.duration > 0 ? layer.duration.toFixed(1) + 's' : '';
+    if (durEl) durEl.textContent = layer.duration > 0 ? layer.duration.toFixed(1) + 's' : '';
 
     // state tag — only show non-default states (mute/solo are shown on the number button)
-    const tagEl = row.querySelector('.layer-state-tag');
-    let stateText = '';
-    if (layer.state === 'recording') stateText = 'rec';
-    else if (layer.muted) stateText = 'muted';
-    else if (layer.solo) stateText = 'solo';
-    else if (layer.one_shot) stateText = layer.playback_ended ? 'ended' : 'hit';
-    else if (layer.is_generated) stateText = 'gen d' + (layer.generation_depth || 0);
-    tagEl.textContent = stateText;
-    tagEl.className = 'layer-state-tag ' + (layer.is_generated ? 'generated' : (stateText || 'idle'));
+    if (tagEl) {
+      let stateText = '';
+      if (layer.state === 'recording') stateText = 'rec';
+      else if (layer.muted) stateText = 'muted';
+      else if (layer.solo) stateText = 'solo';
+      else if (layer.one_shot) stateText = layer.playback_ended ? 'ended' : 'hit';
+      else if (layer.is_generated) stateText = 'gen d' + (layer.generation_depth || 0);
+      tagEl.textContent = stateText;
+      tagEl.className = 'layer-state-tag ' + (layer.is_generated ? 'generated' : (stateText || 'idle'));
+    }
 
     // loop readout
-    const loopReadout = row.querySelector('.loop-readout-inline');
     if (loopReadout) {
       if (layer.loop_enabled && layer.state !== 'empty') {
         const s = (layer.loop_start_seconds || 0).toFixed(2);
@@ -639,9 +709,8 @@
     }
 
     // effect chips
-    const chipContainer = row.querySelector('.effect-chips');
     if (chipContainer && layer.effects) {
-      chipContainer.innerHTML = '';
+      chipContainer.textContent = '';
       layer.effects.forEach(fx => {
         const chip = document.createElement('span');
         chip.className = 'effect-chip';
@@ -657,14 +726,12 @@
     row.title = infoParts.join('  ') || '';
 
     // mute/solo/empty states reflected on the top-left corner (layer identity)
-    const cornerTl = row.querySelector('.corner-tl');
     if (cornerTl) {
       cornerTl.classList.toggle('muted', !!layer.muted);
       cornerTl.classList.toggle('solo', !!layer.solo);
       cornerTl.classList.toggle('is-empty', layer.state === 'empty');
       cornerTl.setAttribute('aria-pressed', !!layer.muted);
     }
-    const reverseBtn = row.querySelector('.corner-tl2');
     if (reverseBtn) {
       reverseBtn.classList.toggle('active', !!layer.playback_reverse);
       reverseBtn.classList.toggle('is-empty', layer.state === 'empty');
@@ -672,7 +739,6 @@
     }
 
     // volume strip — vertical fill column (skip updates while dragging OR during post-drag cooldown)
-    const volStrip = row.querySelector('.vol-strip');
     if (volStrip && !volStrip._dragging && !volStrip._cooldown) {
       const rawVol = Math.round(volumeToStripPos(layerVolume(layer)));
       volStrip.dataset.value = rawVol;
@@ -680,7 +746,6 @@
     }
 
     // loop selection overlay — non-destructive, persists when loop is active
-    const shell = row.querySelector('.waveform-shell');
     if (shell) {
       const isEmpty = layer.state === 'empty';
       shell.classList.toggle('empty', isEmpty);
@@ -716,21 +781,19 @@
 
       // skip while user is dragging — UI handles its own overlay
       if (!shell._selecting) {
-        const overlay = shell.querySelector('.loop-selection');
-        if (overlay) {
+        if (loopSelection) {
           if (!isEmpty && loopEnabled) {
             const left = Math.max(0, Math.min(100, startPct));
             const right = Math.max(0, Math.min(100, endPct));
-            overlay.style.left = left + '%';
-            overlay.style.width = Math.max(0, right - left) + '%';
+            loopSelection.style.left = left + '%';
+            loopSelection.style.width = Math.max(0, right - left) + '%';
           } else {
-            overlay.style.width = '0';
+            loopSelection.style.width = '0';
           }
         }
       }
       syncLoopFadeVisuals(shell, layer, loopEnabled);
       syncInpaintVisuals(shell, layer);
-      const readout = shell.querySelector('.loop-readout');
       if (readout) {
         if (!isEmpty && loopEnabled) {
           const dur = layer.duration || 0;
@@ -742,11 +805,10 @@
         }
       }
 
-      renderPlayhead(shell, layer);
+      renderPlayhead(shell, layer, playhead);
     }
 
     // waveform — playhead is now a DOM overlay, so canvas redraws only on real changes
-    const canvas = row.querySelector('.waveform-canvas');
     const cachedWaveform = getCachedWaveform(layer, canvas);
     drawWaveform(canvas, layer, cachedWaveform);
     ensureWaveform(layer, canvas);
@@ -1225,7 +1287,7 @@
 
   async function loadDevices() {
     const data = await apiGetDevices();
-    if (!data) return;
+    if (!data || !Array.isArray(data.devices)) return;
 
     const inputDevices = data.devices.filter(d => d.is_input);
     const outputDevices = data.devices.filter(d => d.is_output);
@@ -2524,8 +2586,6 @@
   }
 
   // ── mixer channel rendering ──
-  let _mixerUpdateTimer = null;
-
   function renderMixerChannels() {
     const container = document.getElementById('mixer-channels');
     if (!container || !state.layers) return;
@@ -2632,16 +2692,12 @@
       });
     });
 
-    // start live update
-    clearInterval(_mixerUpdateTimer);
-    _mixerUpdateTimer = setInterval(updateMixerLive, 120);
+    updateMixerLive();
   }
 
   function updateMixerLive() {
     if (document.hidden) return;
     if (!mixerPanel || mixerPanel.classList.contains('hidden')) {
-      clearInterval(_mixerUpdateTimer);
-      _mixerUpdateTimer = null;
       return;
     }
     if (!state.layers) return;
@@ -3088,7 +3144,7 @@
 
   async function loadEngines() {
     const data = await apiGetEngines();
-    if (!data || !data.engines) return;
+    if (!data || !Array.isArray(data.engines)) return;
 
     engineSelector.innerHTML = '';
     const selectableEngines = data.engines.filter(e =>
