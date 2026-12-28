@@ -399,8 +399,8 @@ class ElevenLabsVoiceDesignEngine:
         the prompt should describe the desired voice characteristics:
         "a warm, breathy female voice with a slight rasp"
         """
-        import io
-
+        from oram.engines.audio_output import decode_audio_base64
+        from oram.gateway.base import GenerationFailedError
         from oram.gateway.client import ElevenLabsHTTPClient
 
         body = {
@@ -413,12 +413,15 @@ class ElevenLabsVoiceDesignEngine:
         }
 
         client = ElevenLabsHTTPClient(self._api_key, timeout=60.0)
-        response = client.post_json("/text-to-voice/create-previews", body)
+        try:
+            response = client.post_json("/text-to-voice/create-previews", body)
+        finally:
+            if hasattr(client, "close"):
+                client.close()
 
         # parse previews response
         data = response.json()
         previews = data.get("previews", [])
-        from oram.gateway.base import GenerationFailedError
 
         if not previews:
             raise GenerationFailedError(prompt=request.prompt, status=response.status_code, body="no previews generated")
@@ -431,20 +434,12 @@ class ElevenLabsVoiceDesignEngine:
         if not audio_b64:
             raise GenerationFailedError(prompt=request.prompt, status=response.status_code, body="voice preview had no audio")
 
-        import base64
-        import binascii
-
-        import soundfile as sf
-
         try:
-            audio, sr = sf.read(io.BytesIO(base64.b64decode(audio_b64)))
-        except (binascii.Error, ValueError, RuntimeError, sf.LibsndfileError) as exc:
+            audio, sr = decode_audio_base64(audio_b64)
+        except ValueError as exc:
             raise GenerationFailedError(
                 prompt=request.prompt, status=response.status_code, body=f"could not decode voice preview: {exc}"
             ) from exc
-        if audio.ndim == 1:
-            audio = np.column_stack([audio, audio])
-        audio = audio.astype(np.float32)
 
         return GenerationResult(
             audio=audio,
@@ -452,6 +447,7 @@ class ElevenLabsVoiceDesignEngine:
             engine_id=self.spec.id,
             provider=self.spec.provider.value,
             prompt_used=request.prompt,
+            duration_seconds=len(audio) / sr if sr > 0 else 0.0,
             cost_credits=client.parse_cost_header(response) or 100,
             metadata={
                 "mode": "voice_design",
@@ -501,43 +497,40 @@ class ElevenLabsIsolationEngine:
         if request.source_audio is None:
             raise ValueError("voice isolation requires source_audio in the request")
 
-        import io
+        from oram.engines.audio_output import decode_audio_bytes
+        from oram.gateway.base import GenerationFailedError
+        from oram.gateway.client import ElevenLabsHTTPClient, encode_pcm16_wav_bytes
 
-        import soundfile as sf
-
-        from oram.gateway.client import ElevenLabsHTTPClient
-
-        # encode source to WAV
-        buf = io.BytesIO()
-        mono = (
-            np.mean(request.source_audio, axis=1)
-            if request.source_audio.ndim > 1
-            else request.source_audio
-        )
-        sf.write(buf, mono, request.source_sample_rate, format="WAV", subtype="PCM_16")  # nosemgrep: python.django.security.injection.request-data-write.request-data-write -- in-memory buffer, not a filesystem path
-        buf.seek(0)
+        # encode source to WAV (peak-scaling > 1.0 to avoid PCM16 clipping)
+        buf = encode_pcm16_wav_bytes(request.source_audio, request.source_sample_rate)
 
         client = ElevenLabsHTTPClient(self._api_key, timeout=120.0)
-        response = client.post_multipart(
-            "/audio-isolation",
-            files={"audio": ("audio.wav", buf, "audio/wav")},
-            data={},
-        )
+        try:
+            response = client.post_multipart(
+                "/audio-isolation",
+                files={"audio": ("audio.wav", buf, "audio/wav")},
+                data={},
+            )
+        finally:
+            if hasattr(client, "close"):
+                client.close()
 
         # decode response audio
-        audio_buf = io.BytesIO(response.content)
         try:
-            audio, sr = sf.read(audio_buf)
-            if audio.ndim == 1:
-                audio = np.column_stack([audio, audio])
-            audio = audio.astype(np.float32)
-        except Exception:
-            from oram.gateway.base import GenerationFailedError
+            audio, sr = decode_audio_bytes(response.content)
+        except ValueError as exc:
             raise GenerationFailedError(
                 prompt="[voice isolation]",
                 status=0,
-                body=f"failed to decode {len(response.content)} bytes",
-            )
+                body=f"failed to decode {len(response.content)} bytes: {exc}",
+            ) from exc
+
+        source_frames = len(request.source_audio)
+        fallback_cost = (
+            float(source_frames / request.source_sample_rate * 20)
+            if request.source_sample_rate > 0
+            else 0.0
+        )
 
         return GenerationResult(
             audio=audio,
@@ -545,7 +538,7 @@ class ElevenLabsIsolationEngine:
             engine_id=self.spec.id,
             provider=self.spec.provider.value,
             prompt_used="[voice isolation]",
-            duration_seconds=len(audio) / sr,
-            cost_credits=client.parse_cost_header(response) or float(len(mono) / request.source_sample_rate * 20),
+            duration_seconds=len(audio) / sr if sr > 0 else 0.0,
+            cost_credits=client.parse_cost_header(response) or fallback_cost,
             metadata={"mode": "voice_isolation"},
         )

@@ -6,12 +6,11 @@ phonetic extraction, and timestamp generation.
 
 from __future__ import annotations
 
-import io
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from oram.gateway.client import ElevenLabsHTTPClient
+from oram.gateway.client import ElevenLabsHTTPClient, encode_pcm16_wav_bytes
 from oram_security.credentials import resolve_provider_secret
 
 API_BASE = "https://api.elevenlabs.io/v1"
@@ -37,9 +36,20 @@ class ScribeAdapter:
 
     def __init__(self, api_key: str | None = None):
         self._api_key = (resolve_provider_secret("elevenlabs") or "") if api_key is None else api_key
+        self._client: ElevenLabsHTTPClient | None = None
 
     def is_available(self) -> bool:
         return bool(self._api_key)
+
+    def _get_client(self) -> ElevenLabsHTTPClient:
+        if self._client is None:
+            self._client = ElevenLabsHTTPClient(self._api_key, timeout=60.0)
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def transcribe(
         self,
@@ -54,25 +64,21 @@ class ScribeAdapter:
             tag_audio_events: bool (default: True)
             diarize: bool (default: False)
         """
-        import soundfile as sf
-
         params = params or {}
+        diarize = bool(params.get("diarize", False))
 
-        # encode to WAV
-        buf = io.BytesIO()
-        mono = np.mean(audio, axis=1) if audio.ndim > 1 else audio
-        sf.write(buf, mono, sample_rate, format="WAV", subtype="PCM_16")
-        buf.seek(0)
+        # encode to WAV (peak-scaling > 1.0 to avoid PCM16 clipping)
+        buf = encode_pcm16_wav_bytes(audio, sample_rate)
 
         form_data = {
             "model_id": "scribe_v2",
             "tag_audio_events": str(params.get("tag_audio_events", True)).lower(),
-            "diarize": str(params.get("diarize", False)).lower(),
+            "diarize": str(diarize).lower(),
         }
         if "language_code" in params:
             form_data["language_code"] = params["language_code"]
 
-        client = ElevenLabsHTTPClient(self._api_key, timeout=60.0)
+        client = self._get_client()
         response = client.post_multipart(
             "/speech-to-text",
             files={"file": ("audio.wav", buf, "audio/wav")},
@@ -80,31 +86,54 @@ class ScribeAdapter:
         )
 
         data = response.json()
-        return self._parse_response(data)
+        return self._parse_response(data, diarize=diarize)
 
-    def _parse_response(self, data: dict) -> ScribeResult:
+    def _parse_response(self, data: dict, *, diarize: bool = False) -> ScribeResult:
         """parse Scribe API response into ScribeResult."""
         result = ScribeResult()
         result.text = data.get("text", "")
         result.language = data.get("language_code", "")
 
-        # word-level timestamps
+        seen_speakers: dict[str, None] = {}
+
+        # word-level timestamps & optional diarization speaker IDs
         for word_info in data.get("words", []):
-            result.words.append({
+            entry = {
                 "text": word_info.get("text", ""),
                 "start": word_info.get("start", 0),
                 "end": word_info.get("end", 0),
                 "type": word_info.get("type", "word"),
-            })
+            }
+            speaker = word_info.get("speaker_id") or word_info.get("speaker")
+            if speaker:
+                speaker_str = str(speaker)
+                entry["speaker_id"] = speaker_str
+                seen_speakers.setdefault(speaker_str, None)
+            result.words.append(entry)
 
-        # audio events
-        for event in data.get("words", []):
-            if event.get("type") == "audio_event":
+            if word_info.get("type") == "audio_event":
                 result.events.append({
-                    "text": event.get("text", ""),
-                    "start": event.get("start", 0),
-                    "end": event.get("end", 0),
+                    "text": word_info.get("text", ""),
+                    "start": word_info.get("start", 0),
+                    "end": word_info.get("end", 0),
                 })
+
+        for utterance in data.get("utterances", []) or []:
+            if isinstance(utterance, dict):
+                speaker = utterance.get("speaker_id") or utterance.get("speaker")
+                if speaker:
+                    seen_speakers.setdefault(str(speaker), None)
+
+        for speaker in data.get("speakers", []) or []:
+            if isinstance(speaker, dict):
+                speaker_id = speaker.get("speaker_id") or speaker.get("id") or speaker.get("name")
+                if speaker_id:
+                    seen_speakers.setdefault(str(speaker_id), None)
+            elif speaker:
+                seen_speakers.setdefault(str(speaker), None)
+
+        if diarize or seen_speakers:
+            result.speakers = list(seen_speakers.keys())
 
         # determine speech/voice presence
         result.contains_speech = bool(result.text.strip())

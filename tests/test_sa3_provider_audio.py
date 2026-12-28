@@ -186,9 +186,13 @@ def test_mlx_keeps_unselected_samples_and_prior_edits_for_short_masks(store, mon
         calls.append(command)
         # Simulate a codec that changes the full timeline on every pass.
         sf.write(command[command.index("--out") + 1], np.full_like(original, 600 * len(calls)), 44100)
-        return subprocess.CompletedProcess(command, 0, "", "")
+        proc = Mock()
+        proc.returncode = 0
+        proc.poll.return_value = 0
+        proc.communicate.return_value = ("", "")
+        return proc
 
-    monkeypatch.setattr(subprocess, "run", render)
+    monkeypatch.setattr(subprocess, "Popen", render)
     result = provider.inpaint(InpaintRequest(
         model="medium", provider=provider.provider_id, prompt="rain", duration=1, seed=17,
         input_audio_path=str(source), inpaint_ranges=ranges,
@@ -221,11 +225,21 @@ def test_mlx_failure_is_terminal_with_readable_metadata(store, monkeypatch, fail
     monkeypatch.setattr(provider, "is_available", lambda: True)
 
     def fail(command, **kwargs):
+        proc = Mock()
         if failure == "timeout":
-            raise subprocess.TimeoutExpired(command, 7, output=b"progress", stderr=b"error")
-        return subprocess.CompletedProcess(command, 0, "", "")
+            proc.poll.return_value = None
+            proc.returncode = -9
+            proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(command, 7, output=b"progress", stderr=b"error"),
+                (b"progress", b"error"),
+            ]
+        else:
+            proc.poll.return_value = 0
+            proc.returncode = 0
+            proc.communicate.return_value = ("", "")
+        return proc
 
-    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.setattr(subprocess, "Popen", fail)
     result = provider.generate(GenerateRequest(model="medium", provider=provider.provider_id, prompt="test"))
     assert result.status == store.get_job(result.job_id).status == "error"
     assert not result.audio_files

@@ -5,6 +5,8 @@ import struct
 import wave
 from pathlib import Path
 
+import numpy as np
+
 WAV_WRITE_CHUNK_FRAMES = 16_384
 
 
@@ -21,9 +23,7 @@ def write_sine_wav(
     path.parent.mkdir(parents=True, exist_ok=True)
     frames = int(max(duration, 0.01) * sample_rate)
     max_amp = int(32767 * max(0.0, min(amplitude, 1.0)))
-
-    pack = struct.Struct("<h").pack
-    angular = 2.0 * math.pi * frequency
+    step = (2.0 * math.pi * frequency) / float(sample_rate)
 
     with wave.open(str(path), "wb") as wav:
         wav.setnchannels(channels)
@@ -31,13 +31,12 @@ def write_sine_wav(
         wav.setframerate(sample_rate)
         for start in range(0, frames, WAV_WRITE_CHUNK_FRAMES):
             stop = min(frames, start + WAV_WRITE_CHUNK_FRAMES)
-            buffer = bytearray((stop - start) * channels * 2)
-            offset = 0
-            for idx in range(start, stop):
-                frame = pack(int(max_amp * math.sin(angular * idx / sample_rate))) * channels
-                buffer[offset : offset + len(frame)] = frame
-                offset += len(frame)
-            wav.writeframesraw(buffer)
+            indices = np.arange(start, stop, dtype=np.float64)
+            mono = np.trunc(max_amp * np.sin(indices * step)).astype("<i2")
+            if channels == 1:
+                wav.writeframesraw(mono.tobytes())
+            else:
+                wav.writeframesraw(np.repeat(mono[:, None], channels, axis=1).tobytes())
 
 
 def write_silence_wav(

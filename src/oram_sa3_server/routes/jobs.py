@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import time
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
@@ -68,6 +67,18 @@ def cancel_job(job_id: str) -> dict[str, str | bool]:
     return {"job_id": job_id, **result}
 
 
+@router.delete("/jobs/{job_id}/artifacts")
+def delete_job_artifacts(job_id: str) -> dict[str, str | int]:
+    job = storage.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"job not found: {job_id}")
+    try:
+        deleted = storage.cleanup_job_artifacts(job_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"job_id": job_id, "deleted": deleted}
+
+
 @router.websocket("/jobs/{job_id}/events")
 async def job_events(websocket: WebSocket, job_id: str) -> None:
     if not is_allowed_origin(
@@ -82,7 +93,7 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
     deadline = time.monotonic() + JOB_EVENTS_TIMEOUT_SECONDS
     try:
         while True:
-            job = storage.get_job(job_id)
+            job, version = storage.get_job_with_version(job_id)
             if job is None:
                 await websocket.send_json(
                     {
@@ -100,11 +111,12 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
                 last_signature = signature
             if payload["status"] in {"done", "error", "cancelled"}:
                 return
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 await websocket.send_json(
                     {**payload, "error": "job events stream timed out"}
                 )
                 return
-            await asyncio.sleep(1.0)
+            await storage.await_job_change(job_id, version, timeout=min(5.0, remaining))
     except WebSocketDisconnect:
         return

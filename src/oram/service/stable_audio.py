@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -80,8 +81,8 @@ class StableAudioRenderRequest(BaseModel):
     provider: str = "auto"
     model: str = "auto"
     decoder: str = "auto"
-    local_provider: str = "stable_audio_mlx"
-    local_model: str = "medium-mlx"
+    local_provider: str = ""
+    local_model: str = "auto"
     service_url: str = ""
     chunked_decode: bool | None = None
     source_layer: int | str | None = None
@@ -141,6 +142,19 @@ def capabilities(max_duration, *, api_url=""):
     return profiles
 
 
+def _effective_local_provider(requested: str) -> str:
+    from oram.engines.stable_audio import _normalize_local_provider
+
+    value = str(requested or "").strip()
+    if value.lower() in {"", "auto"}:
+        value = (
+            os.environ.get("ORAM_STABLE_AUDIO_LOCAL_PROVIDER", "").strip()
+            or os.environ.get("ORAM_SA3_PROVIDER", "").strip()
+            or "stable_audio_mlx"
+        )
+    return _normalize_local_provider(value)
+
+
 def validate_controls(req, engine, max_duration, *, api_url=""):
     from oram.engines.stable_audio import _loopback_service_url, _normalize_local_model, uses_stability_api
 
@@ -149,7 +163,7 @@ def validate_controls(req, engine, max_duration, *, api_url=""):
     expected = "local" if engine == LOCAL_ENGINE else "stability"
     if req.provider not in ("", "auto", expected):
         raise ValueError("Stable Audio model conflicts with the selected provider")
-    backend = req.local_provider if engine == LOCAL_ENGINE else "stability"
+    backend = _effective_local_provider(req.local_provider) if engine == LOCAL_ENGINE else "stability"
     if engine == LOCAL_ENGINE and backend not in {"stable_audio_mlx", "stable_audio_python", "mock"}:
         raise ValueError("Local requires MLX, Python or mock")
     if engine == LOCAL_ENGINE and req.service_url not in ("", "embedded") and not _loopback_service_url(req.service_url):
@@ -195,7 +209,8 @@ def validate_controls(req, engine, max_duration, *, api_url=""):
     if any(item.get("interval", [0, 1]) != [0, 1] or item.get("layer_filter")
            or item.get("conditioner_strength") is not None for item in stack):
         raise ValueError("LoRA intervals, layer filters and conditioner strengths are unavailable")
-    model = _normalize_local_model(req.local_model, backend)
+    raw_local_model = "" if str(req.local_model or "").strip().lower() in {"", "auto"} else req.local_model
+    model = _normalize_local_model(raw_local_model, backend)
     if backend in {"stable_audio_mlx", "stable_audio_python"} and model not in profile["models"]:
         raise ValueError(f"unsupported {backend} model")
 
@@ -264,11 +279,14 @@ def engine_params(req: StableAudioRenderRequest, *, source_layer=None, duration:
         "variation_count": req.variation_count,
         "inpaint_ranges": _inpaint_ranges(req, source_layer, duration),
         "lora_stack": _lora_stack(req),
-        "local_provider": req.local_provider,
-        "local_model": req.local_model,
         "service_url": req.service_url,
     }
-    if req.local_provider == "stable_audio_python":
+    if req.local_provider and req.local_provider.lower() != "auto":
+        params["local_provider"] = req.local_provider
+    if req.local_model and req.local_model.lower() != "auto":
+        params["local_model"] = req.local_model
+    effective_backend = _effective_local_provider(req.local_provider)
+    if effective_backend == "stable_audio_python":
         params["chunked_decode"] = req.chunked_decode if req.chunked_decode is not None else True
     if source_layer is not None:
         params["source_duration"] = source_layer.duration_seconds
