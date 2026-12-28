@@ -142,7 +142,21 @@ _LOSSY_EFFECTS = frozenset({
     "spatial_wide",
 })
 
-_SUCCEEDED_COMMAND_STATUSES = frozenset({"ok", "accepted", "succeeded", "success", "completed"})
+_SUCCEEDED_COMMAND_STATUSES = frozenset({"ok", "accepted", "succeeded", "success", "completed", "committed", "applied"})
+_NON_APPLIED_COMMAND_STATUSES = frozenset({
+    "error",
+    "failed",
+    "rejected",
+    "cancelled",
+    "denied",
+    "aborted",
+    "queued",
+    "pending",
+    "unchanged",
+    "noop",
+    "skipped",
+    "needs_confirmation",
+})
 _FAILED_COMMAND_STATUSES = frozenset({"error", "failed", "rejected", "cancelled", "denied", "aborted"})
 _COMMAND_STATUS_TO_OUTCOME: dict[str, str] = {
     "ok": "accepted",
@@ -150,6 +164,14 @@ _COMMAND_STATUS_TO_OUTCOME: dict[str, str] = {
     "succeeded": "accepted",
     "success": "accepted",
     "completed": "accepted",
+    "committed": "committed",
+    "applied": "applied",
+    "queued": "queued",
+    "pending": "pending",
+    "unchanged": "unchanged",
+    "noop": "noop",
+    "skipped": "skipped",
+    "needs_confirmation": "needs_confirmation",
     "error": "failed",
     "failed": "failed",
     "rejected": "rejected",
@@ -157,6 +179,42 @@ _COMMAND_STATUS_TO_OUTCOME: dict[str, str] = {
     "denied": "denied",
     "aborted": "aborted",
 }
+_QUEUED_OR_NOOP_MSG_PREFIXES = (
+    "overdubbing ",
+    "recording ",
+    "queued",
+    "unchanged",
+    "noop",
+    "pending",
+    "skipped",
+    "needs confirmation",
+)
+_VALID_MEDIA_STATUSES = frozenset({"embedded", "external", "ephemeral_local", "withheld", "absent"})
+_MEDIA_ENTRY_ALLOWED_KEYS = frozenset({
+    "id",
+    "status",
+    "sha256",
+    "bytes",
+    "mime",
+    "duration_ms",
+    "sample_rate_hz",
+    "channels",
+    "path",
+    "resolvers",
+    "seektable_present",
+    "soft_bindings",
+    "absence_kind",
+    "attributed_to",
+    "note",
+    "ext",
+})
+_EMBEDDED_MEDIA_PATH_RE = re.compile(r"^media/sha256/[0-9a-f]{64}\.[a-z0-9]{1,16}$")
+_ISO_NS_RE = re.compile(
+    r"^(?!0000)(?P<base>[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+    r"[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
+    r"(?:\.(?P<frac>[0-9]{1,9}))?"
+    r"(?P<tz>[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?$"
+)
 
 _SENSITIVE_NESTED_KEYS = frozenset({
     "generation_prompt",
@@ -191,13 +249,16 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)"
 )
 _USERINFO_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/@\"'<>]+:[^\s/@\"'<>]+@[^\s\"'<>)\]]+")
+_CRED_VALUE = r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;"'<>)\]}]+)?"""
 _CREDENTIAL_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|"
-    r"access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|session[_-]?key)"
-    r"\s*[:=]\s*[^\s,;\"'<>)\]]*"
+    r'(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|'
+    r'access[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|session[_-]?key)'
+    r'["\']?\s*[:=]\s*' + _CRED_VALUE
 )
-_AUTH_HEADER_RE = re.compile(r"(?i)(?<![A-Za-z0-9])authorization\s*[:=]\s*(?:(?:bearer|basic)\s+)?[^\s,;\"'<>)\]]*")
-_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9])bearer\s+[A-Za-z0-9._~+/=-]{6,}")
+_AUTH_HEADER_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9])authorization["\']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?' + _CRED_VALUE
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9])bearer\s+" + r'(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[A-Za-z0-9._~+/=-]{6,})')
 _KNOWN_KEY_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
     r"sk-[A-Za-z0-9_-]{10,}|"
@@ -243,6 +304,10 @@ _AUDITUM_DENY_NETS = tuple(
 _AUDITUM_WS = r"\x00-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _AUDITUM_TOKEN = re.compile(rf"[^{_AUDITUM_WS}]+")
 _AUDITUM_FILE_REF = re.compile(r"(?:^|[^a-z0-9_])file:", re.I | re.ASCII)
+_AUDITUM_RESTRICTED_SCHEME = re.compile(
+    rf"(?:^|[^a-z0-9_+.-])(?!(?:urn|doi|did):)[a-z][a-z0-9+.-]*:[^{_AUDITUM_WS}]",
+    re.I | re.ASCII,
+)
 _AUDITUM_LOCAL = re.compile(
     rf"\\|(?:^|[^a-z0-9_/])(?:~[^{_AUDITUM_WS}\"'<>()\[\]{{}}/:]*/|\.\.?/|file:)"
     rf"|(?:^|[^a-z0-9_/+.-])[a-z]:[^{_AUDITUM_WS}\"'<>:]"
@@ -503,11 +568,22 @@ def _format_rfc3339_utc(value: datetime | str | None, name: str = "timestamp") -
         except ValueError:
             raise ValueError(f"{name}: invalid calendar date in RFC 3339 timestamp") from None
         return raw
+    match = _ISO_NS_RE.fullmatch(raw)
+    if match is None:
+        raise ValueError(f"{name}: invalid RFC 3339 timestamp {value!r}")
+    base = match.group("base").replace(" ", "T").replace("t", "T")
+    raw_frac = match.group("frac") or ""
+    raw_tz = match.group("tz") or "+00:00"
+    if raw_tz in ("Z", "z"):
+        raw_tz = "+00:00"
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed_sec = datetime.fromisoformat(base + raw_tz).astimezone(timezone.utc)
     except ValueError:
         raise ValueError(f"{name}: invalid RFC 3339 timestamp {value!r}") from None
-    return _format_rfc3339_utc(parsed, name)
+    trimmed_frac = raw_frac.rstrip("0")
+    if trimmed_frac:
+        return parsed_sec.strftime("%Y-%m-%dT%H:%M:%S") + f".{trimmed_frac}Z"
+    return parsed_sec.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _rfc3339_sort_key(ts: str) -> str:
@@ -667,6 +743,9 @@ def _redact_known_prompts(text: str, prompts: Sequence[str]) -> str:
         if len(norm) >= 4:
             pattern = re.compile(r"\s+".join(re.escape(tok) for tok in norm.split()), re.IGNORECASE)
             out = pattern.sub("[redacted-prompt]", out)
+        elif len(norm) == 3:
+            pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(norm)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            out = pattern.sub("[redacted-prompt]", out)
     return out
 
 
@@ -678,7 +757,11 @@ def _contains_known_prompt(text: str, prompts: Sequence[str]) -> bool:
         norm = " ".join(prompt.split()).strip().lower()
         if not norm:
             continue
-        if lowered == norm or (len(norm) >= 4 and norm in lowered):
+        if lowered == norm:
+            return True
+        if len(norm) >= 4 and norm in lowered:
+            return True
+        if len(norm) == 3 and re.search(rf"(?<![a-z0-9_]){re.escape(norm)}(?![a-z0-9_])", lowered):
             return True
     return False
 
@@ -932,25 +1015,331 @@ def _validate_onset_grid(value: Any) -> tuple[Any, str]:
     )
 
 
-def _command_succeeded(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
-    """Return True only when explicit success evidence is present and no failure indicator is set."""
+def _command_not_failed(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
+    """Return True when a command did not fail/reject/cancel."""
     if isinstance(cmd, CommandLogEntry):
         status = str(cmd.status or "").strip().lower()
-        if status in _FAILED_COMMAND_STATUSES:
-            return False
-        return status in _SUCCEEDED_COMMAND_STATUSES
+        return status not in _FAILED_COMMAND_STATUSES and status in _SUCCEEDED_COMMAND_STATUSES
     if not isinstance(cmd, Mapping):
         return False
-    ok_flag = cmd.get("ok")
-    if isinstance(ok_flag, bool) and ok_flag is False:
+    if cmd.get("ok") is False:
         return False
     status = str(cmd.get("status") or "").strip().lower()
     outcome = str(cmd.get("outcome") or "").strip().lower()
     if status in _FAILED_COMMAND_STATUSES or outcome in _FAILED_COMMAND_STATUSES:
         return False
-    if ok_flag is True:
+    return bool(cmd.get("ok") is True or status in _SUCCEEDED_COMMAND_STATUSES or outcome in _SUCCEEDED_COMMAND_STATUSES)
+
+
+def _command_explicit_transition(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
+    """Return True if a command carries explicit committed/mutated transition evidence."""
+    if isinstance(cmd, CommandLogEntry):
+        status = str(cmd.status or "").strip().lower()
+        if status in ("committed", "applied"):
+            return True
+        return False
+    if not isinstance(cmd, Mapping):
+        return False
+    status = str(cmd.get("status") or "").strip().lower()
+    outcome = str(cmd.get("outcome") or "").strip().lower()
+    if status in ("committed", "applied") or outcome in ("committed", "applied"):
+        return True
+    if cmd.get("applied") is True or cmd.get("changed") is True:
+        return True
+    changed = cmd.get("changed")
+    if isinstance(changed, Sequence) and not isinstance(changed, (str, bytes)) and len(changed) > 0:
+        return True
+    result = cmd.get("result")
+    if isinstance(result, Mapping):
+        if result.get("applied") is True or result.get("changed") is True:
+            return True
+        r_changed = result.get("changed")
+        if isinstance(r_changed, Sequence) and not isinstance(r_changed, (str, bytes)) and len(r_changed) > 0:
+            return True
+        if str(result.get("outcome") or "").strip().lower() in ("committed", "applied"):
+            return True
+        if str(result.get("status") or "").strip().lower() in ("committed", "applied"):
+            return True
+    for before_k, after_k in (
+        ("before_audio_id", "after_audio_id"),
+        ("before_take_id", "after_take_id"),
+        ("before_sha256", "after_sha256"),
+        ("before_version", "after_version"),
+        ("before_frames", "after_frames"),
+    ):
+        src = result if (isinstance(result, Mapping) and before_k in result and after_k in result) else cmd
+        if before_k in src and after_k in src and src[before_k] != src[after_k]:
+            return True
+    return False
+
+
+def _command_succeeded(cmd: CommandLogEntry | Mapping[str, Any]) -> bool:
+    """Return True only when explicit applied/succeeded evidence is present and no queued/noop/failure marker exists."""
+    if isinstance(cmd, CommandLogEntry):
+        status = str(cmd.status or "").strip().lower()
+        if status in _NON_APPLIED_COMMAND_STATUSES or status not in _SUCCEEDED_COMMAND_STATUSES:
+            return False
+        msg = str(cmd.message or "").strip().lower()
+        if any(msg.startswith(prefix) for prefix in _QUEUED_OR_NOOP_MSG_PREFIXES):
+            return False
+        act = cmd.action_json if isinstance(cmd.action_json, Mapping) else {}
+        if str(act.get("outcome") or "").strip().lower() in _NON_APPLIED_COMMAND_STATUSES:
+            return False
+        if act.get("changed") is False or act.get("applied") is False:
+            return False
+        return True
+    if not isinstance(cmd, Mapping):
+        return False
+    if cmd.get("ok") is False or cmd.get("applied") is False or cmd.get("changed") is False:
+        return False
+    changed = cmd.get("changed")
+    if isinstance(changed, Sequence) and not isinstance(changed, (str, bytes)) and len(changed) == 0:
+        return False
+    status = str(cmd.get("status") or "").strip().lower()
+    outcome = str(cmd.get("outcome") or "").strip().lower()
+    if status in _NON_APPLIED_COMMAND_STATUSES or outcome in _NON_APPLIED_COMMAND_STATUSES:
+        return False
+    msg = str(cmd.get("message") or "").strip().lower()
+    if any(msg.startswith(prefix) for prefix in _QUEUED_OR_NOOP_MSG_PREFIXES):
+        return False
+    result = cmd.get("result")
+    if isinstance(result, Mapping):
+        if result.get("ok") is False or result.get("applied") is False or result.get("changed") is False:
+            return False
+        r_changed = result.get("changed")
+        if isinstance(r_changed, Sequence) and not isinstance(r_changed, (str, bytes)) and len(r_changed) == 0:
+            return False
+        r_status = str(result.get("status") or "").strip().lower()
+        r_outcome = str(result.get("outcome") or "").strip().lower()
+        if r_status in _NON_APPLIED_COMMAND_STATUSES or r_outcome in _NON_APPLIED_COMMAND_STATUSES:
+            return False
+    for before_k, after_k in (
+        ("before_audio_id", "after_audio_id"),
+        ("before_take_id", "after_take_id"),
+        ("before_sha256", "after_sha256"),
+        ("before_version", "after_version"),
+        ("before_frames", "after_frames"),
+    ):
+        src = result if (isinstance(result, Mapping) and before_k in result and after_k in result) else cmd
+        if before_k in src and after_k in src and src[before_k] == src[after_k]:
+            return False
+    if cmd.get("applied") is True or cmd.get("ok") is True:
         return True
     return status in _SUCCEEDED_COMMAND_STATUSES or outcome in _SUCCEEDED_COMMAND_STATUSES
+
+
+def _validate_and_sanitize_media_entry(
+    raw_entry: Mapping[str, Any],
+    *,
+    forbidden_prompts: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Validate a manifest.json mediaEntry locally (schema bounds + portable safety)."""
+    if not isinstance(raw_entry, Mapping):
+        raise ValueError("media_entries: each entry must be a mapping")
+    unknown = set(raw_entry) - _MEDIA_ENTRY_ALLOWED_KEYS
+    if unknown:
+        raise ValueError("media_entries: unsupported keys: " + ", ".join(sorted(str(k) for k in unknown)))
+
+    mid = _check_media_ref(raw_entry.get("id"), "media.id")
+    status = raw_entry.get("status")
+    if status not in _VALID_MEDIA_STATUSES:
+        raise ValueError(f"media.status: unsupported status {status!r}")
+
+    out: dict[str, Any] = {"id": mid, "status": status}
+
+    if "sha256" in raw_entry and raw_entry["sha256"] is not None:
+        out["sha256"] = _check_sha256_hex(raw_entry["sha256"], "media.sha256")
+    if "bytes" in raw_entry and raw_entry["bytes"] is not None:
+        out["bytes"] = _check_safe_int(raw_entry["bytes"], "media.bytes", minimum=0, maximum=_MAX_SAFE_INT)
+    if "mime" in raw_entry and raw_entry["mime"] is not None:
+        raw_mime = raw_entry["mime"]
+        if not isinstance(raw_mime, str) or not (3 <= len(raw_mime) <= 255):
+            raise ValueError("media.mime: expected string with length 3..255")
+        clean_mime = _sanitize_portable_text(raw_mime, fallback="", max_len=255, forbidden_prompts=forbidden_prompts)
+        if not (3 <= len(clean_mime) <= 255) or clean_mime != raw_mime.strip():
+            raise ValueError("media.mime: invalid or unsafe MIME type")
+        out["mime"] = clean_mime
+    if "duration_ms" in raw_entry and raw_entry["duration_ms"] is not None:
+        if not _is_finite_number(raw_entry["duration_ms"]) or float(raw_entry["duration_ms"]) < 0:
+            raise ValueError("media.duration_ms: expected finite number >= 0")
+        out["duration_ms"] = _round_num(float(raw_entry["duration_ms"]), 6)
+    if "sample_rate_hz" in raw_entry and raw_entry["sample_rate_hz"] is not None:
+        if not _is_finite_number(raw_entry["sample_rate_hz"]) or float(raw_entry["sample_rate_hz"]) <= 0:
+            raise ValueError("media.sample_rate_hz: expected finite number > 0")
+        out["sample_rate_hz"] = _round_num(float(raw_entry["sample_rate_hz"]), 6)
+    if "channels" in raw_entry and raw_entry["channels"] is not None:
+        out["channels"] = _check_safe_int(raw_entry["channels"], "media.channels", minimum=1)
+    if "seektable_present" in raw_entry and raw_entry["seektable_present"] is not None:
+        if not isinstance(raw_entry["seektable_present"], bool):
+            raise ValueError("media.seektable_present: expected boolean")
+        out["seektable_present"] = raw_entry["seektable_present"]
+    if "path" in raw_entry and raw_entry["path"] is not None:
+        raw_path = raw_entry["path"]
+        if not isinstance(raw_path, str) or not _EMBEDDED_MEDIA_PATH_RE.fullmatch(raw_path):
+            raise ValueError(f"media.path: invalid embedded media path {raw_path!r}")
+        out["path"] = raw_path
+    if "resolvers" in raw_entry and raw_entry["resolvers"] is not None:
+        raw_res = raw_entry["resolvers"]
+        if isinstance(raw_res, (str, bytes)) or not isinstance(raw_res, Sequence) or not raw_res:
+            raise ValueError("media.resolvers: expected non-empty sequence of resolver URIs")
+        resolvers: list[str] = []
+        seen_res: set[str] = set()
+        for uri in raw_res:
+            if not isinstance(uri, str) or len(uri) > 2048 or not _is_safe_public_resolver(uri):
+                raise ValueError(f"media.resolvers: unsafe or invalid resolver URI {uri!r}")
+            if uri in seen_res:
+                raise ValueError(f"media.resolvers: duplicate resolver URI {uri!r}")
+            seen_res.add(uri)
+            resolvers.append(uri)
+        out["resolvers"] = resolvers
+    if "absence_kind" in raw_entry and raw_entry["absence_kind"] is not None:
+        if raw_entry["absence_kind"] not in _VALID_ABSENCE_KINDS:
+            raise ValueError(f"media.absence_kind: invalid value {raw_entry['absence_kind']!r}")
+        out["absence_kind"] = raw_entry["absence_kind"]
+    if "attributed_to" in raw_entry and raw_entry["attributed_to"] is not None:
+        attr = _sanitize_portable_text(
+            raw_entry["attributed_to"],
+            fallback="",
+            max_len=512,
+            forbidden_prompts=forbidden_prompts,
+        )
+        if not attr:
+            raise ValueError("media.attributed_to: expected non-empty string")
+        out["attributed_to"] = attr
+    if "note" in raw_entry and raw_entry["note"] is not None:
+        clean_note = _sanitize_portable_text(
+            raw_entry["note"],
+            fallback="",
+            max_len=2048,
+            forbidden_prompts=forbidden_prompts,
+        )
+        if clean_note:
+            out["note"] = clean_note
+    if "soft_bindings" in raw_entry and raw_entry["soft_bindings"] is not None:
+        sb = raw_entry["soft_bindings"]
+        if not isinstance(sb, Sequence) or isinstance(sb, (str, bytes)):
+            raise ValueError("media.soft_bindings: expected sequence")
+        cleaned_sb: list[dict[str, Any]] = []
+        for item in sb:
+            if not isinstance(item, Mapping):
+                raise ValueError("media.soft_bindings: each item must be a mapping")
+            if set(item) - {"algorithm", "value", "resolver_uri"}:
+                raise ValueError("media.soft_bindings: unsupported keys")
+            alg = _sanitize_portable_text(item.get("algorithm"), fallback="", max_len=128, forbidden_prompts=forbidden_prompts)
+            val = _sanitize_portable_text(item.get("value"), fallback="", max_len=4096, forbidden_prompts=forbidden_prompts)
+            if not alg or not val:
+                raise ValueError("media.soft_bindings: algorithm and value are required")
+            entry_sb: dict[str, Any] = {"algorithm": alg, "value": val}
+            if "resolver_uri" in item and item["resolver_uri"] is not None:
+                ruri = item["resolver_uri"]
+                if not isinstance(ruri, str) or len(ruri) > 2048 or not _is_safe_public_resolver(ruri):
+                    raise ValueError(f"media.soft_bindings.resolver_uri: unsafe URI {ruri!r}")
+                entry_sb["resolver_uri"] = ruri
+            cleaned_sb.append(entry_sb)
+        out["soft_bindings"] = cleaned_sb
+    if "ext" in raw_entry and raw_entry["ext"] is not None:
+        if not isinstance(raw_entry["ext"], Mapping):
+            raise ValueError("media.ext: expected mapping")
+        out["ext"] = _sanitize_nested_value(raw_entry["ext"], forbidden_prompts=forbidden_prompts)
+
+    # Enforce status-specific manifest.schema.json requirements and prohibitions.
+    if status == "embedded":
+        for req_k in ("sha256", "bytes", "mime", "path"):
+            if req_k not in out:
+                raise ValueError(f"media (embedded): missing required field {req_k!r}")
+        for bad_k in ("absence_kind", "attributed_to", "resolvers"):
+            if bad_k in out:
+                raise ValueError(f"media (embedded): field {bad_k!r} is forbidden")
+        if out["path"].split("/")[2][:64] != out["sha256"]:
+            raise ValueError("media (embedded): path digest does not match sha256")
+    elif status == "external":
+        for req_k in ("sha256", "bytes", "mime", "resolvers"):
+            if req_k not in out:
+                raise ValueError(f"media (external): missing required field {req_k!r}")
+        for bad_k in ("path", "absence_kind", "attributed_to"):
+            if bad_k in out:
+                raise ValueError(f"media (external): field {bad_k!r} is forbidden")
+        for uri in out["resolvers"]:
+            if uri.startswith("cas:sha256:") and uri != f"cas:sha256:{out['sha256']}":
+                raise ValueError("media (external): cas resolver digest does not match sha256")
+    else:
+        for req_k in ("absence_kind", "attributed_to"):
+            if req_k not in out:
+                raise ValueError(f"media ({status}): missing required field {req_k!r}")
+        for bad_k in ("path", "resolvers"):
+            if bad_k in out:
+                raise ValueError(f"media ({status}): field {bad_k!r} is forbidden")
+        for sb_item in out.get("soft_bindings", []):
+            if "resolver_uri" in sb_item:
+                raise ValueError(f"media ({status}): soft_bindings.resolver_uri is forbidden")
+        for text, key in _iter_labeled_strings(out):
+            if key in ("id", "status", "sha256", "mime", "absence_kind", "__key__"):
+                continue
+            if _AUDITUM_RESTRICTED_SCHEME.search(text) or text.lower() in (
+                "path",
+                "resolvers",
+                "resolver_uri",
+                "url",
+                "uri",
+            ):
+                raise ValueError(f"media ({status}): restricted descriptor carries unsafe locator text {text!r}")
+
+    _assert_portable_safety(out, forbidden_prompts=forbidden_prompts)
+    return out
+
+
+def _listening_report_has_evidence(report: Any) -> bool:
+    """Return True only when a ListeningReport carries actual populated signal analysis."""
+    if report is None:
+        return False
+    if getattr(report, "raw_analysis", None) is not None:
+        return True
+    tech = getattr(report, "technical", None)
+    if tech is None:
+        return False
+    for num_field in (
+        "duration",
+        "loudness_rms",
+        "peak",
+        "spectral_centroid_hz",
+        "dominant_pitch_hz",
+        "estimated_bpm",
+        "pitch_confidence",
+        "pitch_detection_confidence",
+        "bpm_confidence",
+        "rhythmic_regularity",
+        "key_confidence",
+    ):
+        val = getattr(tech, num_field, 0.0)
+        if _is_finite_number(val) and float(val) > 0.0:
+            return True
+    for str_field in (
+        "noise_balance",
+        "transient_type",
+        "pitch_tendency",
+        "rhythm",
+        "attack_profile",
+        "decay_profile",
+        "texture",
+        "density",
+        "dynamic_range",
+        "possible_source",
+        "recording_quality",
+        "dominant_pitch_note",
+        "onset_pattern",
+        "key_estimate",
+    ):
+        val = getattr(tech, str_field, "")
+        if isinstance(val, str) and val.strip():
+            return True
+    for list_field in ("harmonic_ratios", "spectral_shape"):
+        val = getattr(tech, list_field, None)
+        if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and len(val) > 0:
+            return True
+    for bool_field in ("is_noisy", "is_gestural", "contains_speech", "contains_voice"):
+        if getattr(tech, bool_field, False) is True:
+            return True
+    return False
 
 
 # ── ORAM data extraction ─────────────────────────────────────────────
@@ -1067,6 +1456,8 @@ def _extract_layer_info(
             ),
             "buffer": layer.buffer if not layer.is_empty else None,
             "stem_sha256": None,
+            "take_version": _check_safe_int(int(layer.take_version), "layer.take_version", minimum=0),
+            "waveform_revision": _check_safe_int(int(layer.waveform_revision), "layer.waveform_revision", minimum=0),
             "is_empty": bool(layer.is_empty),
             "present_fields": present_fields,
             "is_live_layer": True,
@@ -1246,6 +1637,12 @@ def _extract_layer_info(
         "generation_prompt": prompt,
         "buffer": None,
         "stem_sha256": stem_sha,
+        "take_version": _check_safe_int(int(layer["take_version"]), "layer.take_version", minimum=0)
+        if _is_int(layer.get("take_version"))
+        else None,
+        "waveform_revision": _check_safe_int(int(layer["waveform_revision"]), "layer.waveform_revision", minimum=0)
+        if _is_int(layer.get("waveform_revision"))
+        else None,
         "is_empty": frames == 0 and duration == 0.0 and not layer.get("take_id") and not stem_sha,
         "present_fields": present_fields,
         "is_live_layer": False,
@@ -1732,11 +2129,12 @@ def analysis_to_observation_layer(
 
         resolved_mf = extract_musical_features(info["buffer"], info["sample_rate"])
 
+    report_has_evidence = _listening_report_has_evidence(listening_report)
     audio_processed = bool(
         info["buffer"] is not None
         or resolved_analysis is not None
         or resolved_mf is not None
-        or listening_report is not None
+        or report_has_evidence
     )
 
     tiers: list[dict[str, Any]] = []
@@ -1791,7 +2189,7 @@ def analysis_to_observation_layer(
     mf_dict: dict[str, Any] | None = None
     if resolved_mf is not None:
         mf_dict = asdict(resolved_mf) if is_dataclass(resolved_mf) else dict(resolved_mf)
-    elif listening_report is not None and getattr(listening_report, "technical", None) is not None:
+    elif report_has_evidence and getattr(listening_report, "technical", None) is not None:
         tech = listening_report.technical
         mf_dict = {
             "pitch_hz": tech.dominant_pitch_hz,
@@ -1957,7 +2355,7 @@ def analysis_to_observation_layer(
     _emit_or_unavailable("loop_start_offset", "loop_start_offset", int(looper.get("start_offset", 0) or 0), "samples")
     _emit_or_unavailable("loop_end_offset", "loop_end_offset", int(looper.get("end_offset", 0) or 0), "samples")
 
-    if "frames" in present and ("loop_start_offset" in present or "loop_end_offset" in present):
+    if "frames" in present and "loop_start_offset" in present and "loop_end_offset" in present:
         loop_start = int(looper.get("start_offset", 0) or 0)
         raw_end = int(looper.get("end_offset", 0) or 0)
         effective_end = raw_end if raw_end > 0 else info["frames"]
@@ -1976,7 +2374,7 @@ def analysis_to_observation_layer(
         loop_events.append(
             _unknown_event(
                 "loop_span_frames",
-                "Loop region offsets or frame count were not present in source layer metadata.",
+                "Both loop_start_offset and loop_end_offset (plus frames) must be present in source layer metadata.",
                 status="unavailable",
                 forbidden_prompts=prompts,
             )
@@ -2431,12 +2829,23 @@ def command_to_collection_move(
         ts = _format_rfc3339_utc(entry.timestamp, "command.timestamp")
         action_obj = entry.action_json if isinstance(entry.action_json, Mapping) else {}
         status = str(entry.status or "").strip().lower()
+        outcome = str(action_obj.get("outcome") or "").strip().lower()
+        msg_lower = str(entry.message or "").strip().lower()
+        if not outcome and status in ("ok", "accepted") and any(msg_lower.startswith(p) for p in ("overdubbing ", "recording ", "queued")):
+            outcome = "queued"
     elif isinstance(entry, Mapping):
         raw_ts = entry.get("time") or entry.get("timestamp")
         ts = _format_rfc3339_utc(raw_ts, "command.time")
         action_obj = entry.get("action") if isinstance(entry.get("action"), Mapping) else {}
-        status = str(entry.get("status") or entry.get("outcome") or "").strip().lower()
-        if entry.get("ok") is False and status not in _FAILED_COMMAND_STATUSES:
+        status = str(entry.get("status") or "").strip().lower()
+        outcome = str(entry.get("outcome") or "").strip().lower()
+        res_obj = entry.get("result")
+        if not outcome and isinstance(res_obj, Mapping):
+            outcome = str(res_obj.get("outcome") or "").strip().lower()
+        msg_lower = str(entry.get("message") or "").strip().lower()
+        if not outcome and status in ("ok", "accepted") and any(msg_lower.startswith(p) for p in ("overdubbing ", "recording ", "queued")):
+            outcome = "queued"
+        if entry.get("ok") is False and status not in _FAILED_COMMAND_STATUSES and outcome not in _FAILED_COMMAND_STATUSES:
             status = "failed"
     else:
         raise ValueError("entry: expected CommandLogEntry or mapping")
@@ -2473,7 +2882,8 @@ def command_to_collection_move(
     if isinstance(prompt_val, str) and prompt_val:
         summary_parts.append(f"prompt_sha256={prompt_sha256(prompt_val)[:12]}")
 
-    decision_outcome = _COMMAND_STATUS_TO_OUTCOME.get(status, "recorded")
+    effective_status = outcome if outcome in _COMMAND_STATUS_TO_OUTCOME else status
+    decision_outcome = _COMMAND_STATUS_TO_OUTCOME.get(effective_status, "recorded")
     move: dict[str, Any] = {
         "role": role,
         "timestamp": ts,
@@ -2535,6 +2945,21 @@ def _layer_has_audio_or_take_evidence(info: dict[str, Any]) -> bool:
         or info["stem_sha256"]
         or info["buffer"] is not None
     )
+
+
+def _has_overdub_transition_evidence(
+    info: dict[str, Any],
+    cmd: CommandLogEntry | Mapping[str, Any],
+) -> bool:
+    """Require positive evidence that an overdub mutated the layer's audio/take."""
+    if not _layer_has_audio_or_take_evidence(info):
+        return False
+    if _command_explicit_transition(cmd):
+        return True
+    take_ver = info.get("take_version")
+    if _is_int(take_ver) and take_ver >= 2:
+        return True
+    return False
 
 
 def session_to_auditum(
@@ -2603,7 +3028,7 @@ def session_to_auditum(
         ordered_cmds.append((_rfc3339_sort_key(formatted_ts), idx, cmd))
     ordered_cmds.sort(key=lambda pair: (pair[0], pair[1]))
 
-    # Detect SUCCEEDED overdub commands per slot with resulting take/audio evidence.
+    # Detect APPLIED overdub commands per slot with positive audio/take transition evidence.
     overdub_slots: set[int] = set()
     slot_by_layer_id = {info["layer_id"]: info["slot"] for info in infos}
     info_by_slot = {info["slot"]: info for info in infos}
@@ -2617,11 +3042,12 @@ def session_to_auditum(
         )
         if not isinstance(action_obj, Mapping):
             continue
+        act = action_obj.get("action")
+        if act == "select_layer" and _is_int(action_obj.get("target")) and _command_not_failed(cmd):
+            cur_selected = action_obj["target"]
+            continue
         if not _command_succeeded(cmd):
             continue
-        act = action_obj.get("action")
-        if act == "select_layer" and _is_int(action_obj.get("target")):
-            cur_selected = action_obj["target"]
         if act == "overdub" or (act == "record" and action_obj.get("overdub") is True):
             resolved_slot = _resolve_command_target_slot(
                 action_obj,
@@ -2629,7 +3055,7 @@ def session_to_auditum(
                 slot_by_layer_id=slot_by_layer_id,
                 active_slots=active_slots,
             )
-            if resolved_slot is not None and _layer_has_audio_or_take_evidence(info_by_slot[resolved_slot]):
+            if resolved_slot is not None and _has_overdub_transition_evidence(info_by_slot[resolved_slot], cmd):
                 overdub_slots.add(resolved_slot)
 
     # Pass 1: build every encounter root layer so cross-encounter source_genesis_ids resolve cleanly.
@@ -2656,7 +3082,11 @@ def session_to_auditum(
     for info in infos:
         slot = info["slot"]
         source_obj = raw_layer_by_slot[slot]
-        media_entry = dict(media_entries_by_slot[slot]) if (media_entries_by_slot and slot in media_entries_by_slot) else None
+        media_entry = (
+            _validate_and_sanitize_media_entry(media_entries_by_slot[slot], forbidden_prompts=prompts)
+            if (media_entries_by_slot and slot in media_entries_by_slot)
+            else None
+        )
         media_ref = str(media_entry["id"]) if media_entry is not None and "id" in media_entry else None
         media_sha = media_entry.get("sha256") if media_entry and media_entry.get("status") in ("embedded", "external") else None
         media_bytes = media_entry.get("bytes") if media_entry and media_entry.get("status") in ("embedded", "external") else None
@@ -2824,8 +3254,10 @@ def session_to_auditum(
         members.append(member)
 
     # Surface explicitly declared absent members honestly under surface_absence;
-    # fail closed on conflicting status or absence_reason for any duplicate genesis_id.
+    # compare RAW source status and absence_reason BEFORE lossy sanitization so
+    # conflicting declarations never collapse silently during deduplication.
     declared_members_by_gid: dict[str, dict[str, Any]] = {m["genesis_id"]: m for m in members}
+    raw_declared_by_gid: dict[str, tuple[str, str | None]] = {m["genesis_id"]: ("present", None) for m in members}
     if missing_members:
         for item in missing_members:
             if not isinstance(item, Mapping):
@@ -2834,19 +3266,26 @@ def session_to_auditum(
             status = item.get("status", "unavailable")
             if status not in _ABSENT_MEMBER_STATUSES:
                 raise ValueError(f"missing_members.status: expected one of {sorted(_ABSENT_MEMBER_STATUSES)}")
+            raw_reason = item.get("absence_reason")
+            if not isinstance(raw_reason, str) or not raw_reason.strip():
+                raise ValueError("missing_members.absence_reason: required non-empty string")
+            raw_reason_norm = raw_reason.strip()
             reason = _sanitize_portable_text(
-                item.get("absence_reason"),
+                raw_reason,
                 fallback="",
                 max_len=1024,
                 forbidden_prompts=prompts,
             )
             if not reason:
                 raise ValueError("missing_members.absence_reason: required non-empty string")
-            if gid in declared_members_by_gid:
-                existing = declared_members_by_gid[gid]
-                existing_status = existing.get("status", "present")
-                existing_reason = existing.get("absence_reason")
-                if existing_status != status or existing_reason != reason:
+            if gid in raw_declared_by_gid:
+                existing_status, existing_raw_reason = raw_declared_by_gid[gid]
+                existing_clean_reason = declared_members_by_gid[gid].get("absence_reason")
+                if (
+                    existing_status != status
+                    or existing_raw_reason != raw_reason_norm
+                    or existing_clean_reason != reason
+                ):
                     raise ValueError(
                         f"missing_members: conflicting declaration for genesis_id {gid} "
                         f"(existing status={existing_status!r}, new status={status!r})"
@@ -2866,6 +3305,7 @@ def session_to_auditum(
                 )
             members.append(absent_member)
             declared_members_by_gid[gid] = absent_member
+            raw_declared_by_gid[gid] = (status, raw_reason_norm)
 
     # Build chronologically ordered moves[] from commands (or layer lifecycle events if no commands).
     moves: list[dict[str, Any]] = []
@@ -2878,8 +3318,9 @@ def session_to_auditum(
                 else (cmd.get("action") if isinstance(cmd, Mapping) else {})
             )
             succeeded = _command_succeeded(cmd)
+            not_failed = _command_not_failed(cmd)
             action_name = action_obj.get("action") if isinstance(action_obj, Mapping) else None
-            if succeeded and action_name == "select_layer" and _is_int(action_obj.get("target")):
+            if not_failed and action_name == "select_layer" and _is_int(action_obj.get("target")):
                 cur_sel = action_obj["target"]
             target_slot = (
                 _resolve_command_target_slot(
@@ -2899,12 +3340,17 @@ def session_to_auditum(
                 if succeeded:
                     if action_name in ("listen", "listen_again", "analyze_mix") and pkg["observation_layer_id"]:
                         move_lid = pkg["observation_layer_id"]
+                    elif (
+                        action_name in ("overdub",)
+                        or (action_name == "record" and action_obj.get("overdub") is True)
+                    ):
+                        if target_slot in overdub_slots and pkg["derivation_layer_id"]:
+                            move_lid = pkg["derivation_layer_id"]
                     elif action_name in (
                         "generate_layer",
                         "generate_from",
                         "regenerate",
                         "apply_effect",
-                        "overdub",
                         "fork_layer",
                     ) and pkg["derivation_layer_id"]:
                         move_lid = pkg["derivation_layer_id"]
@@ -2982,6 +3428,7 @@ def session_to_auditum(
     if ties:
         collection["ties"] = ties
 
+    _assert_portable_safety(encounter_packages, forbidden_prompts=prompts)
     _assert_portable_safety(collection, forbidden_prompts=prompts)
     _validate_with_optional_auditum(collection, "collection")
 
@@ -3021,7 +3468,10 @@ def export_encounter_bundle(
         raise ValueError("encounter_package: first layer must match genesis_id")
 
     root_layer = layers[genesis_id]
-    raw_media_entries = list(encounter_package.get("media_entries") or [])
+    raw_media_entries = [
+        _validate_and_sanitize_media_entry(m)
+        for m in (encounter_package.get("media_entries") or [])
+    ]
     if media_files:
         embedded_ids = {mid for mid, _src, _ext, _mime in media_files}
         media_entries_arg = [m for m in raw_media_entries if m.get("id") not in embedded_ids]
