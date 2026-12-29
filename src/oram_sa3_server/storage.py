@@ -901,6 +901,18 @@ class StorageManager:
                 }
                 self.jobs[result.job_id] = job
                 self._evict_old_jobs()
+            if result.status == "done":
+                completed_at = time.time()
+                meta_refs_to_stamp = list(result.metadata_files or [])
+                if meta_refs_to_stamp:
+                    # Complete and synchronize sidecar stamping BEFORE exposing terminal
+                    # status="done" so cleanup/metadata-edit callers cannot race it.
+                    self._stamp_result_metadata(
+                        meta_refs_to_stamp,
+                        job_id=result.job_id,
+                        completed_at=completed_at,
+                    )
+                job["completed_at"] = completed_at
             job["status"] = result.status
             job["provider"] = result.provider
             job["model"] = result.model
@@ -910,19 +922,9 @@ class StorageManager:
             job["error"] = result.error
             if result.ephemeral:
                 job["ephemeral"] = True
-            if result.status == "done":
-                completed_at = time.time()
-                job["completed_at"] = completed_at
-                meta_refs_to_stamp = list(result.metadata_files or [])
             job["updated_at"] = utc_now_iso()
             self._notify_job_locked(result.job_id)
         if result.status == "done":
-            if completed_at is not None and meta_refs_to_stamp:
-                self._stamp_result_metadata(
-                    meta_refs_to_stamp,
-                    job_id=result.job_id,
-                    completed_at=completed_at,
-                )
             try:
                 self.evict_outputs()
             except Exception:
@@ -968,6 +970,13 @@ class StorageManager:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return None
         return raw if isinstance(raw, dict) else None
+
+    @staticmethod
+    def _has_audio_ownership_claim(meta: dict[str, Any]) -> bool:
+        return any(
+            isinstance(meta.get(key), str) and bool(meta.get(key).strip())
+            for key in ("output_audio_path", "absolute_output_audio_path")
+        )
 
     def _metadata_owned_audio(
         self,
@@ -1047,6 +1056,9 @@ class StorageManager:
             if meta_job_id is not None and str(meta_job_id) != job_id:
                 continue
             owned_audio = self._metadata_owned_audio(meta, audio_root=audio_root, meta_root=meta_root)
+            if self._has_audio_ownership_claim(meta) and owned_audio is None:
+                # Ambiguous or out-of-root ownership claim (e.g. conflicting relative/absolute paths): reject.
+                continue
             if owned_audio is not None:
                 expected_sidecar = meta_root / f"{owned_audio.stem}.json"
                 if canonical != expected_sidecar:
@@ -1272,6 +1284,8 @@ class StorageManager:
                 if completed_ts is not None and (now - completed_ts) < grace:
                     return False, None
             owned_audio = self._metadata_owned_audio(meta, audio_root=audio_root, meta_root=meta_root)
+            if self._has_audio_ownership_claim(meta) and owned_audio is None:
+                return False, None
             if owned_audio is not None:
                 if canonical != meta_root / f"{owned_audio.stem}.json":
                     return False, None

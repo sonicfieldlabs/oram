@@ -935,3 +935,17 @@ def test_astra_reaudit_grammar_hyphens_units_and_reverse_prompt():
 
     a11 = parser.parse("add pitch -1.5 semitones")
     assert isinstance(a11, ApplyEffectAction) and a11.effect == "pitch" and a11.parameters.semitones == -1.5
+
+    # Positive-sign commands must continue to parse identically.
+    from oram.command.schemas import SetPanAction, SetVolumeAction
+
+    p_pan = parser.parse("pan +0.5")
+    assert isinstance(p_pan, SetPanAction) and p_pan.pan == 0.5
+    p_vol = parser.parse("volume +0.5")
+    assert isinstance(p_vol, SetVolumeAction) and p_vol.volume == 0.5
+    p_spd = parser.parse("speed +1.5")
+    assert isinstance(p_spd, ApplyEffectAction) and p_spd.effect == "speed" and p_spd.parameters.speed == 1.5
+    p_del = parser.parse("add delay +200 ms")
+    assert isinstance(p_del, ApplyEffectAction) and p_del.effect == "delay" and p_del.parameters.time_ms == 200.0
+    p_lp = parser.parse("add low pass +800 hz")
+    assert isinstance(p_lp, ApplyEffectAction) and p_lp.effect == "lowpass" and p_lp.parameters.cutoff_hz == 800.0

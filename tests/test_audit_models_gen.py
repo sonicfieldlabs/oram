@@ -1908,3 +1908,83 @@ def test_astra_final_storage_authoritative_ownership_grace_and_turnover_cancel(s
     assert storage.get_job(slow_id) is None  # must NOT be recreated as done
     evict_spy.assert_not_called()
     storage.clear_job_cancel(slow_id)
+
+    # 5. [P0] Completion stamping MUST complete BEFORE status="done" is visible to cleanup_job_artifacts.
+    race_job = storage.new_job("text-to-audio", {"ephemeral": True}, status="running")
+    r_wav = storage.audio_dir / "race_stamp.wav"
+    r_meta = storage.metadata_dir / "race_stamp.json"
+    r_wav.write_bytes(b"orig" * 40)
+    r_meta.write_text(
+        json.dumps(
+            {
+                "ephemeral": True,
+                "job_id": race_job,
+                "output_audio_path": storage.relative_path(r_wav),
+            }
+        ),
+        encoding="utf-8",
+    )
+    entered_write = threading.Event()
+    release_write = threading.Event()
+    orig_write = storage._write_json_atomic
+
+    def _paused_write(path, data):
+        if Path(path).resolve() == r_meta.resolve():
+            entered_write.set()
+            release_write.wait(timeout=3.0)
+        return orig_write(path, data)
+
+    storage._write_json_atomic = _paused_write  # type: ignore[method-assign]
+    t_record = threading.Thread(
+        target=storage.record_result,
+        args=(
+            Sa3GenerationResult(
+                job_id=race_job,
+                status="done",
+                audio_files=[storage.relative_path(r_wav)],
+                metadata_files=[storage.relative_path(r_meta)],
+                provider="mock",
+                model="mock-v1",
+                mode="text-to-audio",
+                ephemeral=True,
+            ),
+        ),
+    )
+    t_record.start()
+    assert entered_write.wait(timeout=2.0)
+    # While stamping is paused, cleanup_job_artifacts must block until stamp finishes (never race!).
+    cleanup_result: list[int] = []
+
+    def _run_cleanup():
+        cleanup_result.append(storage.cleanup_job_artifacts(race_job))
+
+    t_cleanup = threading.Thread(target=_run_cleanup)
+    t_cleanup.start()
+    time.sleep(0.05)
+    assert cleanup_result == [], "cleanup must not run while completion stamping is in flight"
+    release_write.set()
+    t_record.join(timeout=3.0)
+    t_cleanup.join(timeout=3.0)
+    assert cleanup_result == [2]
+    assert not r_wav.exists() and not r_meta.exists()
+
+    # 6. [P2] Ambiguous relative vs absolute ownership claims must NOT delete metadata.
+    ambig_meta = storage.metadata_dir / "ambig_claim.json"
+    ambig_meta.write_text(
+        json.dumps(
+            {
+                "ephemeral": True,
+                "output_audio_path": storage.relative_path(imp_wav),
+                "absolute_output_audio_path": str(storage.audio_dir / "other_audio.wav"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    j_ambig = storage.new_job("text-to-audio", {"ephemeral": True}, status="done")
+    storage.update_job(
+        j_ambig,
+        audio_files=[storage.relative_path(imp_wav)],
+        metadata_files=[storage.relative_path(ambig_meta)],
+    )
+    assert storage.cleanup_job_artifacts(j_ambig) == 0
+    assert imp_wav.exists() and ambig_meta.exists()

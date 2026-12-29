@@ -72,7 +72,7 @@ class ExtractedEntities:
 def normalize(text: str) -> str:
     """normalize command text: lowercase, strip punctuation, collapse whitespace."""
     text = text.lower().strip()
-    text = re.sub(r"[^\w\s.+-]", "", text)
+    text = re.sub(r"[^\w\s.-]", "", text)
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"\.+$", "", text).strip()
     return text
