@@ -3904,9 +3904,16 @@ def _normalize_auditum_input(
         if fmt is not None and fmt != "auditum/1":
             raise ValueError(f"Unsupported Auditum manifest format: {fmt!r}")
         raw_layers = source.get("layers")
+        has_head_ids = "head_ids" in manifest_obj or "head_ids" in source
+        declared_heads = (
+            manifest_obj["head_ids"]
+            if "head_ids" in manifest_obj
+            else (source["head_ids"] if "head_ids" in source else None)
+        )
         return {
-            "genesis_id": manifest_obj.get("genesis_id") or source.get("genesis_id"),
-            "head_ids": manifest_obj.get("head_ids") or source.get("head_ids"),
+            "genesis_id": manifest_obj["genesis_id"] if "genesis_id" in manifest_obj else source.get("genesis_id"),
+            "head_ids": declared_heads,
+            "has_head_ids": has_head_ids,
             "logical_ids": manifest_obj.get("logical_ids") or source.get("logical_ids") or [],
             "profiles": manifest_obj.get("profiles") or source.get("profiles") or [],
             "projection": manifest_obj.get("projection") or source.get("projection"),
@@ -3919,7 +3926,8 @@ def _normalize_auditum_input(
     if "layers" in source:
         return {
             "genesis_id": source.get("genesis_id"),
-            "head_ids": source.get("head_ids"),
+            "head_ids": source["head_ids"] if "head_ids" in source else None,
+            "has_head_ids": "head_ids" in source,
             "logical_ids": source.get("logical_ids") or [],
             "profiles": source.get("profiles") or [],
             "projection": source.get("projection"),
@@ -4032,7 +4040,7 @@ def import_auditum_to_layer(
     referenced_parents = {p for lyr in layers.values() for p in lyr.get("parent_ids", ())}
     computed_heads = sorted(lid for lid in layers if lid not in referenced_parents)
     raw_heads = snapshot.get("head_ids")
-    if raw_heads is not None:
+    if snapshot.get("has_head_ids") or raw_heads is not None:
         resolved_heads = _check_sha256_ref_list(raw_heads, "head_ids", min_items=1)
         for hid in resolved_heads:
             if hid not in layers:
