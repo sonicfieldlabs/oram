@@ -3,7 +3,7 @@
 # ORAM
 a speech-operated terminal looper for synthetic sound studies.
 
-Current source version: `0.4.3`.
+Current source version: `0.4.4`.
 
 > "We seem to have tuned circuits within us"
 > — Daphne Oram, *An Individual Note of Music, Sound and Electronics*
@@ -40,7 +40,7 @@ optional BYOK providers become constrained audio actions.
 
 ## Sonic Field Labs stack boundary
 
-ORAM `0.4.3` is the stack's performance instrument. Its direct stack
+ORAM `0.4.4` is the stack's performance instrument. Its direct stack
 integration is the local GERM-compatible generation
 surface for constrained sound generation and transformation.
 
