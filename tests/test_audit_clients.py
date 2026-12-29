@@ -163,6 +163,10 @@ class TestWebEventLoopUnblocking:
 
         with web_client.websocket_connect("ws://127.0.0.1/ws") as ws:
             ws.receive_json()  # initial state frame
+            # Wait briefly for ASGI server thread to register socket after sending first frame.
+            reg_deadline = time.monotonic() + 2.0
+            while time.monotonic() < reg_deadline and len(srv._connections) < connections_before + 1:
+                time.sleep(0.01)
             assert len(srv._connections) == connections_before + 1
             assert len(srv._state_gates) == gates_before + 1
 

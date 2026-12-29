@@ -50,5 +50,6 @@ The command log is a record of the session. Opening uses the saved audio and con
 - If a Save is interrupted between folder renames, Sessions and Open check the previous archive at its original rate. ORAM restores it only when validation succeeds and its destination is free.
 - Subsequent saves update the working archive. The Export command creates a separate archive. Manual layer and audible mix exports use the selected format and bit depth. Live master recording uses 32-bit floating-point WAV.
 - `oram export ./oram_sessions/oram_0001` refreshes the existing mix, waveform and listening report from the stems. It keeps the source manifest, stems, logs and notes.
+- `oram export-auditum ./oram_sessions/oram_0001` exports a portable Auditum Record (`org.sonicfieldlabs.oram/1`) `session_weave` JSON without leaking prompts, credentials or local paths; pass `--bundle` (or a `.auditum` target with `--slot N`) when the optional `auditum` package is installed to write verified `.auditum` archives.
 
 See [Phase 3 verification](docs/audit/PHASE3.md) for migration and failure recovery checks.

@@ -22,6 +22,7 @@ from oram import (
     analysis_to_observation_layer,
     command_to_collection_move,
     export_encounter_bundle,
+    import_auditum_to_layer,
     layer_to_encounter_layer,
     prompt_sha256,
     render_to_derivation_layer,
@@ -269,6 +270,7 @@ def test_exports_and_profile_constant():
         "command_to_collection_move",
         "session_to_auditum",
         "export_encounter_bundle",
+        "import_auditum_to_layer",
         "prompt_sha256",
     ):
         assert name in oram.__all__
@@ -1558,3 +1560,713 @@ def test_auditum_provenance_preserved_past_2000_routed_commands():
     finally:
         for worker in router._dsp_workers:
             worker.shutdown(wait=False, cancel_futures=True)
+
+
+def _build_upstream_germ_decoded_bundle(
+    *,
+    wav_sha: str,
+    wav_bytes_len: int,
+    orientation_sha: str,
+    with_media_release: bool = True,
+    revoked_release: bool = False,
+) -> dict:
+    """Construct a schema-valid GERM-like decoded Auditum bundle dict with disclosure + optional release."""
+    encounter = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "encounter",
+        "parent_ids": [],
+        "created_at": "2026-12-28T18:00:00Z",
+        "subject": "GERM metallic resonance sketch",
+        "media_refs": ["m0"],
+        "media_bindings": [
+            {
+                "media_id": "m0",
+                "sha256": wav_sha,
+                "byte_length": wav_bytes_len,
+                "mime_type": "audio/wav",
+            }
+        ],
+        "environment": {"setting": "synthetic_studio"},
+        "ext": {"org.sonicfieldlabs.germ/1": {"model": "stable-audio-3-mlx"}},
+    }
+    gid = sha256_jcs(encounter)
+
+    obs = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "observation",
+        "parent_ids": [gid],
+        "created_at": "2026-12-28T18:01:00Z",
+        "listener": {"type": "model", "id": "khipu-oida-moss", "label": "Oída listening pass"},
+        "time_basis": "media_offset_ms",
+        "media_ref": "m0",
+        "listening_mode": "spectral_texture",
+        "orientation_sha256": orientation_sha,
+        "claim_permissions": {
+            "heard_allowed": False,
+            "measured_allowed": True,
+            "inferred_allowed": True,
+            "interpreted_allowed": False,
+            "speculative_allowed": False,
+        },
+        "summary": "Harmonic metallic drone with slow amplitude shimmer.",
+        "tiers": [
+            {
+                "name": "khipu.spectral",
+                "events": [
+                    {
+                        "label": "spectral_centroid_hz",
+                        "value": 920.5,
+                        "value_status": "known",
+                        "unit": "Hz",
+                        "basis": "measured",
+                    }
+                ],
+            }
+        ],
+        "limits": ["Machine pass only; no embodied human audition."],
+        "ext": {"org.sonicfieldlabs.khipu/1": {"session_ref": "khipu-demo-01"}},
+    }
+    obs_id = sha256_jcs(obs)
+
+    deriv = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "derivation",
+        "parent_ids": [obs_id],
+        "created_at": "2026-12-28T18:02:00Z",
+        "operation": "germ_render",
+        "reversibility": "irreversible",
+        "new_subject": True,
+        "output_media_refs": ["m0"],
+        "prompt_sha256": prompt_sha256("upstream secret germ prompt"),
+        "software": {"name": "germ", "version": "0.9.0"},
+    }
+    deriv_id = sha256_jcs(deriv)
+
+    layers = {gid: encounter, obs_id: obs, deriv_id: deriv}
+    head_id = deriv_id
+
+    if with_media_release:
+        rel_layer = {
+            "schema": AUDITUM_LAYER_SCHEMA,
+            "kind": "governance",
+            "subtype": "media_release",
+            "parent_ids": [head_id],
+            "created_at": "2026-12-28T18:03:00Z",
+            "authority": "studio-owner",
+            "content_included": False,
+            "media_releases": [
+                {
+                    "media_sha256": wav_sha,
+                    "genesis_id": gid,
+                    "audience": "local_studio",
+                    "authorized_by": "studio-owner",
+                    "basis": "owner_local_import",
+                }
+            ],
+        }
+        rel_id = sha256_jcs(rel_layer)
+        layers[rel_id] = rel_layer
+        head_id = rel_id
+
+    if revoked_release:
+        rev_layer = {
+            "schema": AUDITUM_LAYER_SCHEMA,
+            "kind": "governance",
+            "subtype": "media_release",
+            "parent_ids": [head_id],
+            "created_at": "2026-12-28T18:04:00Z",
+            "authority": "studio-owner",
+            "content_included": False,
+            "media_releases": [
+                {
+                    "media_sha256": wav_sha,
+                    "genesis_id": gid,
+                    "audience": "local_studio",
+                    "authorized_by": "studio-owner",
+                    "basis": "revoked_by_owner",
+                    "revoked": True,
+                }
+            ],
+        }
+        rev_id = sha256_jcs(rev_layer)
+        layers[rev_id] = rev_layer
+        head_id = rev_id
+
+    return {
+        "manifest": {
+            "format": "auditum/1",
+            "profiles": ["org.sonicfieldlabs.germ/1", "org.sonicfieldlabs.khipu/1"],
+            "required_profiles": [],
+            "genesis_id": gid,
+            "head_ids": [head_id],
+            "logical_ids": ["urn:sfl:germ:render:0001"],
+            "projection": "full",
+            "media": [
+                {
+                    "id": "m0",
+                    "status": "embedded",
+                    "sha256": wav_sha,
+                    "bytes": wav_bytes_len,
+                    "mime": "audio/wav",
+                    "duration_ms": 500,
+                    "sample_rate_hz": 44100,
+                    "channels": 2,
+                    "path": f"media/sha256/{wav_sha}.wav",
+                }
+            ],
+            "entries": {},
+        },
+        "layers": layers,
+        "disclosures": {
+            "sha256:" + "d" * 64: {
+                "schema": "auditum.disclosure/1",
+                "audience": "private_notes",
+                "category": "private_note",
+                "payload": {"secret": "PRIVATE-DISCLOSURE-SENTINEL /Users/alice/private.wav"},
+            }
+        },
+    }
+
+
+def test_import_auditum_to_layer_standalone_and_derivation_roundtrip():
+    wav_sha = "1" * 64
+    orient_sha = "c" * 64
+    upstream = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=44144,
+        orientation_sha=orient_sha,
+        with_media_release=True,
+    )
+    expected_gid = upstream["manifest"]["genesis_id"]
+
+    with patch.dict(
+        sys.modules,
+        {"auditum": None, "auditum.schema": None, "auditum.errors": None, "auditum.manifest": None},
+    ):
+        seed = import_auditum_to_layer(
+            upstream,
+            require_media_release=True,
+            destination_audience="local_studio",
+            trusted_authorities=["studio-owner"],
+        )
+        # Path-based import fails cleanly with ImportError when optional auditum isn't installed
+        with pytest.raises(ImportError, match="auditum"):
+            import_auditum_to_layer(Path("/tmp/nonexistent.auditum"))
+
+    assert seed["genesis_id"] == expected_gid
+    assert seed["source_genesis_ids"] == [expected_gid]
+    assert seed["subject"] == "GERM metallic resonance sketch"
+    assert seed["summary"] == "Harmonic metallic drone with slow amplitude shimmer."
+    assert seed["orientation_sha256"] == orient_sha
+    assert seed["source_type"] == "imported"
+    assert seed["audio_authorized"] is True
+    assert len(seed["embedded_audio"]) == 1
+    assert seed["embedded_audio"][0]["sha256"] == wav_sha
+    assert seed["embedded_audio"][0]["media_release_authorized"] is True
+    assert seed["embedded_audio"][0]["verified_in_container"] is False
+    assert seed["listening_context"]["has_human_observation"] is False
+    assert seed["listening_context"]["observations"][0]["listening_mode"] == "spectral_texture"
+    assert seed["listening_context"]["upstream_prompt_sha256"] == [prompt_sha256("upstream secret germ prompt")]
+    assert "PRIVATE-DISCLOSURE-SENTINEL" not in json.dumps(seed)
+    assert "/Users/alice" not in json.dumps(seed)
+
+    # Seed an ORAM layer and thread seed["source_genesis_ids"] into render_to_derivation_layer()
+    seeded_layer = Layer(
+        id="layer-001",
+        name=seed["suggested_layer_name"],
+        slot=0,
+        source_type=SourceType.IMPORTED,
+        effects_applied=["reverse", "lowpass"],
+        filter_type="lowpass",
+        filter_cutoff_hz=1800.0,
+        buffer=_sine_stereo(freq_hz=220.0, duration_s=0.5),
+        duration_seconds=0.5,
+        state=LayerState.ACTIVE,
+    )
+    oram_enc = layer_to_encounter_layer(seeded_layer, subject=seed["subject"], created_at=T0)
+    _assert_valid_layer(oram_enc)
+    oram_gid = sha256_jcs(oram_enc)
+
+    oram_deriv = render_to_derivation_layer(
+        seeded_layer,
+        parent_ids=[oram_gid],
+        created_at=T1,
+        source_genesis_ids=seed["source_genesis_ids"],
+    )
+    _assert_valid_layer(oram_deriv)
+    assert oram_deriv["source_genesis_ids"] == [expected_gid]
+
+    oram_obs = analysis_to_observation_layer(
+        seeded_layer,
+        parent_ids=[sha256_jcs(oram_deriv)],
+        created_at=T2,
+        orientation_sha256=seed["orientation_sha256"],
+    )
+    _assert_valid_layer(oram_obs)
+    assert oram_obs["orientation_sha256"] == orient_sha
+
+
+def test_import_auditum_to_layer_fail_closed_and_media_release_guards():
+    wav_sha = "2" * 64
+    orient_sha = "e" * 64
+
+    # 1. Unreleased embedded audio is excluded when require_media_release=True
+    unreleased = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    seed_strict = import_auditum_to_layer(unreleased, require_media_release=True)
+    assert seed_strict["embedded_audio"] == []
+    assert seed_strict["audio_authorized"] is False
+
+    # 2. Revoked media_release excludes embedded audio even when require_media_release=False
+    revoked = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=True,
+        revoked_release=True,
+    )
+    seed_revoked = import_auditum_to_layer(revoked, require_media_release=False)
+    assert seed_revoked["embedded_audio"] == []
+    assert seed_revoked["audio_authorized"] is False
+    assert any(a["absence_kind"] == "refused" for a in seed_revoked["media_absences"])
+
+    # 3. Tampered layer digest fails closed
+    tampered = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    gid = tampered["manifest"]["genesis_id"]
+    tampered["layers"][gid]["subject"] = "Tampered subject"
+    with pytest.raises(ValueError, match="digest mismatch"):
+        import_auditum_to_layer(tampered)
+
+
+def test_import_auditum_to_layer_from_packed_archive_roundtrip(tmp_path):
+    auditum = _load_auditum()
+    if auditum is None:
+        pytest.skip("Optional auditum package not available in environment")
+
+    session, manager, _secret_prompt = _build_rich_session()
+    saved_folder = create_session_folder(session, manager, tmp_path / "sessions", session_id="oram_0099")
+    manifest_json = json.loads((saved_folder / "session.json").read_text(encoding="utf-8"))
+    stem1_path = saved_folder / "stems" / "layer_1.wav"
+    stem1_bytes = stem1_path.read_bytes()
+    stem1_sha = hashlib.sha256(stem1_bytes).hexdigest()
+    orient_sha = "f" * 64
+
+    exported = session_to_auditum(
+        manifest_json,
+        created_at=T2,
+        orientation_sha256=orient_sha,
+        media_entries_by_slot={
+            1: {
+                "id": "m0",
+                "status": "embedded",
+                "sha256": stem1_sha,
+                "bytes": len(stem1_bytes),
+                "mime": "audio/wav",
+                "path": f"media/sha256/{stem1_sha}.wav",
+            }
+        },
+    )
+    enc1 = next(e for e in exported["encounters"] if e["slot"] == 1)
+    arc_path = tmp_path / "upstream.auditum"
+    bundle_dir = tmp_path / "upstream.auditum.d"
+    export_encounter_bundle(
+        enc1,
+        bundle_dir,
+        pack_archive=arc_path,
+        media_files=[("m0", stem1_path, "wav", "audio/wav")],
+    )
+
+    # Import directly from packed .auditum archive AND from unpacked .auditum.d directory
+    for source_path in (arc_path, bundle_dir):
+        seed = import_auditum_to_layer(source_path)
+        assert seed["genesis_id"] == enc1["genesis_id"]
+        assert seed["source_genesis_ids"] == [enc1["genesis_id"]]
+        assert seed["orientation_sha256"] == orient_sha
+        assert seed["audio_authorized"] is False
+        assert len(seed["embedded_audio"]) == 1
+        assert seed["embedded_audio"][0]["sha256"] == stem1_sha
+        assert seed["embedded_audio"][0]["media_release_authorized"] is False
+        assert seed["embedded_audio"][0]["verified_in_container"] is True
+
+    # Round-trip into a downstream ORAM derivation bundle and verify with auditum.verify()
+    downstream_layer = Layer(
+        id="layer-001",
+        name=seed["suggested_layer_name"],
+        slot=0,
+        source_type=SourceType.GENERATED,
+        is_generated=True,
+        generation_prompt="downstream textured shimmer",
+        engine_provider="local",
+        generation_model="stable-audio-3",
+        buffer=_sine_stereo(freq_hz=330.0, duration_s=0.25),
+        duration_seconds=0.25,
+        state=LayerState.ACTIVE,
+    )
+    down_enc = layer_to_encounter_layer(downstream_layer, created_at=T2)
+    down_gid = sha256_jcs(down_enc)
+    down_deriv = render_to_derivation_layer(
+        downstream_layer,
+        parent_ids=[down_gid],
+        created_at=T3,
+        source_genesis_ids=seed["source_genesis_ids"],
+    )
+    down_deriv_id = sha256_jcs(down_deriv)
+    assert down_deriv["source_genesis_ids"] == [enc1["genesis_id"]]
+
+    down_pkg = {
+        "genesis_id": down_gid,
+        "logical_ids": ["urn:sfl:oram:test:downstream"],
+        "media_entries": [],
+        "layers": {down_gid: down_enc, down_deriv_id: down_deriv},
+        "layer_order": [down_gid, down_deriv_id],
+    }
+    down_arc = tmp_path / "downstream.auditum"
+    export_encounter_bundle(down_pkg, tmp_path / "downstream.auditum.d", pack_archive=down_arc)
+    assert auditum.verify(down_arc, verify_signatures=False).ok
+
+
+def test_cli_export_auditum_standalone_and_missing_dep_guard(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from oram.__main__ import cli
+
+    session, manager, secret_prompt = _build_rich_session()
+    sessions_root = tmp_path / "sessions"
+    saved_folder = create_session_folder(session, manager, sessions_root, session_id="oram_0042")
+
+    monkeypatch.setenv("ORAM_DISABLE_DOTENV", "1")
+    monkeypatch.setenv("ORAM_SESSION_DIR", str(sessions_root))
+    monkeypatch.chdir(tmp_path)
+
+    out_json = tmp_path / "out" / "session.auditum.json"
+    with patch.dict(
+        sys.modules,
+        {"auditum": None, "auditum.schema": None, "auditum.errors": None, "auditum.manifest": None},
+    ):
+        # 1. Standalone JSON collection export succeeds without auditum installed
+        res = CliRunner().invoke(cli, ["export-auditum", str(saved_folder), "--output", str(out_json)])
+        assert res.exit_code == 0, res.output
+        assert out_json.is_file()
+        exported = json.loads(out_json.read_text(encoding="utf-8"))
+        assert exported["profile_id"] == ORAM_AUDITUM_PROFILE_ID
+        assert exported["collection"]["collection_kind"] == "session_weave"
+        assert len(exported["encounters"]) == 3
+        raw_text = out_json.read_text(encoding="utf-8")
+        assert "PRIVATE-PROMPT-SENTINEL" not in raw_text
+        assert secret_prompt not in raw_text
+        assert str(saved_folder) not in raw_text
+
+        # 2. Existing target fails closed without --overwrite, succeeds with --overwrite
+        res_dup = CliRunner().invoke(cli, ["export-auditum", str(saved_folder), "--output", str(out_json)])
+        assert res_dup.exit_code == 1
+        assert "already exists" in res_dup.output
+        res_ov = CliRunner().invoke(
+            cli, ["export-auditum", str(saved_folder), "--output", str(out_json), "--overwrite"]
+        )
+        assert res_ov.exit_code == 0, res_ov.output
+
+        # 3. Stdout JSON mode (-o -)
+        res_stdout = CliRunner().invoke(cli, ["export-auditum", str(saved_folder), "-o", "-"])
+        assert res_stdout.exit_code == 0, res_stdout.output
+        assert json.loads(res_stdout.output)["collection"]["collection_kind"] == "session_weave"
+
+        # 4. --bundle and .auditum target give clear error when optional auditum isn't installed
+        res_bundle = CliRunner().invoke(cli, ["export-auditum", str(saved_folder), "--bundle"])
+        assert res_bundle.exit_code == 1
+        assert "optional package 'auditum'" in res_bundle.output
+
+        res_arc = CliRunner().invoke(
+            cli, ["export-auditum", str(saved_folder), "--slot", "1", "-o", str(tmp_path / "slot1.auditum")]
+        )
+        assert res_arc.exit_code == 1
+        assert "optional package 'auditum'" in res_arc.output
+
+        # 5. Path safety blocks session paths outside allowed directories
+        outside = Path("/private/var/empty") if sys.platform == "darwin" else Path("/proc")
+        res_blocked = CliRunner().invoke(cli, ["export-auditum", str(outside)])
+        assert res_blocked.exit_code == 1
+        assert "export-auditum blocked" in res_blocked.output
+
+
+def test_cli_export_auditum_bundle_and_single_archive_with_auditum(monkeypatch, tmp_path):
+    auditum = _load_auditum()
+    if auditum is None:
+        pytest.skip("Optional auditum package not available in environment")
+
+    from typer.testing import CliRunner
+
+    from oram.__main__ import cli
+
+    session, manager, secret_prompt = _build_rich_session()
+    sessions_root = tmp_path / "sessions"
+    saved_folder = create_session_folder(session, manager, sessions_root, session_id="oram_0042")
+
+    monkeypatch.setenv("ORAM_DISABLE_DOTENV", "1")
+    monkeypatch.setenv("ORAM_SESSION_DIR", str(sessions_root))
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Directory --bundle export produces verified archives for all slots + collection.auditum.json
+    bundle_out = tmp_path / "auditum_bundles"
+    res = CliRunner().invoke(cli, ["export-auditum", str(saved_folder), "--bundle", "-o", str(bundle_out)])
+    assert res.exit_code == 0, res.output
+    collection_doc = json.loads((bundle_out / "collection.auditum.json").read_text(encoding="utf-8"))
+    _assert_valid_collection(collection_doc)
+    for slot_num in (1, 2, 3):
+        arc = bundle_out / f"slot_{slot_num}.auditum"
+        assert arc.is_file()
+        assert auditum.verify(arc, verify_signatures=False).ok
+        raw = arc.read_bytes()
+        assert b"PRIVATE-PROMPT-SENTINEL" not in raw
+        assert secret_prompt.encode("utf-8") not in raw
+
+    # 2. Single .auditum archive without --slot fails cleanly when session has multiple layers
+    res_multi = CliRunner().invoke(cli, ["export-auditum", str(saved_folder), "-o", str(tmp_path / "one.auditum")])
+    assert res_multi.exit_code == 1
+    assert "--slot" in res_multi.output
+
+    # 3. Single .auditum archive with --slot 1 --embed-audio verifies + imports cleanly
+    slot1_arc = tmp_path / "slot1_embedded.auditum"
+    res_one = CliRunner().invoke(
+        cli,
+        ["export-auditum", str(saved_folder), "--slot", "1", "--embed-audio", "-o", str(slot1_arc)],
+    )
+    assert res_one.exit_code == 0, res_one.output
+    rep = auditum.verify(slot1_arc, verify_signatures=False)
+    assert rep.ok, rep
+    stem1_sha = hashlib.sha256((saved_folder / "stems" / "layer_1.wav").read_bytes()).hexdigest()
+    media_slice = auditum.locate_media_slice(slot1_arc, stem1_sha)
+    assert media_slice is not None and media_slice.aligned_64 is True
+
+    # Round-trip imported seed from the CLI-exported archive (no media_release -> audio_authorized=False)
+    seed = import_auditum_to_layer(slot1_arc)
+    assert seed["audio_authorized"] is False
+    assert seed["embedded_audio"][0]["sha256"] == stem1_sha
+    assert seed["embedded_audio"][0]["media_release_authorized"] is False
+    assert seed["embedded_audio"][0]["verified_in_container"] is True
+
+    # 4. Directory --bundle --slot 2 export emits a filtered collection consistent with slot_2.auditum only
+    slot2_dir = tmp_path / "slot2_bundle_dir"
+    res_slot2_dir = CliRunner().invoke(
+        cli,
+        ["export-auditum", str(saved_folder), "--bundle", "--slot", "2", "-o", str(slot2_dir)],
+    )
+    assert res_slot2_dir.exit_code == 0, res_slot2_dir.output
+    assert (slot2_dir / "slot_2.auditum").is_file()
+    assert not (slot2_dir / "slot_1.auditum").exists()
+    assert not (slot2_dir / "slot_3.auditum").exists()
+    slot2_col = json.loads((slot2_dir / "collection.auditum.json").read_text(encoding="utf-8"))
+    _assert_valid_collection(slot2_col)
+    slot2_manifest = auditum.load_container(slot2_dir / "slot_2.auditum").manifest
+    assert [m["genesis_id"] for m in slot2_col["members"]] == [slot2_manifest["genesis_id"]]
+    assert all(m["status"] == "present" for m in slot2_col["members"])
+    assert "ties" not in slot2_col
+    assert all(
+        mv.get("genesis_id") in (None, slot2_manifest["genesis_id"])
+        for mv in slot2_col.get("moves", [])
+    )
+    for member in slot2_col["members"]:
+        if "relative_path" in member:
+            assert (slot2_dir / member["relative_path"]).exists()
+
+
+def test_import_auditum_to_layer_audit_regressions():
+    wav_sha = "3" * 64
+    orient_sha = "d" * 64
+    future_ts = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    past_ts = "2026-12-28T18:03:00Z"
+
+    # 1. Default import without an active media_release MUST return audio_authorized=False
+    unreleased = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    seed_default = import_auditum_to_layer(unreleased)
+    assert seed_default["audio_authorized"] is False
+    assert len(seed_default["embedded_audio"]) == 1
+    assert seed_default["embedded_audio"][0]["media_release_authorized"] is False
+
+    # 2a. Future-dated media_release layer created_at is rejected when evaluation_time is omitted
+    future_created = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    gid = future_created["manifest"]["genesis_id"]
+    head = future_created["manifest"]["head_ids"][0]
+    future_layer = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "governance",
+        "subtype": "media_release",
+        "parent_ids": [head],
+        "created_at": future_ts,
+        "authority": "studio-owner",
+        "content_included": False,
+        "media_releases": [
+            {
+                "media_sha256": wav_sha,
+                "genesis_id": gid,
+                "audience": "local_studio",
+                "authorized_by": "studio-owner",
+                "basis": "future_grant",
+            }
+        ],
+    }
+    future_lid = sha256_jcs(future_layer)
+    future_created["layers"][future_lid] = future_layer
+    future_created["manifest"]["head_ids"] = [future_lid]
+    seed_future_created = import_auditum_to_layer(future_created, destination_audience="local_studio")
+    assert seed_future_created["audio_authorized"] is False
+    assert seed_future_created["embedded_audio"][0]["media_release_authorized"] is False
+
+    # 2b. Future-dated media_release.not_before is rejected when evaluation_time is omitted,
+    #     and accepted once evaluation_time reaches not_before.
+    future_nb = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    nb_gid = future_nb["manifest"]["genesis_id"]
+    nb_head = future_nb["manifest"]["head_ids"][0]
+    nb_layer = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "governance",
+        "subtype": "media_release",
+        "parent_ids": [nb_head],
+        "created_at": past_ts,
+        "authority": "studio-owner",
+        "content_included": False,
+        "media_releases": [
+            {
+                "media_sha256": wav_sha,
+                "genesis_id": nb_gid,
+                "audience": "local_studio",
+                "authorized_by": "studio-owner",
+                "basis": "embargoed_grant",
+                "not_before": future_ts,
+            }
+        ],
+    }
+    nb_lid = sha256_jcs(nb_layer)
+    future_nb["layers"][nb_lid] = nb_layer
+    future_nb["manifest"]["head_ids"] = [nb_lid]
+    seed_nb_now = import_auditum_to_layer(future_nb, destination_audience="local_studio")
+    assert seed_nb_now["audio_authorized"] is False
+    assert seed_nb_now["embedded_audio"][0]["media_release_authorized"] is False
+    seed_nb_later = import_auditum_to_layer(
+        future_nb,
+        destination_audience="local_studio",
+        evaluation_time=future_ts,
+    )
+    assert seed_nb_later["audio_authorized"] is True
+    assert seed_nb_later["embedded_audio"][0]["media_release_authorized"] is True
+
+    # 3. Inconsistent or missing author/authority/authorized_by attribution is rejected
+    for label, layer_overrides, rel_overrides in (
+        ("mismatched_authorized_by", {}, {"authorized_by": "impostor"}),
+        ("missing_authorized_by", {}, {"authorized_by": None}),
+        ("missing_authority", {"authority": ""}, {}),
+        ("mismatched_layer_author", {"author": "impostor"}, {}),
+        ("mismatched_rel_author", {}, {"author": "impostor"}),
+    ):
+        bad_attr = _build_upstream_germ_decoded_bundle(
+            wav_sha=wav_sha,
+            wav_bytes_len=1024,
+            orientation_sha=orient_sha,
+            with_media_release=False,
+        )
+        b_gid = bad_attr["manifest"]["genesis_id"]
+        b_head = bad_attr["manifest"]["head_ids"][0]
+        rel_obj: dict = {
+            "media_sha256": wav_sha,
+            "genesis_id": b_gid,
+            "audience": "local_studio",
+            "authorized_by": "studio-owner",
+            "basis": label,
+        }
+        for k, v in rel_overrides.items():
+            if v is None:
+                rel_obj.pop(k, None)
+            else:
+                rel_obj[k] = v
+        b_layer: dict = {
+            "schema": AUDITUM_LAYER_SCHEMA,
+            "kind": "governance",
+            "subtype": "media_release",
+            "parent_ids": [b_head],
+            "created_at": past_ts,
+            "authority": "studio-owner",
+            "content_included": False,
+            "media_releases": [rel_obj],
+        }
+        for k, v in layer_overrides.items():
+            b_layer[k] = v
+        b_lid = sha256_jcs(b_layer)
+        bad_attr["layers"][b_lid] = b_layer
+        bad_attr["manifest"]["head_ids"] = [b_lid]
+        seed_bad = import_auditum_to_layer(bad_attr, destination_audience="local_studio")
+        assert seed_bad["audio_authorized"] is False, f"{label} should be rejected"
+        assert seed_bad["embedded_audio"][0]["media_release_authorized"] is False, f"{label} should be rejected"
+
+    # Inconsistent revocation fails closed (audio refused)
+    bad_rev = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=True,
+    )
+    r_gid = bad_rev["manifest"]["genesis_id"]
+    r_head = bad_rev["manifest"]["head_ids"][0]
+    r_layer = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "governance",
+        "subtype": "media_release",
+        "parent_ids": [r_head],
+        "created_at": "2026-12-28T18:04:00Z",
+        "authority": "studio-owner",
+        "content_included": False,
+        "media_releases": [
+            {
+                "media_sha256": wav_sha,
+                "genesis_id": r_gid,
+                "audience": "local_studio",
+                "authorized_by": "other-party",
+                "basis": "revoked",
+                "revoked": True,
+            }
+        ],
+    }
+    r_lid = sha256_jcs(r_layer)
+    bad_rev["layers"][r_lid] = r_layer
+    bad_rev["manifest"]["head_ids"] = [r_lid]
+    seed_bad_rev = import_auditum_to_layer(bad_rev, destination_audience="local_studio")
+    assert seed_bad_rev["audio_authorized"] is False
+    assert seed_bad_rev["embedded_audio"] == []
+    assert any(a["absence_kind"] == "refused" for a in seed_bad_rev["media_absences"])
+
+    # 4. Mismatched manifest head_ids vs computed DAG tips MUST be rejected
+    bad_heads = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=True,
+    )
+    bad_heads["manifest"]["head_ids"] = [bad_heads["manifest"]["genesis_id"]]
+    with pytest.raises(ValueError, match="head_ids mismatch"):
+        import_auditum_to_layer(bad_heads)
+
+    # 5. verify_signatures=True on a decoded dict MUST fail closed with ValueError
+    with pytest.raises(ValueError, match="verify_signatures=True is not supported"):
+        import_auditum_to_layer(unreleased, verify_signatures=True)
