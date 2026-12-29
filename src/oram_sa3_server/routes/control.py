@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 from fastapi import APIRouter, HTTPException
 
 from oram_sa3_server.identity import LEGACY_ENGINE_NAME, PRODUCT_NAME, SOUND_MATTER_CONCEPT
@@ -670,40 +671,59 @@ def _analyze_features(
 ) -> tuple[dict[str, list[dict[str, float]]], list[ControlFeatureSummary]]:
     window_frames = max(1, round((request.window_ms / 1000.0) * sample_rate))
     hop_frames = max(1, round((request.hop_ms / 1000.0) * sample_rate))
+    requested = set(request.features)
+    need_pitch = bool(requested & {"pitch", "chroma"})
+    need_spectral = bool(requested & {"spectral_centroid", "timbre"})
     raw_values: dict[str, list[float]] = {feature: [] for feature in request.features}
     transient_values: list[float] = []
     times: list[float] = []
+
+    raw_arr = np.asarray(samples, dtype=np.float64) / 32768.0
+    if channels == 1:
+        mono = raw_arr[:frame_count]
+    else:
+        mono = raw_arr[: frame_count * channels].reshape(frame_count, channels)[:, :2].mean(axis=1)
+
     previous_rms = 0.0
     frame = 0
     while frame < frame_count:
         end = min(frame_count, frame + window_frames)
-        count = max(1, end - frame)
-        peak = 0.0
-        total = 0.0
-        square_total = 0.0
-        diff_total = 0.0
-        previous_value = _frame_value(samples, channels, frame)
-        for item_frame in range(frame, end):
-            value = _frame_value(samples, channels, item_frame)
-            absolute = abs(value)
-            peak = max(peak, absolute)
-            total += absolute
-            square_total += value * value
-            diff_total += abs(value - previous_value)
-            previous_value = value
-        rms = math.sqrt(square_total / count)
+        segment = mono[frame:end]
+        abs_seg = np.abs(segment)
+        peak = float(np.max(abs_seg)) if abs_seg.size else 0.0
+        rms = float(np.sqrt(np.mean(segment * segment))) if segment.size else 0.0
         envelope = peak
         transient = max(0.0, rms - previous_rms)
         previous_rms = rms
-        spectral_proxy = min(1.0, diff_total / max(total, 1e-9))
-        pitch_hz = _estimated_pitch_hz(samples, channels, frame, end, sample_rate)
+
+        spectral_proxy = 0.0
+        if need_spectral and segment.size:
+            total = float(np.sum(abs_seg))
+            diff_total = float(np.sum(np.abs(np.diff(segment)))) if segment.size > 1 else 0.0
+            spectral_proxy = min(1.0, diff_total / max(total, 1e-9))
+
+        pitch_hz = 0.0
+        if need_pitch and segment.size > 1:
+            prev_vals = segment[:-1]
+            curr_vals = segment[1:]
+            crossings = int(
+                np.count_nonzero(
+                    ((prev_vals <= 0.0) & (curr_vals > 0.0))
+                    | ((prev_vals >= 0.0) & (curr_vals < 0.0))
+                )
+            )
+            duration = max(1e-9, (end - frame) / sample_rate)
+            frequency = crossings / (2.0 * duration)
+            if 20.0 <= frequency <= 5000.0:
+                pitch_hz = frequency
+
         feature_values = {
             "envelope": envelope,
             "rms": rms,
             "transient": transient,
             "spectral_centroid": spectral_proxy,
-            "pitch": min(1.0, pitch_hz / 2000.0),
-            "chroma": _chroma_unit(pitch_hz),
+            "pitch": min(1.0, pitch_hz / 2000.0) if need_pitch else 0.0,
+            "chroma": _chroma_unit(pitch_hz) if need_pitch else 0.0,
             "onset_density": 0.0,
             "tempo": 0.0,
             "timbre": min(1.0, (spectral_proxy * 0.7) + (rms * 0.3)),

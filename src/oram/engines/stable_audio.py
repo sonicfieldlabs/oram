@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
@@ -259,6 +260,11 @@ def _stability_form(payload, request):
     return url, fields, {"audio": ("source.wav", _audio_wav_bytes(audio, 44100), "audio/wav")}
 
 
+_STABILITY_POLL_BACKOFF = (1.5, 2.0, 3.0, 5.0)
+_LOCAL_POLL_BACKOFF = (0.1, 0.2, 0.35, 0.5)
+_LOCAL_CANCEL_GRACE_SECONDS = 2.0
+
+
 def _poll_stability_result(client, response, headers, request):
     generation_id = response.json().get("id")
     if not isinstance(generation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{64}", generation_id):
@@ -267,6 +273,7 @@ def _poll_stability_result(client, response, headers, request):
     deadline = time.monotonic() + 1800
     if request.on_progress:
         request.on_progress(generation_id, "running")
+    attempt = 0
     while time.monotonic() < deadline:
         if request.cancel_event and request.cancel_event.is_set():
             raise RuntimeError("cancelled while waiting for Stability")
@@ -278,10 +285,12 @@ def _poll_stability_result(client, response, headers, request):
             return result
         if result.status_code != 202:
             raise RuntimeError("unexpected Stability result status")
+        delay = _STABILITY_POLL_BACKOFF[min(attempt, len(_STABILITY_POLL_BACKOFF) - 1)]
+        attempt += 1
         if request.cancel_event:
-            request.cancel_event.wait(10)
+            request.cancel_event.wait(delay)
         else:
-            time.sleep(10)
+            time.sleep(delay)
     raise TimeoutError("Stability generation exceeded its deadline")
 
 
@@ -423,13 +432,34 @@ class LocalStableAudio3Engine:
         decoder: str = "same-s",
     ):
         self._base_url = (base_url or os.environ.get("ORAM_STABLE_AUDIO_SERVICE_URL", "")).rstrip("/")
-        self._provider_backend = _normalize_local_provider(
-            os.environ.get("ORAM_STABLE_AUDIO_LOCAL_PROVIDER", provider_backend)
+        env_provider = (
+            os.environ.get("ORAM_STABLE_AUDIO_LOCAL_PROVIDER", "").strip()
+            or os.environ.get("ORAM_SA3_PROVIDER", "").strip()
         )
-        self._model = os.environ.get("ORAM_STABLE_AUDIO_LOCAL_MODEL", model)
-        self._decoder = os.environ.get("ORAM_STABLE_AUDIO_DECODER", decoder)
+        self._provider_backend = _normalize_local_provider(env_provider or provider_backend)
+        self._model = os.environ.get("ORAM_STABLE_AUDIO_LOCAL_MODEL", "").strip() or model
+        self._decoder = os.environ.get("ORAM_STABLE_AUDIO_DECODER", "").strip() or decoder
         self._healthy: bool | None = None
         self._last_health_check = 0.0
+        self._client = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self):
+        import httpx
+
+        with self._client_lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(timeout=30.0)
+            return self._client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+                self._client = None
 
     def is_available(self) -> bool:
         if self._base_url == "embedded":
@@ -438,21 +468,17 @@ class LocalStableAudio3Engine:
         if not self._base_url:
             return False
 
-        import time
-
         now = time.monotonic()
         if self._healthy is not None and (now - self._last_health_check) < 30.0:
             return self._healthy
 
         try:
-            import httpx
-
             if not _loopback_service_url(self._base_url):
                 raise RuntimeError("local Stable Audio service URL is not allowed")
 
-            with httpx.Client(timeout=0.75) as client:
-                response = bounded_request(client, "GET", f"{self._base_url}/health", allow_local=True)
-                self._healthy = 200 <= response.status_code < 300
+            client = self._get_client()
+            response = bounded_request(client, "GET", f"{self._base_url}/health", allow_local=True, timeout=0.75)
+            self._healthy = 200 <= response.status_code < 300
         except Exception:
             self._healthy = False
 
@@ -477,26 +503,29 @@ class LocalStableAudio3Engine:
             host = urlparse(base_url).hostname or "unknown"
             raise RuntimeError(f"Stable Audio local service host is not allowed: {host}")
 
-        provider_backend = _normalize_local_provider(
-            str(
-                request.parameters.get("local_provider")
-                or request.parameters.get("provider_backend")
-                or request.parameters.get("backend")
-                or self._provider_backend
-            )
+        requested_provider = (
+            request.parameters.get("local_provider")
+            or request.parameters.get("provider_backend")
+            or request.parameters.get("backend")
+            or ""
         )
+        if str(requested_provider).strip().lower() in {"", "auto"}:
+            requested_provider = self._provider_backend
+        provider_backend = _normalize_local_provider(str(requested_provider))
         if provider_backend not in {"mock", "stable_audio_mlx", "stable_audio_python"}:
             raise ValueError("unsupported local provider")
-        model = _normalize_local_model(
-            str(
-                request.parameters.get("local_model")
-                or request.parameters.get("sa3_model")
-                or request.model_id
-                or request.parameters.get("model")
-                or self._model
-            ),
-            provider_backend,
-        )
+        requested_model = ""
+        for candidate in (
+            request.parameters.get("local_model"),
+            request.parameters.get("sa3_model"),
+            request.model_id,
+            request.parameters.get("model"),
+        ):
+            value = str(candidate or "").strip()
+            if value and value.lower() not in {"auto", self.spec.id}:
+                requested_model = value
+                break
+        model = _normalize_local_model(requested_model or self._model, provider_backend)
         payload = _build_stable_audio3_payload(
             request,
             provider_backend=provider_backend,
@@ -504,10 +533,10 @@ class LocalStableAudio3Engine:
             decoder="auto",
             max_duration=self.spec.max_duration_seconds,
         )
+        client = self._get_client()
         try:
-            with httpx.Client(timeout=30.0) as client:
-                response = _post_local_mode_render(client, base_url, payload, request)
-                response.raise_for_status()
+            response = _post_local_mode_render(client, base_url, payload, request)
+            response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             body = redact_text(exc.response.text[:300])
             log.error("Stable Audio local service error: %s %s", exc.response.status_code, body)
@@ -516,7 +545,24 @@ class LocalStableAudio3Engine:
             log.error("Stable Audio local request failed: %s", redact_text(exc))
             raise RuntimeError(f"Stable Audio local generation failed: {redact_text(exc)}") from exc
 
-        clips, details = _parse_render_batch(response, allow_local_paths=True, base_url=base_url, requested=payload["variation_count"])
+        clips, details = _parse_render_batch(
+            response,
+            allow_local_paths=True,
+            base_url=base_url,
+            requested=payload["variation_count"],
+            client=client,
+        )
+        if details.get("ephemeral") is True and details.get("job_id"):
+            try:
+                bounded_request(
+                    client,
+                    "DELETE",
+                    f"{base_url}/jobs/{details['job_id']}/artifacts",
+                    allow_local=True,
+                    timeout=5.0,
+                )
+            except Exception:
+                log.debug("could not clean up ephemeral sidecar artifacts for %s", details.get("job_id"))
         audio, sample_rate = clips[0]
         result = _stable_audio3_result(
             request=request,
@@ -659,29 +705,37 @@ class FalStableAudioEngine:
     _MAX_AUDIO_INPUT_BYTES = 10 * 1024 * 1024  # 10 MB
 
     def _encode_source_audio(self, audio: np.ndarray, sample_rate: int) -> str:
-        """encode source audio as a data URI for fal.ai audio input."""
+        """encode source audio as a data URI for fal.ai audio input, preserving stereo."""
         import base64
 
         import soundfile as sf
 
-        mono = np.mean(audio, axis=1) if audio.ndim > 1 else audio
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] > 2:
+            arr = arr[:, :2]
+        if arr.size:
+            peak = float(np.max(np.abs(arr)))
+            if peak > 1.0:
+                arr = arr / peak
+
         buf = BytesIO()
-        sf.write(buf, mono, sample_rate, format="WAV", subtype="PCM_16")
+        sf.write(buf, arr, sample_rate, format="WAV", subtype="PCM_16")
         wav_size = buf.tell()
 
         if wav_size > self._MAX_AUDIO_INPUT_BYTES:
-            max_samples = int(
-                (self._MAX_AUDIO_INPUT_BYTES / wav_size) * len(mono)
+            max_samples = max(
+                1,
+                int((self._MAX_AUDIO_INPUT_BYTES / wav_size) * len(arr)),
             )
             log.warning(
-                "Source audio WAV is %d bytes (> %d MB limit); truncating to %d samples",
+                "Source audio WAV is %d bytes (> %d MB limit); truncating to %d frames",
                 wav_size,
                 self._MAX_AUDIO_INPUT_BYTES // (1024 * 1024),
                 max_samples,
             )
-            mono = mono[:max_samples]
+            arr = arr[:max_samples]
             buf = BytesIO()
-            sf.write(buf, mono, sample_rate, format="WAV", subtype="PCM_16")
+            sf.write(buf, arr, sample_rate, format="WAV", subtype="PCM_16")
 
         buf.seek(0)
         b64 = base64.b64encode(buf.read()).decode("ascii")
@@ -993,12 +1047,24 @@ def _post_local_mode_render(client, base_url, payload, request):
             raise ValueError("invalid local job ID")
         url = f"{base_url}/jobs/{job_id}"
         cancel_sent = False
+        cancel_deadline: float | None = None
+        attempt = 0
         while time.monotonic() < deadline:
             if cancelled and cancelled.is_set() and not cancel_sent:
                 cancel_sent = True
-                # The sidecar can cancel a queued future. Running work still
-                # needs its input, even after ORAM discards the result.
-                bounded_request(client, "POST", url + "/cancel", allow_local=True, timeout=5)
+                cancel_resp = bounded_request(client, "POST", url + "/cancel", allow_local=True, timeout=5)
+                try:
+                    cancel_data = cancel_resp.json() if cancel_resp.status_code == 200 else {}
+                except Exception:
+                    cancel_data = {}
+                if cancel_data.get("cancelled") is True or cancel_data.get("status") == "cancelled":
+                    uncertain = False
+                    if request.on_progress:
+                        request.on_progress(job_id, "cancelled")
+                    raise RuntimeError("cancelled local job")
+                # Sidecar did not immediately confirm cancellation; poll briefly
+                # (for terminal completion/discard) rather than waiting 30 minutes.
+                cancel_deadline = time.monotonic() + _LOCAL_CANCEL_GRACE_SECONDS
             response = bounded_request(client, "GET", url, allow_local=True)
             response.raise_for_status()
             data = response.json()
@@ -1016,10 +1082,14 @@ def _post_local_mode_render(client, base_url, payload, request):
                 return response
             if state not in ("queued", "running", "pending", "in_progress"):
                 raise ValueError("unknown local job status")
+            if cancel_sent and cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                raise RuntimeError("cancelled local job")
+            delay = _LOCAL_POLL_BACKOFF[min(attempt, len(_LOCAL_POLL_BACKOFF) - 1)]
+            attempt += 1
             if cancelled and not cancel_sent:
-                cancelled.wait(0.4)
+                cancelled.wait(delay)
             else:
-                time.sleep(0.4)
+                time.sleep(delay)
         raise TimeoutError("local render exceeded its deadline")
     finally:
         if uncertain and temporary_paths:
@@ -1048,6 +1118,7 @@ def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict
         "seed": payload.get("seed", -1),
         "batch_size": max(1, int(payload.get("variation_count", 1) or 1)),
         "chunked_decode": _coerce_bool(payload.get("chunked_decode"), default=True),
+        "ephemeral": _coerce_bool(payload.get("ephemeral"), default=True),
         "lora": _germinator_lora_stack(payload.get("lora_stack", [])),
     }
 
@@ -1084,12 +1155,19 @@ def _germinator_request_from_payload(payload: dict[str, Any]) -> tuple[str, dict
         raise
 
 
+def _mlx_input_subtype() -> str:
+    raw = os.environ.get("ORAM_MLX_INPUT_SUBTYPE", "").strip().upper()
+    return raw if raw in {"FLOAT", "PCM_24", "PCM_16"} else "PCM_16"
+
+
 def _payload_input_audio_path(payload: dict[str, Any], temporary_paths: list[Path], provider: str) -> str:
     import soundfile as sf
 
-    # The pinned MLX reader only accepts 44.1 kHz PCM16 WAV. Python can
-    # retain float samples throughout the edit, including quiet details.
-    subtype = "FLOAT" if provider == "stable_audio_python" else "PCM_16"
+    # The pinned legacy MLX CLI reader only accepts 44.1 kHz PCM16 WAV, while
+    # the resident MLX worker accepts FLOAT / PCM_24 / PCM_16 via soundfile.
+    # Default to PCM_16 for MLX contract compatibility (opt-in FLOAT/PCM_24 via
+    # ORAM_MLX_INPUT_SUBTYPE); Python always retains FLOAT.
+    subtype = "FLOAT" if provider == "stable_audio_python" else _mlx_input_subtype()
     if payload.get("_source_audio") is not None:
         return str(_write_local_input(
             payload["_source_audio"], payload["source_sample_rate"], subtype, temporary_paths,
@@ -1110,7 +1188,17 @@ def _payload_input_audio_path(payload: dict[str, Any], temporary_paths: list[Pat
     info = sf.info(str(path))
     if (info.samplerate == LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE and info.channels == 2
             and info.format == "WAV" and info.subtype == subtype):
-        return str(path)
+        resolved = path.resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        try:
+            resolved.relative_to(temp_root)
+            return str(resolved)
+        except ValueError:
+            with tempfile.NamedTemporaryFile(prefix="oram_sa3_source_", suffix=".wav", delete=False) as handle:
+                staged = Path(handle.name).resolve()
+                temporary_paths.append(staged)
+            shutil.copyfile(resolved, staged)
+            return str(staged)
     audio, rate = sf.read(str(path), dtype="float32", always_2d=True)
     return str(_write_local_input(audio, rate, subtype, temporary_paths))
 
@@ -1122,10 +1210,13 @@ def _write_local_input(audio, rate, subtype, temporary_paths) -> Path:
 
     normalized = ensure_stereo_float32(
         np.asarray(audio, dtype=np.float32), rate, LOCAL_STABLE_AUDIO_INPUT_SAMPLE_RATE,
-        normalize_peak=subtype == "PCM_16",
+        normalize_peak=False,
     )
     if not len(normalized) or not np.isfinite(normalized).all():
         raise ValueError("invalid Stable Audio input samples")
+    peak = float(np.max(np.abs(normalized)))
+    if peak > 1.0:
+        normalized = normalized / peak
     with tempfile.NamedTemporaryFile(prefix="oram_sa3_source_", suffix=".wav", delete=False) as handle:
         # Canonicalize /var to /private/var for the sidecar on macOS.
         path = Path(handle.name).resolve()
@@ -1289,8 +1380,15 @@ def _loopback_service_url(url: str) -> bool:
     return is_url_allowed(url, allow_local=True) and urlparse(url).hostname in ("127.0.0.1", "localhost", "::1")
 
 
-def _parse_render_batch(response, *, requested: int, allow_local_paths: bool, base_url: str = ""):
-    options = {"allow_local_paths": allow_local_paths, "base_url": base_url}
+def _parse_render_batch(
+    response,
+    *,
+    requested: int,
+    allow_local_paths: bool,
+    base_url: str = "",
+    client=None,
+):
+    options = {"allow_local_paths": allow_local_paths, "base_url": base_url, "client": client}
     content_type = response.headers.get("content-type", "").lower()
     if "audio" in content_type or response.content.startswith(b"RIFF"):
         return [_parse_audio_response(response, **options)], {}
@@ -1309,7 +1407,13 @@ def _parse_render_batch(response, *, requested: int, allow_local_paths: bool, ba
     return clips or [_parse_audio_payload(data, **options)], details
 
 
-def _parse_audio_response(response, *, allow_local_paths: bool, base_url: str = "") -> tuple[np.ndarray, int]:
+def _parse_audio_response(
+    response,
+    *,
+    allow_local_paths: bool,
+    base_url: str = "",
+    client=None,
+) -> tuple[np.ndarray, int]:
     if len(response.content) > MAX_RESPONSE_BYTES:
         raise ValueError("Provider response exceeds the byte limit")
     content_type = response.headers.get("content-type", "").lower()
@@ -1321,24 +1425,31 @@ def _parse_audio_response(response, *, allow_local_paths: bool, base_url: str = 
     except Exception as exc:
         raise RuntimeError("Stable Audio returned a non-audio response") from exc
 
-    return _parse_audio_payload(data, allow_local_paths=allow_local_paths, base_url=base_url)
+    return _parse_audio_payload(data, allow_local_paths=allow_local_paths, base_url=base_url, client=client)
 
 
-def _parse_audio_payload(data: Any, *, allow_local_paths: bool, base_url: str = "", _depth: int = 0) -> tuple[np.ndarray, int]:
+def _parse_audio_payload(
+    data: Any,
+    *,
+    allow_local_paths: bool,
+    base_url: str = "",
+    client=None,
+    _depth: int = 0,
+) -> tuple[np.ndarray, int]:
     if _depth > 16:
         raise ValueError("Provider audio payload nesting exceeds the limit")
     if isinstance(data, list) and data:
-        return _parse_audio_payload(data[0], allow_local_paths=allow_local_paths, base_url=base_url, _depth=_depth + 1)
+        return _parse_audio_payload(data[0], allow_local_paths=allow_local_paths, base_url=base_url, client=client, _depth=_depth + 1)
     if not isinstance(data, dict):
         raise RuntimeError("Stable Audio returned no audio")
 
     variations = data.get("variations") or data.get("outputs")
     if isinstance(variations, list) and variations:
-        return _parse_audio_payload(variations[0], allow_local_paths=allow_local_paths, base_url=base_url, _depth=_depth + 1)
+        return _parse_audio_payload(variations[0], allow_local_paths=allow_local_paths, base_url=base_url, client=client, _depth=_depth + 1)
 
     audio_files = data.get("audio_files")
     if isinstance(audio_files, list) and audio_files:
-        return _decode_result_file(audio_files[0], allow_local_paths=allow_local_paths, base_url=base_url)
+        return _decode_result_file(audio_files[0], allow_local_paths=allow_local_paths, base_url=base_url, client=client)
 
     audio_b64 = data.get("audio") or data.get("audio_base64") or data.get("base64")
     if isinstance(audio_b64, str) and audio_b64:
@@ -1346,7 +1457,7 @@ def _parse_audio_payload(data: Any, *, allow_local_paths: bool, base_url: str = 
 
     artifacts = data.get("artifacts")
     if isinstance(artifacts, list) and artifacts:
-        return _parse_audio_payload(artifacts[0], allow_local_paths=allow_local_paths, base_url=base_url, _depth=_depth + 1)
+        return _parse_audio_payload(artifacts[0], allow_local_paths=allow_local_paths, base_url=base_url, client=client, _depth=_depth + 1)
 
     path = data.get("audio_path") or data.get("path")
     if allow_local_paths and isinstance(path, str) and path:
@@ -1355,7 +1466,7 @@ def _parse_audio_payload(data: Any, *, allow_local_paths: bool, base_url: str = 
     audio_file = data.get("audio_file")
     url = data.get("url") or (audio_file.get("url") if isinstance(audio_file, dict) else None)
     if isinstance(url, str) and url:
-        return _download_audio_for_response(url, allow_local=allow_local_paths)
+        return _download_audio_for_response(url, allow_local=allow_local_paths, client=client)
 
     status = str(data.get("status", "")).lower()
     if status == "error" and data.get("error"):
@@ -1368,7 +1479,13 @@ def _parse_audio_payload(data: Any, *, allow_local_paths: bool, base_url: str = 
     raise RuntimeError("Stable Audio returned no audio")
 
 
-def _decode_result_file(file_ref: Any, *, allow_local_paths: bool, base_url: str = "") -> tuple[np.ndarray, int]:
+def _decode_result_file(
+    file_ref: Any,
+    *,
+    allow_local_paths: bool,
+    base_url: str = "",
+    client=None,
+) -> tuple[np.ndarray, int]:
     if not isinstance(file_ref, str) or not file_ref:
         raise RuntimeError("Stable Audio returned an empty audio file reference")
     path = Path(file_ref).expanduser()
@@ -1376,7 +1493,7 @@ def _decode_result_file(file_ref: Any, *, allow_local_paths: bool, base_url: str
         return _decode_audio_file(file_ref)
     if allow_local_paths and base_url:
         encoded = quote(file_ref, safe="/")
-        return _download_audio_for_response(f"{base_url}/files/{encoded}", allow_local=True)
+        return _download_audio_for_response(f"{base_url}/files/{encoded}", allow_local=True, client=client)
     if allow_local_paths:
         return _decode_audio_file(file_ref)
     raise RuntimeError("Stable Audio returned a local audio file but local paths are disabled")
@@ -1386,14 +1503,18 @@ def _decode_audio_file(path: str) -> tuple[np.ndarray, int]:
     return decode_audio_file(path)
 
 
-def _download_audio_for_response(url: str, *, allow_local: bool) -> tuple[np.ndarray, int]:
+def _download_audio_for_response(url: str, *, allow_local: bool, client=None) -> tuple[np.ndarray, int]:
     import httpx
 
     if allow_local and not _loopback_service_url(url):
         raise ValueError("Local service returned a non-local audio URL")
-    with httpx.Client(timeout=60.0) as client:
-        response = bounded_request(client, "GET", url, allow_local=allow_local)
+    if client is not None:
+        response = bounded_request(client, "GET", url, allow_local=allow_local, timeout=60.0)
         response.raise_for_status()
+    else:
+        with httpx.Client(timeout=60.0) as temporary_client:
+            response = bounded_request(temporary_client, "GET", url, allow_local=allow_local)
+            response.raise_for_status()
     return _decode_audio_bytes(response.content)
 
 

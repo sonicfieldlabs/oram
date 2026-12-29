@@ -20,6 +20,7 @@ class OramAudioCore
 public:
     static constexpr int maxLayers = 4;
     static constexpr double maxRecordSeconds = 120.0;
+    static constexpr int maxSwapFadeSamples = 1024;
 
     struct LayerView
     {
@@ -75,6 +76,28 @@ private:
         const float* left = nullptr;
         const float* right = nullptr;
         float peak = 0;
+        uint64_t swapFadeId = 0;
+        int swapFadeLength = 0;
+        const float* swapFadeLeft = nullptr;
+        const float* swapFadeRight = nullptr;
+    };
+
+    struct SwapTailBuffer
+    {
+        std::unique_ptr<float[]> samples;
+        SwapTailBuffer() : samples (new float[2 * (size_t) maxSwapFadeSamples] {}) {}
+        float* left() noexcept { return samples.get(); }
+        float* right() noexcept { return samples.get() + maxSwapFadeSamples; }
+        const float* left() const noexcept { return samples.get(); }
+        const float* right() const noexcept { return samples.get() + maxSwapFadeSamples; }
+    };
+
+    struct RenderSwapFade
+    {
+        SwapTailBuffer tail;
+        uint64_t adoptedId = 0;
+        int length = 0;
+        int position = 0;
     };
 
     struct BlockState
@@ -185,6 +208,7 @@ private:
                                  bool restart, HistoryEntry* history);
 
     void finishRecording() noexcept; // caller holds the state lock
+    void captureSwapTail (size_t slot, const Layer& outgoing, int newLength) noexcept;
     void beginHistory (HistoryEntry* history, bool includesAudio, size_t slotCount) const;
     static void takeLayerInto (HistoryEntry* history, size_t position, int index, Layer& live);
     static void compactHistory (HistoryEntry* history);
@@ -219,6 +243,16 @@ private:
     mutable std::atomic<FrozenOverdub*> frozen { nullptr };
     float* recordLeft = nullptr;
     float* recordRight = nullptr;
+
+    // Wait-free swap-crossfade staging (control double-buffer -> audio private copy)
+    // and audio-thread master peak limiter gain state.
+    std::array<std::array<SwapTailBuffer, maxLayers>, 2> swapStaging;
+    std::array<int, maxLayers> swapBank {};
+    std::array<uint64_t, maxLayers> swapFadeIds {};
+    std::array<int, maxLayers> swapFadeLengths {};
+    uint64_t nextSwapFadeId = 0;
+    std::array<RenderSwapFade, maxLayers> renderFades;
+    float limiterGain = 1.0f;
 
     mutable juce::CriticalSection stateLock;
     mutable juce::CriticalSection editLock;

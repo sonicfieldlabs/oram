@@ -21,6 +21,39 @@ def _path_from_env(name: str, default: str) -> Path:
     return path
 
 
+def _bool_from_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _same_l_dtype_from_env(name: str = "ORAM_MLX_SAME_L_DTYPE") -> str:
+    raw = os.getenv(name, "fp32").strip().lower()
+    return {
+        "fp32": "fp32",
+        "float32": "fp32",
+        "f32": "fp32",
+        "fp16": "fp16",
+        "float16": "fp16",
+        "f16": "fp16",
+        "bf16": "bf16",
+        "bfloat16": "bf16",
+    }.get(raw, "fp32")
+
+
+def _output_subtype_from_env(name: str = "ORAM_MLX_OUTPUT_SUBTYPE") -> str:
+    raw = os.getenv(name, "PCM_24").strip().upper()
+    return {
+        "PCM_24": "PCM_24",
+        "PCM24": "PCM_24",
+        "FLOAT": "FLOAT",
+        "FLOAT32": "FLOAT",
+        "PCM_16": "PCM_16",
+        "PCM16": "PCM_16",
+    }.get(raw, "PCM_24")
+
+
 def _path_list_from_env(name: str, defaults: list[Path]) -> list[Path]:
     raw = os.getenv(name)
     if not raw:
@@ -63,12 +96,38 @@ class Settings:
         self.official_repo_dir = _path_from_env(
             "GERMINATOR_OFFICIAL_REPO_DIR", "vendor/stable-audio-3"
         )
-        self.mlx_repo_dir = _path_from_env("GERMINATOR_MLX_REPO_DIR", "vendor/stable-audio-3")
+        mlx_repo_env = os.getenv("GERMINATOR_MLX_REPO_DIR", "").strip()
+        mlx_dir_env = os.getenv("GERMINATOR_MLX_DIR", "").strip()
+        if mlx_repo_env:
+            self.mlx_repo_dir = _path_from_env("GERMINATOR_MLX_REPO_DIR", "vendor/stable-audio-3")
+        elif mlx_dir_env:
+            mlx_path = Path(mlx_dir_env).expanduser()
+            if not mlx_path.is_absolute():
+                mlx_path = PROJECT_ROOT / mlx_path
+            self.mlx_repo_dir = mlx_path
+        else:
+            self.mlx_repo_dir = _path_from_env("GERMINATOR_MLX_REPO_DIR", "vendor/stable-audio-3")
         self.allowed_model_roots = _path_list_from_env(
             "GERMINATOR_ALLOWED_MODEL_ROOTS",
             [self.official_repo_dir, self.mlx_repo_dir, self.output_root],
         )
         self.mlx_decoder = os.getenv("GERMINATOR_MLX_DECODER", "same-s")
+        raw_resident = os.getenv("ORAM_MLX_RESIDENT_WORKER")
+        self.mlx_resident_worker_explicit = raw_resident is not None and bool(raw_resident.strip())
+        self.mlx_resident_worker = _bool_from_env("ORAM_MLX_RESIDENT_WORKER", default=True)
+        self.mlx_idle_ttl_seconds = max(
+            0.0,
+            float(os.getenv("ORAM_MLX_IDLE_TTL_SECONDS", "600")),
+        )
+        self.mlx_same_l_dtype = _same_l_dtype_from_env("ORAM_MLX_SAME_L_DTYPE")
+        self.mlx_safetensors_cache = _bool_from_env("ORAM_MLX_SAFETENSORS_CACHE", default=False)
+        self.mlx_safetensors_cache_dir = os.getenv("ORAM_MLX_SAFETENSORS_CACHE_DIR", "").strip()
+        self.mlx_compile = _bool_from_env("ORAM_MLX_COMPILE", default=True)
+        self.mlx_prompt_cache_size = max(
+            0,
+            int(os.getenv("ORAM_MLX_PROMPT_CACHE_SIZE", "32")),
+        )
+        self.mlx_output_subtype = _output_subtype_from_env("ORAM_MLX_OUTPUT_SUBTYPE")
         self.provider_timeout_seconds = float(
             os.getenv("GERMINATOR_PROVIDER_TIMEOUT_SECONDS", "1800")
         )
@@ -80,6 +139,14 @@ class Settings:
         )
         self.max_image_upload_bytes = int(
             float(os.getenv("GERMINATOR_MAX_IMAGE_MB", "8")) * 1024 * 1024
+        )
+        self.max_output_bytes = max(
+            0,
+            int(os.getenv("GERMINATOR_MAX_OUTPUT_BYTES", str(2 * 1024 * 1024 * 1024))),
+        )
+        self.retention_ttl_seconds = max(
+            0.0,
+            float(os.getenv("GERMINATOR_RETENTION_TTL_SECONDS", str(7 * 24 * 3600))),
         )
 
     def _parse_allowed_hosts(self) -> list[str]:

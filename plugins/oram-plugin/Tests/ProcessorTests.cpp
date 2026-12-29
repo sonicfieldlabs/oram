@@ -50,17 +50,44 @@ static void checkEditor()
     std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
     juce::ComboBox* selector = nullptr;
     juce::Slider* end = nullptr;
+    juce::TextButton* resetBtn = nullptr;
+    juce::TextButton* undoBtn = nullptr;
+    juce::TextButton* redoBtn = nullptr;
+    juce::TextButton* reverseBtn = nullptr;
     for (auto* child : editor->getChildren())
     {
         if (auto* combo = dynamic_cast<juce::ComboBox*> (child)) selector = combo;
         if (child->getTitle() == "Loop end") end = dynamic_cast<juce::Slider*> (child);
+        if (auto* btn = dynamic_cast<juce::TextButton*> (child))
+        {
+            if (btn->getButtonText() == "Reset") resetBtn = btn;
+            if (btn->getButtonText() == "Undo") undoBtn = btn;
+            if (btn->getButtonText() == "Redo") redoBtn = btn;
+            if (btn->getButtonText() == "Reverse Play") reverseBtn = btn;
+        }
     }
-    require (selector && end, "marker controls");
+    require (selector && end && resetBtn && undoBtn && redoBtn && reverseBtn, "editor controls");
+    require (processor.canUndo() && ! processor.canRedo(), "undo/redo availability");
+    require (undoBtn->isEnabled() && ! redoBtn->isEnabled(), "undo/redo button sync");
+
+    // C6: Reset requires two-step confirmation so a single click never wipes layers.
+    require (resetBtn->onClick != nullptr && reverseBtn->onClick != nullptr, "button handlers wired");
+    resetBtn->onClick();
+    require (! processor.audioCore().snapshot()[0].empty, "single Reset click must not clear layers");
+    require (resetBtn->getButtonText() == "Confirm?", "Reset armed label");
+    resetBtn->onClick();
+    require (processor.audioCore().snapshot()[0].empty, "second Reset click clears layers");
+    require (resetBtn->getButtonText() == "Reset", "Reset disarmed after confirm");
+    processor.undo();
+    require (! processor.audioCore().snapshot()[0].empty, "undo restored after confirmed reset");
+
     selector->setSelectedId (2, juce::sendNotificationSync);
     end->setValue (90.0, juce::sendNotificationSync);
     const auto edited = processor.audioCore().snapshot()[1];
     require (std::abs (edited.loopStartPct - 60) < 0.1 && std::abs (edited.loopEndPct - 90) < 0.1,
              "end edit retained new layer start");
+    reverseBtn->onClick();
+    require (processor.audioCore().snapshot()[1].playbackReverse, "reverse playback toggled");
     for (const int width : { 700, 760, 1400 })
     {
         editor->setSize (width, width == 700 ? 520 : width == 760 ? 560 : 1040);
@@ -335,6 +362,45 @@ static void checkDaemonJobs()
     runBlocks (p, 564, 128, 0.25f);
     require (duration (p, 2) == 1.5 && ! p.audioCore().snapshot()[1].recording, "3/4 bar length");
     p.setPlayHead (nullptr);
+
+    // C6: Transient poll errors/401s retry up to 5 times before failing, and recover if the daemon answers.
+    {
+        std::atomic<int> polls { 0 };
+        OramDaemonClient recovering ([&] (const juce::String& path, const juce::var&) -> juce::var
+        {
+            if (path == "/plugin/generate?wait=false")
+                return juce::JSON::parse (R"({"job_id":"retry-ok","status":"ok"})");
+            if (path == "/jobs/retry-ok")
+            {
+                const int attempt = ++polls;
+                if (attempt <= 2) return {}; // transient timeout / connection drop
+                if (attempt == 3) return juce::JSON::parse (R"({"_http_status":401})");
+                auto response = juce::JSON::parse (R"({"job_id":"retry-ok","terminal":true,"status":"ok","sound":{"id":"ok"}})");
+                response["sound"].getDynamicObject()->setProperty ("path", sample.getFile().getFullPathName());
+                return response;
+            }
+            return {};
+        });
+        const auto res = recovering.pluginGenerate ("rain", 1.0, "local", "auto", [] { return false; });
+        require (res.ok && polls.load() == 4, "transient poll failures did not recover");
+    }
+    {
+        std::atomic<int> polls { 0 };
+        OramDaemonClient failing ([&] (const juce::String& path, const juce::var&) -> juce::var
+        {
+            if (path == "/plugin/generate?wait=false")
+                return juce::JSON::parse (R"({"job_id":"retry-fail","status":"ok"})");
+            if (path == "/jobs/retry-fail")
+            {
+                ++polls;
+                return {};
+            }
+            return {};
+        });
+        const auto res = failing.pluginGenerate ("rain", 1.0, "local", "auto", [] { return false; });
+        require (! res.ok && polls.load() == 5 && res.message.contains ("Lost job connection"),
+                 "persistent poll failure did not exhaust retries");
+    }
 }
 
 static void checkTransport (const juce::File& fixture)

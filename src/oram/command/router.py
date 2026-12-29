@@ -199,8 +199,17 @@ class ActionRouter:
             reply = self._handle_generate_from(action, source=source) if source is not None else self._dispatch(action)
             if not isinstance(reply, ActionResult):
                 reply = ActionResult(reply)
-            result = ActionResult(redact_text(str(reply)), reply.outcome, error=reply.error, changed=reply.changed,
-                                  job_id=reply.job_id, target=reply.target, source=reply.source)
+            result = ActionResult(
+                redact_text(str(reply)),
+                reply.outcome,
+                error=reply.error,
+                changed=reply.changed,
+                job_id=reply.job_id,
+                target=reply.target,
+                source=reply.source,
+                state=reply.job_state,
+                description=redact_text(reply.description),
+            )
         except Exception as exc:
             result = ActionResult.reject(redact_text(f"error: {exc}"))
 
@@ -308,10 +317,12 @@ class ActionRouter:
     def _handle_overdub(self, action: OverdubAction) -> str:
         if self.engine.is_recording:
             return ActionResult.reject("busy: a take is already recording", "busy")
+        duration = self._duration_from_action(action.duration, action.bars)
+        if action.bars is not None and duration is None:
+            return ActionResult.reject("cannot overdub bars without bpm")
         target = self._target_for_recording(action.target)
         if action.target != "selected" and target is None:
             return ActionResult.reject(f"invalid layer target: {action.target}")
-        duration = self._duration_from_action(action.duration, None)
         self.engine.start_recording(
             target=target,
             duration_seconds=duration,
@@ -578,6 +589,7 @@ class ActionRouter:
                 depth_ms=(params.depth * 12.0) if params.depth is not None else 6.0,
                 wet=params.wet if params.wet is not None else 0.5,
                 sample_rate=sr,
+                loop=not one_shot,
             )
         elif action.effect == "flanger":
             buf = flanger(
@@ -586,6 +598,7 @@ class ActionRouter:
                 depth=params.depth if params.depth is not None else 0.7,
                 wet=params.wet if params.wet is not None else 0.5,
                 sample_rate=sr,
+                loop=not one_shot,
             )
         elif action.effect == "phaser":
             buf = phaser(
@@ -603,6 +616,7 @@ class ActionRouter:
                 tone_hz=params.tone_hz,
                 wet=params.wet if params.wet is not None else 1.0,
                 sample_rate=sr,
+                loop=not one_shot,
             )
         elif action.effect == "bitcrush":
             buf = bitcrush(
@@ -648,7 +662,12 @@ class ActionRouter:
         elif action.effect == "spatial_far":
             buf = spatial_far(buf, sr, tail=tail)
         elif action.effect == "spatial_wide":
-            buf = spatial_wide(buf, sr, width=params.width if params.width is not None else 1.5)
+            buf = spatial_wide(
+                buf,
+                sr,
+                width=params.width if params.width is not None else 1.5,
+                loop=not one_shot,
+            )
         elif action.effect == "stretch_breathe":
             buf = stretch_breathe(buf, sr, tail=tail)
         else:
@@ -982,7 +1001,7 @@ class ActionRouter:
                 from oram.engines.router import resolve_intent
 
                 engine_aliases = {
-                    "stable-audio-2": "stability-stable-audio-2",
+                    "stable-audio-2": "stability-stable-audio-25",
                     "stable-audio-2.5": "stability-stable-audio-25",
                     "stable-audio-3": "stability-stable-audio-3",
                     "sa3": "stable-audio-3-local",
@@ -1250,10 +1269,11 @@ class ActionRouter:
         return self._handle_generate(previous.model_copy())
 
     def _handle_name_session(self, action: NameSessionAction) -> str:
+        clean_name = redact_text(action.name)
         self.session.archive_epoch += 1
-        self.session.scene = action.name
-        self.session.id = action.name
-        return f"session named: {action.name}"
+        self.session.scene = clean_name
+        self.session.id = clean_name
+        return f"session named: {clean_name}"
 
     # --- analysis ---
 

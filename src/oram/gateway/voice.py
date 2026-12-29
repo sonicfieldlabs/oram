@@ -7,12 +7,11 @@ supports:
 
 from __future__ import annotations
 
-import io
-
 import numpy as np
 
-from oram.gateway.base import EngineResult
-from oram.gateway.client import ElevenLabsHTTPClient
+from oram.engines.audio_output import decode_audio_bytes
+from oram.gateway.base import EngineResult, GenerationFailedError
+from oram.gateway.client import ElevenLabsHTTPClient, encode_pcm16_wav_bytes
 from oram_security.credentials import resolve_provider_secret
 
 API_BASE = "https://api.elevenlabs.io/v1"
@@ -25,9 +24,28 @@ class VoiceAdapter:
 
     def __init__(self, api_key: str | None = None):
         self._api_key = (resolve_provider_secret("elevenlabs") or "") if api_key is None else api_key
+        self._client: ElevenLabsHTTPClient | None = None
+        self._client_format: str | None = None
 
     def is_available(self) -> bool:
         return bool(self._api_key)
+
+    def _get_client(self, output_format: str | None) -> ElevenLabsHTTPClient:
+        if self._client is None or self._client_format != output_format:
+            if self._client is not None:
+                self._client.close()
+            self._client = ElevenLabsHTTPClient(
+                self._api_key,
+                timeout=60.0,
+                output_format=output_format,
+            )
+            self._client_format = output_format
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def generate(self, prompt: str, params: dict | None = None) -> EngineResult:
         """generate voice audio from text.
@@ -44,21 +62,21 @@ class VoiceAdapter:
         voice_id = params.get("voice_id", "21m00Tcm4TlvDq8ikWAM")  # Rachel
         model_id = params.get("model_id", "eleven_flash_v2_5")
 
+        voice_settings = {
+            "stability": params.get("stability", 0.5),
+            "similarity_boost": params.get("similarity_boost", 0.75),
+            "style": params.get("style", 0.0),
+        }
+        if "speed" in params and params["speed"] is not None:
+            voice_settings["speed"] = max(0.5, min(2.0, float(params["speed"])))
+
         body = {
             "text": prompt,
             "model_id": model_id,
-            "voice_settings": {
-                "stability": params.get("stability", 0.5),
-                "similarity_boost": params.get("similarity_boost", 0.75),
-                "style": params.get("style", 0.0),
-            },
+            "voice_settings": voice_settings,
         }
 
-        client = ElevenLabsHTTPClient(
-            self._api_key,
-            timeout=60.0,
-            output_format=params.get("output_format"),
-        )
+        client = self._get_client(params.get("output_format"))
         response = client.post_json(f"/text-to-speech/{voice_id}", body)
 
         audio, sample_rate = self._decode_audio(response.content)
@@ -82,22 +100,13 @@ class VoiceAdapter:
 
         uses the /v1/speech-to-speech/{voice_id} endpoint.
         """
-        import soundfile as sf
-
         params = params or {}
         voice_id = params.get("voice_id", "21m00Tcm4TlvDq8ikWAM")
 
-        # encode source to WAV bytes
-        buf = io.BytesIO()
-        mono = np.mean(source_audio, axis=1) if source_audio.ndim > 1 else source_audio
-        sf.write(buf, mono, sample_rate, format="WAV", subtype="PCM_16")
-        buf.seek(0)
+        # encode source to WAV bytes (peak-scaling > 1.0 to avoid PCM16 clipping)
+        buf = encode_pcm16_wav_bytes(source_audio, sample_rate)
 
-        client = ElevenLabsHTTPClient(
-            self._api_key,
-            timeout=60.0,
-            output_format=params.get("output_format"),
-        )
+        client = self._get_client(params.get("output_format"))
         response = client.post_multipart(
             f"/speech-to-speech/{voice_id}",
             files={"audio": ("audio.wav", buf, "audio/wav")},
@@ -114,24 +123,19 @@ class VoiceAdapter:
             engine="voice_changer",
             prompt_used="[speech-to-speech]",
             parameters={"voice_id": voice_id},
-            cost_credits=client.parse_cost_header(response) or float(len(source_audio) / sample_rate * 100),
+            cost_credits=(
+                client.parse_cost_header(response)
+                or (float(len(source_audio) / sample_rate * 100) if sample_rate > 0 else 0.0)
+            ),
         )
 
     def _decode_audio(self, data: bytes) -> tuple[np.ndarray, int]:
         """decode audio bytes to stereo float32 numpy array."""
         try:
-            import soundfile as sf
-            buf = io.BytesIO(data)
-            audio, sr = sf.read(buf)
-            if audio.ndim == 1:
-                audio = np.column_stack([audio, audio])
-            elif audio.ndim == 2 and audio.shape[1] > 2:
-                audio = audio[:, :2]
-            return audio.astype(np.float32), int(sr)
-        except Exception:
-            from oram.gateway.base import GenerationFailedError
+            return decode_audio_bytes(data)
+        except ValueError as exc:
             raise GenerationFailedError(
                 prompt="[voice decode]",
                 status=0,
-                body=f"failed to decode {len(data)} bytes of audio",
-            )
+                body=f"failed to decode {len(data)} bytes of audio: {exc}",
+            ) from exc

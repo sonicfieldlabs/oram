@@ -29,6 +29,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.websockets import WebSocketState
 
 from oram import __version__
 from oram.audio.importer import MAX_UPLOAD_BYTES
@@ -57,7 +58,9 @@ _NOT_READY = {"status": "error", "error": "not initialized", "message": "not ini
 def _respond(payload: dict[str, Any], *, error_status: int = 400):
     """Map a runtime result to an HTTP response."""
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else error_status)
+        error = payload.get("error")
+        status_code = 409 if error in {"busy", "conflict"} else 403 if error == "forbidden" else error_status
+        return JSONResponse(payload, status_code=status_code)
     return payload
 
 
@@ -215,19 +218,40 @@ def _host_allowed(host_header: str | None) -> bool:
     return is_loopback_host(host_header)
 
 
+_SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "img-src 'self' data:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; "
+        "connect-src 'self' ws: wss:; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    ),
+}
+
+
 class TokenAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if not _host_allowed(request.headers.get("host")):
-            return JSONResponse({"error": "forbidden host"}, status_code=403)
-        token = _get_dashboard_token()
-        if token and request.url.path.startswith("/api/") and not _authenticated(request, token):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        origin = request.headers.get("origin")
-        if (origin and request.url.path.startswith("/api/")
-                and request.method not in {"GET", "HEAD", "OPTIONS"}
-                and origin.rstrip("/") != str(request.base_url).rstrip("/")):
-            return JSONResponse({"error": "origin mismatch"}, status_code=403)
-        return await call_next(request)
+            response = JSONResponse({"error": "forbidden host"}, status_code=403)
+        else:
+            token = _get_dashboard_token()
+            origin = request.headers.get("origin")
+            if token and request.url.path.startswith("/api/") and not _authenticated(request, token):
+                response = JSONResponse({"error": "unauthorized"}, status_code=401)
+            elif (origin and request.url.path.startswith("/api/")
+                    and request.method not in {"GET", "HEAD", "OPTIONS"}
+                    and origin.rstrip("/") != str(request.base_url).rstrip("/")):
+                response = JSONResponse({"error": "origin mismatch"}, status_code=403)
+            else:
+                response = await call_next(request)
+        for header, value in _SECURITY_HEADERS.items():
+            response.headers.setdefault(header, value)
+        return response
 
 
 def _is_origin_allowed(origin: str | None, authority: str = "") -> bool:
@@ -558,21 +582,21 @@ class PlaybackReverseRequest(BaseModel):
 async def set_loop_region(req: LoopRegionRequest):
     if _runtime is None:
         return _not_ready()
-    return _respond(_runtime.set_loop_region(**req.model_dump()))
+    return _respond(await asyncio.to_thread(_runtime.set_loop_region, **req.model_dump()))
 
 
 @app.post("/api/loop-fades")
 async def set_loop_fades(req: LoopFadeRequest):
     if _runtime is None:
         return _not_ready()
-    return _respond(_runtime.set_loop_fades(**req.model_dump()))
+    return _respond(await asyncio.to_thread(_runtime.set_loop_fades, **req.model_dump()))
 
 
 @app.post("/api/inpaint-regions")
 async def set_inpaint_regions(req: InpaintRegionsRequest):
     if _runtime is None:
         return _not_ready()
-    return _respond(_runtime.set_inpaint_regions(req.target, req.regions))
+    return _respond(await asyncio.to_thread(_runtime.set_inpaint_regions, req.target, req.regions))
 
 
 @app.post("/api/playback-reverse")
@@ -580,7 +604,7 @@ async def set_playback_reverse(req: PlaybackReverseRequest):
     """toggle non-destructive reverse playback for a layer."""
     if _runtime is None:
         return _not_ready()
-    return _respond(_runtime.set_playback_reverse(req.target, req.enabled))
+    return _respond(await asyncio.to_thread(_runtime.set_playback_reverse, req.target, req.enabled))
 
 
 @app.post("/api/clear-layer")
@@ -624,7 +648,29 @@ async def post_waveform(req: WaveformRequest):
 
 # ── websocket ──
 
+def _handle_ws_fast_message(msg: dict[str, Any]) -> bool:
+    """Handle real-time WS frames inline without queueing behind slow commands."""
+    runtime = _runtime
+    if runtime is None:
+        return False
+    kind = msg.get("type")
+    if kind == "fader" and msg.get("param") in ("volume", "pan"):
+        # live mixer moves: applied directly, no reply, one undo step per drag
+        target = msg.get("layer")
+        if not isinstance(target, int) or isinstance(target, bool):
+            return True
+        setter = runtime.set_volume if msg["param"] == "volume" else runtime.set_pan
+        setter(target, msg.get("value"), gesture=msg.get("gesture"))
+        return True
+    if kind == "set_input_mode" and msg.get("mode") in ("prompt", "audio"):
+        runtime.set_input_mode(msg["mode"])
+        return True
+    return False
+
+
 async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
+    if _handle_ws_fast_message(msg):
+        return
     runtime = _runtime
     if runtime is None:
         return
@@ -649,15 +695,38 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
             provider=str(msg.get("provider", "")),
         )
         await ws.send_text(json.dumps({"type": "generate_result", **result}))
-    elif kind == "set_input_mode" and msg.get("mode") in ("prompt", "audio"):
-        runtime.set_input_mode(msg["mode"])
-    elif kind == "fader" and msg.get("param") in ("volume", "pan"):
-        # live mixer moves: applied directly, no reply, one undo step per drag
-        target = msg.get("layer")
-        if not isinstance(target, int) or isinstance(target, bool):
-            return
-        setter = runtime.set_volume if msg["param"] == "volume" else runtime.set_pan
-        setter(target, msg.get("value"), gesture=msg.get("gesture"))
+
+
+_WS_RESULT_TYPES = {
+    "command": "command_result",
+    "listen": "listen_result",
+    "generate": "generate_result",
+}
+
+
+def _ws_is_connected(ws: WebSocket) -> bool:
+    return (
+        ws.client_state == WebSocketState.CONNECTED
+        and ws.application_state == WebSocketState.CONNECTED
+    )
+
+
+async def _send_ws_error(ws: WebSocket, msg: dict[str, Any], *, error: str, message: str) -> bool:
+    """Send a structured error frame if the socket is still open. Returns False if disconnected."""
+    if not _ws_is_connected(ws):
+        return False
+    kind = msg.get("type") if isinstance(msg, dict) else None
+    reply_type = _WS_RESULT_TYPES.get(kind, "error")
+    try:
+        await ws.send_text(json.dumps({
+            "type": reply_type,
+            "status": "error",
+            "error": error,
+            "message": message,
+        }))
+        return True
+    except (RuntimeError, WebSocketDisconnect):
+        return False
 
 
 @app.websocket("/ws")
@@ -683,6 +752,44 @@ async def websocket_endpoint(ws: WebSocket):
     _state_gates[ws] = gate
     _connections.append(ws)
 
+    # Slow commands run in order on a per-socket worker task so live fader
+    # frames received on the same socket never stall behind them.
+    slow_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def _slow_worker() -> None:
+        while True:
+            queued = await slow_queue.get()
+            try:
+                await _handle_ws_message(ws, queued)
+            except asyncio.CancelledError:
+                raise
+            except WebSocketDisconnect:
+                return
+            except RuntimeError:
+                if not _ws_is_connected(ws):
+                    return
+                logger.exception("websocket command runtime error")
+                if not await _send_ws_error(
+                    ws, queued, error="internal_error", message="websocket command failed",
+                ):
+                    return
+            except (ValueError, KeyError, TypeError):
+                logger.warning("invalid websocket message payload", exc_info=True)
+                if not await _send_ws_error(
+                    ws, queued, error="invalid_request", message="invalid websocket request",
+                ):
+                    return
+            except Exception:
+                logger.exception("websocket command worker error")
+                if not await _send_ws_error(
+                    ws, queued, error="internal_error", message="websocket command failed",
+                ):
+                    return
+            finally:
+                slow_queue.task_done()
+
+    worker_task = asyncio.create_task(_slow_worker())
+
     try:
         while True:
             data = await ws.receive_text()
@@ -691,16 +798,31 @@ async def websocket_endpoint(ws: WebSocket):
             except json.JSONDecodeError:
                 continue
             if isinstance(msg, dict):
-                await _handle_ws_message(ws, msg)
+                try:
+                    handled = _handle_ws_fast_message(msg)
+                except (ValueError, KeyError, TypeError):
+                    logger.warning("invalid fast websocket message payload", exc_info=True)
+                    handled = True
+                if not handled:
+                    await slow_queue.put(msg)
     except WebSocketDisconnect:
         pass
     finally:
-        _state_gates.pop(ws, None)
-        pending = _state_sends.pop(ws, None)
-        if pending:
-            pending.cancel()
-        if ws in _connections:
-            _connections.remove(ws)
+        try:
+            worker_task.cancel()
+            try:
+                await worker_task
+            except (asyncio.CancelledError, WebSocketDisconnect):
+                pass
+            except Exception:
+                logger.exception("websocket worker terminated unexpectedly")
+        finally:
+            _state_gates.pop(ws, None)
+            pending = _state_sends.pop(ws, None)
+            if pending:
+                pending.cancel()
+            if ws in _connections:
+                _connections.remove(ws)
 
 
 # ── recording ──
@@ -719,7 +841,7 @@ async def start_recording(req: RecordRequest):
     """
     if _runtime is None:
         return _not_ready()
-    return _respond(_runtime.record_start(req.target, req.duration))
+    return _respond(await asyncio.to_thread(_runtime.record_start, req.target, req.duration))
 
 
 @app.post("/api/stop")
@@ -750,7 +872,7 @@ async def toggle_auto_listen():
     """toggle auto-listen mode (record → listen → generate)."""
     if _runtime is None:
         return _not_ready()
-    return _runtime.toggle_auto_listen()
+    return await asyncio.to_thread(_runtime.toggle_auto_listen)
 
 
 # ── master record/export ──

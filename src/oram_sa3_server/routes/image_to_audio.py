@@ -7,7 +7,6 @@ import os
 import re
 from typing import Any, Literal
 
-import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -147,6 +146,8 @@ async def _gemini_analysis(
         ],
         "generationConfig": {"responseMimeType": "application/json"},
     }
+    import httpx
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
     async with httpx.AsyncClient(timeout=35) as client:
         response = await client.post(url, json=payload)
@@ -174,15 +175,20 @@ async def analyze_image_to_audio(request: ImageToAudioAnalyzeRequest) -> dict[st
         }
     try:
         analysis = await _gemini_analysis(request, image_base64=image_base64)
-    except httpx.HTTPStatusError as exc:
-        analysis = {
-            **_mock_analysis(),
-            "vision_error": f"Gemini request failed with HTTP {exc.response.status_code}.",
-        }
-    except httpx.HTTPError:
-        analysis = {**_mock_analysis(), "vision_error": "Gemini request failed."}
     except Exception as exc:
-        analysis = {**_mock_analysis(), "vision_error": f"{type(exc).__name__}: analysis failed."}
+        try:
+            import httpx
+        except ImportError:
+            httpx = None  # type: ignore[assignment]
+        if httpx is not None and isinstance(exc, httpx.HTTPStatusError):
+            analysis = {
+                **_mock_analysis(),
+                "vision_error": f"Gemini request failed with HTTP {exc.response.status_code}.",
+            }
+        elif httpx is not None and isinstance(exc, httpx.HTTPError):
+            analysis = {**_mock_analysis(), "vision_error": "Gemini request failed."}
+        else:
+            analysis = {**_mock_analysis(), "vision_error": f"{type(exc).__name__}: analysis failed."}
     if not analysis:
         analysis = _mock_analysis()
     cards = analysis.get("soundCards") if isinstance(analysis.get("soundCards"), list) else []

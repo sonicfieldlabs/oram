@@ -11,6 +11,7 @@ routing considers: capability match, availability, cost, latency.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -75,6 +76,7 @@ class EngineRouter:
     def __init__(self, registry: EngineRegistry, default_provider: str = ""):
         self._registry = registry
         self._default_provider = default_provider
+        self._lock = threading.Lock()
         self._health: dict[str, HealthStatus] = {}
         self._history: list[RoutingDecision] = []
 
@@ -105,6 +107,7 @@ class EngineRouter:
                     provider=adapter.spec.provider.value,
                     reason=f"user selected engine {request.engine_id}",
                     confidence=1.0,
+                    intent=request.intent.value,
                 )
             raise EngineUnavailableError(f"requested engine {request.engine_id} is not available")
 
@@ -181,29 +184,34 @@ class EngineRouter:
     # ── health tracking ──
 
     def _record_success(self, engine_id: str, latency_ms: float) -> None:
-        health = self._health.setdefault(engine_id, HealthStatus(engine_id=engine_id))
-        health.success_count += 1
-        health.last_latency_ms = latency_ms
-        health.available = True
-        health.last_check = time.monotonic()
+        with self._lock:
+            health = self._health.setdefault(engine_id, HealthStatus(engine_id=engine_id))
+            health.success_count += 1
+            health.last_latency_ms = latency_ms
+            health.available = True
+            health.last_check = time.monotonic()
 
     def _record_error(self, engine_id: str) -> None:
-        health = self._health.setdefault(engine_id, HealthStatus(engine_id=engine_id))
-        health.error_count += 1
-        health.last_check = time.monotonic()
+        with self._lock:
+            health = self._health.setdefault(engine_id, HealthStatus(engine_id=engine_id))
+            health.error_count += 1
+            health.last_check = time.monotonic()
 
     def _record_decision(self, decision: RoutingDecision) -> None:
-        self._history.append(decision)
-        if len(self._history) > self.HISTORY_MAX:
-            self._history.pop(0)
+        with self._lock:
+            self._history.append(decision)
+            if len(self._history) > self.HISTORY_MAX:
+                self._history.pop(0)
 
     def get_health(self) -> dict[str, HealthStatus]:
         """return health status for all tracked engines."""
-        return dict(self._health)
+        with self._lock:
+            return dict(self._health)
 
     def get_history(self, limit: int = 10) -> list[RoutingDecision]:
         """return last N routing decisions."""
-        return list(self._history[-limit:]) if limit > 0 else []
+        with self._lock:
+            return list(self._history[-limit:]) if limit > 0 else []
 
     @property
     def registry(self) -> EngineRegistry:
@@ -230,6 +238,7 @@ class EngineRouter:
             reason=f"best {provider.value} engine for {intent.value}",
             confidence=0.9,
             alternatives=[e.spec.id for e in others],
+            intent=intent.value,
         )
 
     def _route_by_intent(
@@ -265,6 +274,7 @@ class EngineRouter:
             reason=self._explain_choice(best, intent, analysis),
             confidence=self._compute_confidence(best, intent),
             alternatives=alternatives,
+            intent=intent.value,
         )
 
     def _rank_engines(

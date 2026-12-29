@@ -587,15 +587,10 @@ def credentials_delete(provider: str = typer.Argument(..., help="provider id, e.
 @credentials_cli.command("test")
 def credentials_test(provider: str = typer.Argument(..., help="provider id, e.g. elevenlabs")) -> None:
     """test whether a provider credential is configured and usable."""
-    from oram.config import OramConfig
-    from oram_daemon.server import LocalOramService
+    from oram_security.credentials import test_provider_credential
 
     load_dotenv()
-    service = LocalOramService(OramConfig.from_env(), mock_audio=True)
-    try:
-        result = service.test_credentials(provider)
-    finally:
-        service.shutdown()
+    result = test_provider_credential(provider)
     typer.echo(f"{provider}: {result.get('status')}")
 
 

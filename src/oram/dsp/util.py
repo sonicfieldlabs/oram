@@ -8,8 +8,11 @@ reads, and oversampling for nonlinear stages.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from functools import lru_cache
+
 import numpy as np
-from scipy.signal import lfilter, resample_poly
+from scipy.signal import firwin, lfilter, resample_poly
 
 
 def as_float32(buffer: np.ndarray) -> np.ndarray:
@@ -29,6 +32,15 @@ def equal_power_mix(dry: np.ndarray, wet_signal: np.ndarray, wet: float, *, tail
     # Leave the dry buffer at its original length, even for a long tail.
     out = np.multiply(wet_signal if tail == "extend" else wet_signal[:n], wet_gain, dtype=np.float32)
     out[:n] += dry[:n] * dry_gain
+    return out
+
+
+def linear_mix(dry: np.ndarray, wet_signal: np.ndarray, wet: float) -> np.ndarray:
+    """Linear dry/wet blend for phase-coherent processors (no +3 dB mid-point bump)."""
+    w = float(max(0.0, min(1.0, wet)))
+    n = min(dry.shape[0], wet_signal.shape[0])
+    out = np.multiply(wet_signal[:n], np.float32(w), dtype=np.float32)
+    out += dry[:n] * np.float32(1.0 - w)
     return out
 
 
@@ -54,7 +66,7 @@ def wrap_tail_into_loop(body: np.ndarray, tail: np.ndarray) -> np.ndarray:
 
 def feedback_comb(
     x: np.ndarray,
-    delay_samples: int,
+    delay_samples: int | Sequence[int],
     feedback: float,
     damp: float = 0.0,
 ) -> np.ndarray:
@@ -62,63 +74,185 @@ def feedback_comb(
 
     y[n] = x[n] + feedback * onepole(y[n - D])
 
-    within one D-sized chunk every delayed sample comes from the previous
-    chunk, so each chunk is a single vector operation; the one-pole damping
-    state carries across chunks through lfilter's zi.
+    supports both 1D mono and 2D (frames, channels) arrays, with either a
+    single shared delay or per-channel delays batched in one 2D lfilter pass.
     """
-    d = max(1, int(delay_samples))
-    fb = float(np.clip(feedback, 0.0, 0.98))
+    fb = np.float32(float(np.clip(feedback, 0.0, 0.98)))
     damp = float(np.clip(damp, 0.0, 0.99))
     n = x.shape[0]
-    y = np.zeros(n + d, dtype=np.float32)  # d leading zeros = empty delay line
     b = np.array([1.0 - damp], dtype=np.float64)
     a = np.array([1.0, -damp], dtype=np.float64)
-    zi = np.zeros(1, dtype=np.float64)
-    for start in range(0, n, d):
-        stop = min(start + d, n)
-        delayed = y[start:stop]  # == y[(start-d)+d : ...] thanks to the offset
-        if damp > 0.0:
-            damped, zi = lfilter(b, a, delayed, zi=zi)
+
+    if x.ndim == 1:
+        d = max(1, int(delay_samples))
+        y = np.zeros(n + d, dtype=np.float32)
+        zi = np.zeros(1, dtype=np.float64)
+        for start in range(0, n, d):
+            stop = min(start + d, n)
+            delayed = y[start:stop]
+            if damp > 0.0:
+                damped, zi = lfilter(b, a, delayed, zi=zi)
+                y[start + d:stop + d] = x[start:stop] + fb * damped.astype(np.float32)
+            else:
+                y[start + d:stop + d] = x[start:stop] + fb * delayed
+        return y[d:]
+
+    channels = x.shape[1]
+    if isinstance(delay_samples, Sequence):
+        delays = [max(1, int(d)) for d in delay_samples]
+    else:
+        delays = [max(1, int(delay_samples))] * channels
+    step = min(delays)
+    max_d = max(delays)
+    offsets = [max_d - d for d in delays]
+    uniform = all(off == 0 for off in offsets)
+
+    y = np.zeros((n + max_d, channels), dtype=np.float32)
+    zi = np.zeros((1, channels), dtype=np.float64)
+    scratch = None if uniform else np.empty((step, channels), dtype=np.float32)
+    for start in range(0, n, step):
+        stop = min(start + step, n)
+        count = stop - start
+        if uniform:
+            delayed = y[start:stop]
         else:
-            damped = delayed
-        y[start + d:stop + d] = x[start:stop] + fb * damped.astype(np.float32)
-    return y[d:]
+            delayed = scratch[:count]
+            for ch in range(channels):
+                off = offsets[ch]
+                delayed[:, ch] = y[start + off:stop + off, ch]
+        if damp > 0.0:
+            damped, zi = lfilter(b, a, delayed, axis=0, zi=zi)
+            y[start + max_d:stop + max_d] = x[start:stop] + fb * damped.astype(np.float32)
+        else:
+            y[start + max_d:stop + max_d] = x[start:stop] + fb * delayed
+    return y[max_d:]
 
 
-def allpass_diffuser(x: np.ndarray, delay_samples: int, gain: float = 0.5) -> np.ndarray:
-    """Schroeder allpass y[n] = -g·x[n] + x[n-D] + g·y[n-D], chunk-vectorized."""
-    d = max(1, int(delay_samples))
-    g = float(np.clip(gain, -0.98, 0.98))
+def allpass_diffuser(
+    x: np.ndarray,
+    delay_samples: int | Sequence[int],
+    gain: float = 0.5,
+) -> np.ndarray:
+    """Schroeder allpass y[n] = -g·x[n] + x[n-D] + g·y[n-D], chunk-vectorized.
+
+    supports 1D mono and 2D (frames, channels) arrays with scalar or per-channel delays.
+    """
+    g = np.float32(float(np.clip(gain, -0.98, 0.98)))
     n = x.shape[0]
-    xp = np.zeros(n + d, dtype=np.float32)
-    xp[d:] = x
-    y = np.zeros(n + d, dtype=np.float32)
-    for start in range(0, n, d):
-        stop = min(start + d, n)
-        y[start + d:stop + d] = -g * x[start:stop] + xp[start:stop] + g * y[start:stop]
-    return y[d:]
+    if x.ndim == 1:
+        d = max(1, int(delay_samples))
+        xp = np.zeros(n + d, dtype=np.float32)
+        xp[d:] = x
+        y = np.zeros(n + d, dtype=np.float32)
+        for start in range(0, n, d):
+            stop = min(start + d, n)
+            y[start + d:stop + d] = -g * x[start:stop] + xp[start:stop] + g * y[start:stop]
+        return y[d:]
+
+    channels = x.shape[1]
+    if isinstance(delay_samples, Sequence):
+        delays = [max(1, int(d)) for d in delay_samples]
+    else:
+        delays = [max(1, int(delay_samples))] * channels
+    step = min(delays)
+    max_d = max(delays)
+    offsets = [max_d - d for d in delays]
+    uniform = all(off == 0 for off in offsets)
+
+    xp = np.zeros((n + max_d, channels), dtype=np.float32)
+    xp[max_d:] = x
+    y = np.zeros((n + max_d, channels), dtype=np.float32)
+    if uniform:
+        for start in range(0, n, step):
+            stop = min(start + step, n)
+            y[start + max_d:stop + max_d] = -g * x[start:stop] + xp[start:stop] + g * y[start:stop]
+    else:
+        xp_del = np.empty((step, channels), dtype=np.float32)
+        y_del = np.empty((step, channels), dtype=np.float32)
+        for start in range(0, n, step):
+            stop = min(start + step, n)
+            count = stop - start
+            for ch in range(channels):
+                off = offsets[ch]
+                xp_del[:count, ch] = xp[start + off:stop + off, ch]
+                y_del[:count, ch] = y[start + off:stop + off, ch]
+            y[start + max_d:stop + max_d] = (
+                -g * x[start:stop] + xp_del[:count] + g * y_del[:count]
+            )
+    return y[max_d:]
 
 
 def modulated_delay_read(
     x: np.ndarray,
     delay_samples: np.ndarray,
+    *,
+    loop: bool = True,
 ) -> np.ndarray:
-    """read x at a per-sample fractional delay (feedforward, linear interp)."""
+    """read 1D signal x at per-sample fractional delays via 4-point Catmull-Rom.
+
+    Uses chunked float32 indexing for bounded memory. With loop=True, read
+    positions wrap circularly across the buffer boundary so loops have no
+    leading silence dip; with loop=False, out-of-range reads come from silence.
+    """
     n = x.shape[0]
-    positions = np.arange(n, dtype=np.float64) - np.asarray(delay_samples, dtype=np.float64)
-    # The delay line starts empty. Clamping to x[0] holds a leading hit
-    # at full level for the entire delay. Interpolate from silence instead.
-    source = np.empty(n + 1, dtype=np.float64)
-    source[0] = 0.0
-    source[1:] = x
-    return np.interp(positions, np.arange(-1, n, dtype=np.float64), source).astype(np.float32)
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    delays = np.asarray(delay_samples, dtype=np.float64)
+    out = np.empty(n, dtype=np.float32)
+    if loop:
+        src = np.ascontiguousarray(x, dtype=np.float32)
+    else:
+        padded = np.zeros(n + 5, dtype=np.float32)
+        padded[2:2 + n] = x
+
+    chunk = 65536
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        pos = np.arange(start, stop, dtype=np.float64) - delays[start:stop]
+        base = np.floor(pos)
+        t = (pos - base).astype(np.float32)
+        idx = base.astype(np.intp)
+        if loop:
+            p0 = src[(idx - 1) % n]
+            p1 = src[idx % n]
+            p2 = src[(idx + 1) % n]
+            p3 = src[(idx + 2) % n]
+        else:
+            p_idx = idx + 2
+            p0 = padded[np.clip(p_idx - 1, 0, n + 4)]
+            p1 = padded[np.clip(p_idx, 0, n + 4)]
+            p2 = padded[np.clip(p_idx + 1, 0, n + 4)]
+            p3 = padded[np.clip(p_idx + 2, 0, n + 4)]
+
+        c1 = p2 - p0
+        c2 = np.float32(2.0) * p0 - np.float32(5.0) * p1 + np.float32(4.0) * p2 - p3
+        c3 = np.float32(3.0) * (p1 - p2) + p3 - p0
+        val = p1 + np.float32(0.5) * t * (c1 + t * (c2 + t * c3))
+        if not loop:
+            val = np.where((pos > -1.0) & (pos < n), val, np.float32(0.0))
+        out[start:stop] = val
+    return out
+
+
+@lru_cache(maxsize=8)
+def _oversample_kernel(factor: int) -> np.ndarray:
+    """Compact Kaiser-windowed FIR anti-aliasing kernel for polyphase oversampling.
+
+    49 taps at 4x (vs scipy's default 81) gives ~65-89 dB 3rd-harmonic alias
+    rejection and <0.15 dB droop at 16 kHz while cutting FIR work by ~40%.
+    """
+    half = 6 * factor
+    kernel = firwin(2 * half + 1, 0.95 / factor, window=("kaiser", 6.0)).astype(np.float32)
+    kernel.setflags(write=False)
+    return kernel
 
 
 def oversampled(fn, buffer: np.ndarray, factor: int = 4) -> np.ndarray:
     """run a nonlinear shaper at `factor`x rate to suppress aliasing."""
-    up = resample_poly(buffer, factor, 1, axis=0)
+    kernel = _oversample_kernel(factor)
+    up = resample_poly(buffer, factor, 1, axis=0, window=kernel)
     shaped = fn(up)
-    down = resample_poly(shaped, 1, factor, axis=0)
+    down = resample_poly(shaped, 1, factor, axis=0, window=kernel)
     n = buffer.shape[0]
     if down.shape[0] >= n:
         return down[:n].astype(np.float32)

@@ -224,17 +224,26 @@ class Layer:
     def compute_waveform(self, points: int = 64) -> list[float]:
         """compute a summary RMS waveform for display (vectorized)."""
         audio = self.buffer
-        if len(audio) == 0 or points <= 0:
+        n_frames = len(audio)
+        if n_frames == 0 or points <= 0:
             waveform = [0.0] * max(0, points)
             with self._buf_lock:
                 if self.buffer is audio:
                     self.waveform_data = waveform
             return waveform
 
-        edges = np.linspace(0, len(audio), min(points, len(audio)) + 1, dtype=int)
-        rms = [np.sqrt(np.mean(np.square(audio[start:end]))) for start, end in zip(edges, edges[1:])]
+        n_bins = min(points, n_frames)
+        edges = np.linspace(0, n_frames, n_bins + 1, dtype=np.int64)
+        starts = edges[:-1]
+        counts = edges[1:] - starts
+        channels = 1 if audio.ndim == 1 else audio.shape[1]
+        flat = audio.reshape(-1)
+        squared = np.square(flat, dtype=np.float64)
+        sums = np.add.reduceat(squared, starts * channels)
+        rms = np.sqrt(sums / (counts * channels))
         waveform = [round(float(v), 4) for v in rms]
-        waveform.extend([0.0] * (points - len(waveform)))
+        if n_bins < points:
+            waveform.extend([0.0] * (points - n_bins))
         with self._buf_lock:
             if self.buffer is audio:
                 self.waveform_data = waveform

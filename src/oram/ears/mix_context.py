@@ -16,12 +16,10 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from oram.ears.analyzer import AnalysisResult, analyze_buffer
-from oram.ears.musical_features import (
-    SPECTRAL_BAND_NAMES,
-    MusicalFeatures,
-    extract_musical_features,
-)
+from oram.ears.analyzer import AnalysisResult
+from oram.ears.musical_features import SPECTRAL_BAND_NAMES, MusicalFeatures
+from oram.ears.routes import TechnicalRoute
+from oram.types import LayerMode
 
 # ---------------------------------------------------------------------------
 # layer protocol — any object with these attrs is accepted
@@ -96,6 +94,98 @@ def _empty_context() -> MixContext:
     return MixContext()
 
 
+def _is_ended_oneshot(layer: Any) -> bool:
+    return bool(getattr(layer, "one_shot", False) and getattr(layer, "_ended", False))
+
+
+def _playable_window(layer: Any, fallback_sr: int, max_seconds: float = 30.0) -> tuple[np.ndarray, int, float, float]:
+    """Extract the active playable audio window without multiplying by volume.
+
+    Respects looper and sampler regions, playback speed/transpose/fine-tune,
+    and reverse playback. Returns (window, sample_rate, playable_duration, volume).
+    """
+    lock = getattr(layer, "_buf_lock", None)
+    if lock is not None:
+        lock.acquire()
+    try:
+        sr = int(getattr(layer, "sample_rate", fallback_sr) or fallback_sr)
+        buf = layer.buffer
+        volume = float(getattr(layer, "volume", 1.0))
+        length = len(buf)
+        if length == 0 or sr <= 0:
+            return buf[:0], sr, 0.0, volume
+
+        mode = getattr(layer, "layer_mode", None)
+        start, end = 0, length
+        speed = max(0.01, float(getattr(layer, "speed", 1.0) or 1.0))
+        reverse = bool(getattr(layer, "reverse", False))
+        one_shot = bool(getattr(layer, "one_shot", False))
+        cache = getattr(layer, "_aa_cache", None)
+
+        loop = getattr(layer, "looper", None)
+        sampler = getattr(layer, "sampler", None)
+        if mode == LayerMode.SAMPLER and sampler is not None:
+            start = int(getattr(sampler, "start_point", 0) or 0)
+            end = int(getattr(sampler, "end_point", 0) or 0)
+            transpose = float(getattr(sampler, "transpose", 0) or 0)
+            fine_tune = float(getattr(sampler, "fine_tune", 0.0) or 0.0)
+            speed = 2.0 ** ((transpose + fine_tune / 100.0) / 12.0)
+            reverse = bool(getattr(sampler, "reverse", False))
+        elif loop is not None and getattr(loop, "enabled", False):
+            start = int(getattr(loop, "start_offset", 0) or 0)
+            end = int(getattr(loop, "end_offset", 0) or 0)
+            if getattr(loop, "half_speed", False):
+                speed *= 0.5
+            elif getattr(loop, "double_speed", False):
+                speed *= 2.0
+            reverse = bool(getattr(loop, "reverse", False))
+    finally:
+        if lock is not None:
+            lock.release()
+
+    start = max(0, min(start, length - 1))
+    end = min(length, max(start + 1, end)) if end > 0 else length
+    span = end - start
+    playable_frames = max(1, int(round(span / speed)))
+    duration = playable_frames / sr
+    target_frames = min(playable_frames, int(sr * max_seconds))
+
+    if abs(speed - 1.0) < 1e-6 and not reverse:
+        window = buf[start:min(end, start + target_frames)]
+        if not window.flags.c_contiguous:
+            window = np.ascontiguousarray(window)
+        return window, sr, duration, volume
+
+    if abs(speed - 1.0) < 1e-6 and reverse:
+        window = np.ascontiguousarray(buf[start:end][::-1][:target_frames])
+        return window, sr, duration, volume
+
+    from oram.audio.mixer import Mixer
+    from oram.audio.transport import Playback, antialias_key
+
+    region = buf[start:end]
+    region_2d = region[:, np.newaxis] if region.ndim == 1 else region
+    src = region_2d
+    filtered = False
+    if (
+        cache is not None
+        and getattr(cache, "source", None) is buf
+        and cache.start == start
+        and cache.end == end
+        and cache.key == antialias_key(speed)
+        and cache.one_shot == one_shot
+    ):
+        src = cache.audio
+        filtered = True
+    playback = Playback(phase=0.0, start=0, end=len(region_2d), speed=speed, reverse=reverse)
+    rendered = Mixer(sample_rate=sr, channels=region_2d.shape[1])._render(
+        src, filtered, None, playback, target_frames, None, one_shot,
+    )
+    if region.ndim == 1:
+        rendered = rendered[:, 0]
+    return np.ascontiguousarray(rendered), sr, duration, volume
+
+
 # ---------------------------------------------------------------------------
 # build_mix_context
 # ---------------------------------------------------------------------------
@@ -116,27 +206,48 @@ def build_mix_context(layers: list[Any], sample_rate: int) -> MixContext:
     MixContext
         aggregated context describing what the mix sounds like.
     """
-    # 1. filter to non-empty, non-muted layers
-    solo = any(getattr(layer, "solo", False) and not layer.is_empty for layer in layers)
-    active = [l for l in layers if not l.is_empty and (getattr(l, "solo", False) if solo else not l.muted)
-              and getattr(l, "volume", 1) > 0]
+    # 1. filter to non-empty, active, non-ended layers
+    solo = any(
+        getattr(layer, "solo", False) and not layer.is_empty and not _is_ended_oneshot(layer)
+        for layer in layers
+    )
+    active = [
+        l for l in layers
+        if not l.is_empty
+        and not _is_ended_oneshot(l)
+        and (getattr(l, "solo", False) if solo else not l.muted)
+        and getattr(l, "volume", 1.0) > 0
+    ]
     if not active:
         return _empty_context()
 
-    # 2. per-layer analysis
+    # 2. per-layer analysis via TechnicalRoute cache (scaling RMS by volume)
+    tech_route = TechnicalRoute()
     features: list[MusicalFeatures] = []
     analyses: list[AnalysisResult] = []
+    durations: list[float] = []
+    volumes: list[float] = []
     for layer in active:
-        sr = getattr(layer, "sample_rate", sample_rate)
-        buf = layer.buffer
-        loop = getattr(layer, "looper", None)
-        if loop and loop.enabled:
-            buf = buf[loop.start_offset:loop.end_offset or None]
-        buf = buf[:sr * 30] * getattr(layer, "volume", 1.0)
-        feat = extract_musical_features(buf, sr)
-        ana = analyze_buffer(buf, sr)
+        window, sr, duration, volume = _playable_window(layer, sample_rate)
+        report = tech_route.listen(window, sr)
+        tech = report.technical
+        ana = report.raw_analysis or AnalysisResult()
+        feat = MusicalFeatures(
+            pitch_hz=tech.dominant_pitch_hz,
+            pitch_note=tech.dominant_pitch_note,
+            pitch_confidence=tech.pitch_detection_confidence,
+            bpm=tech.estimated_bpm,
+            bpm_confidence=tech.bpm_confidence,
+            harmonic_ratios=list(tech.harmonic_ratios),
+            spectral_shape=list(tech.spectral_shape),
+            onset_grid=tech.onset_pattern,
+            key_estimate=tech.key_estimate,
+            key_confidence=tech.key_confidence,
+        )
         features.append(feat)
         analyses.append(ana)
+        durations.append(duration)
+        volumes.append(volume)
 
     # 3. aggregate ----------------------------------------------------------
 
@@ -186,8 +297,8 @@ def build_mix_context(layers: list[Any], sample_rate: int) -> MixContext:
             elif avg_shape[i] > 0.2:
                 spectral_strengths.append(name)
 
-    # density — from average RMS
-    rms_values = [a.rms for a in analyses]
+    # density — from average volume-scaled RMS
+    rms_values = [a.rms * vol for a, vol in zip(analyses, volumes, strict=True)]
     avg_rms = float(np.mean(rms_values)) if rms_values else 0.0
     if avg_rms < 0.05:
         density_level = "sparse"
@@ -196,14 +307,13 @@ def build_mix_context(layers: list[Any], sample_rate: int) -> MixContext:
     else:
         density_level = "dense"
 
-    # duration range
-    durations = [l.duration_seconds for l in active]
+    # duration range (active playable windows)
     duration_range = (min(durations), max(durations))
 
     # layer summaries
     summaries = [
-        _layer_summary(layer.slot, feat, ana, layer.duration_seconds)
-        for layer, feat, ana in zip(active, features, analyses)
+        _layer_summary(layer.slot, feat, ana, dur)
+        for layer, feat, ana, dur in zip(active, features, analyses, durations, strict=True)
     ]
 
     return MixContext(

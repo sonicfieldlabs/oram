@@ -24,7 +24,11 @@ import shutil
 import subprocess
 import tempfile
 
-from oram.command.schemas import VALID_EFFECTS, OramAction, UnknownAction
+from pydantic import TypeAdapter, ValidationError
+
+from oram.command.schemas import VALID_EFFECTS, OramAction, RemoveEffectAction, UnknownAction
+
+_ACTION_ADAPTER: TypeAdapter[OramAction] = TypeAdapter(OramAction)
 
 # max characters from user transcript to embed in the prompt
 _MAX_PROMPT_LEN = 2000
@@ -48,14 +52,19 @@ sound effect (e.g., "whispered breath texture", "vocal harmonics drone"),
 not as text-to-speech.
 
 Allowed actions and their schemas:
-- {"action":"record","target":"selected","duration":8.0,"overdub":false}
+- {"action":"record","target":"selected","duration":8.0,"bars":null,"overdub":false}
 - {"action":"stop_recording"}
+- {"action":"retrigger","target":1}  (retrigger a layer from its start point)
 - {"action":"kill_audio"}
-- {"action":"overdub","target":"selected","duration":null}
+- {"action":"overdub","target":"selected","duration":null,"bars":null}
 - {"action":"select_layer","target":1}  (target: 1-4)
-- {"action":"mute_layer","target":1}
+- {"action":"mute_layer","target":1,"state":null}  (state: true/false/null to toggle; target may be "all")
 - {"action":"solo_layer","target":1}
 - {"action":"clear_layer","target":1}
+- {"action":"replace_layer","source":1,"target":2}
+- {"action":"fork_layer","target":1}
+- {"action":"set_layer_mode","target":1,"mode":"looper"}  (recorder/looper/sampler)
+- {"action":"set_loop_region","target":1,"start_pct":0.0,"end_pct":100.0,"enabled":true}
 - {"action":"set_volume","target":1,"volume":0.5}  (0.0-2.0)
 - {"action":"set_pan","target":1,"pan":0.0}  (-1.0 to 1.0)
 - {"action":"apply_effect","target":1,"effect":"reverse","parameters":{}}
@@ -70,12 +79,17 @@ Allowed actions and their schemas:
   character(soft/warm/fuzz), bits(2-16), downsample(1-64),
   slice_ms(20-500), repeats(2-16), prob(0.0-1.0), target_db(-24-0),
   density(0.0-1.0), grain_size_ms(10-500), jitter(0.0-1.0)
-- {"action":"remove_effect","target":1,"effect":"last"}  (remove the last effect on one layer)
+- {"action":"remove_effect","target":1,"effect":"last"}  (remove the last effect or a named most-recent effect on one layer)
 - {"action":"undo"}  (undo the last change to the session)
 - {"action":"redo"}
 - {"action":"generate_layer","prompt":"...","duration":16}
   The prompt MUST describe a sound effect, texture, or music — NEVER speech or voice.
+- {"action":"regenerate"}  (re-run the most recent generation)
+- {"action":"listen","target":1,"route":"hybrid"}  (technical/descriptive/speculative/hybrid)
+- {"action":"generate_from","target":1,"route":"hybrid","engine":"auto"}
+- {"action":"listen_again","target":1,"route":"hybrid","engine":"auto"}
 - {"action":"analyze_mix"}
+- {"action":"name_session","name":"..."}
 - {"action":"save_session"}
 - {"action":"open_session","name":"oram_0003"}  (name "latest" for the newest)
 - {"action":"export_mix"}
@@ -234,17 +248,13 @@ class LLMCliAdapter:
 
     def _validate_action(self, data: dict) -> OramAction | None:
         """validate LLM output against our action schemas."""
-        from pydantic import TypeAdapter, ValidationError
-
-        from oram.command.schemas import OramAction as OramActionType
-
         try:
-            adapter = TypeAdapter(OramActionType)
-            action = adapter.validate_python(data)
+            action = _ACTION_ADAPTER.validate_python(data)
 
             # extra validation for effects
             if hasattr(action, "effect"):
-                if action.effect not in VALID_EFFECTS:
+                allowed = VALID_EFFECTS | {"last"} if isinstance(action, RemoveEffectAction) else VALID_EFFECTS
+                if action.effect not in allowed:
                     return UnknownAction(reason=f"invalid effect: {action.effect}")
 
             return action

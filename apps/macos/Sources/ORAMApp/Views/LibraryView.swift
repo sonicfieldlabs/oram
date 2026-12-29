@@ -161,3 +161,31 @@ struct LibraryView: View {
         }
     }
 }
+
+struct SoundDetail: View {
+    let sound: SoundRecord
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(sound.prompt)
+                .font(.headline)
+                .lineLimit(2)
+            HStack {
+                Text(sound.provider)
+                Text(sound.model)
+                Text(String(format: "%.2fs", sound.durationSeconds))
+                Text("\(sound.sampleRate) Hz")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            Text(sound.path)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+}

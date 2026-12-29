@@ -96,7 +96,13 @@ class MasterBusRecorder:
             self._thread.start()
 
     def write(self, block: np.ndarray) -> None:
-        with self._write_lock:
+        if not self._write_lock.acquire(blocking=False):
+            if self.active:
+                self._dropped_blocks += 1
+                self._dropped_frames += len(block)
+                self._received += len(block)
+            return
+        try:
             if not self.active or self._queue is None:
                 return
             offset = self._received
@@ -106,6 +112,8 @@ class MasterBusRecorder:
             except queue.Full:
                 self._dropped_blocks += 1
                 self._dropped_frames += len(block)
+        finally:
+            self._write_lock.release()
 
     def request_stop(self) -> bool:
         """Close the producer immediately. The writer retains the final receipt."""

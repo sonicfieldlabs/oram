@@ -77,7 +77,7 @@ if [[ -f "$REPO_ROOT/uv.lock" ]]; then
   cp "$REPO_ROOT/uv.lock" "$PYTHON_RESOURCE_DIR/uv.lock"
 fi
 if [[ -f "$ROOT_DIR/Sources/ORAMApp/Resources/logo-oram.png" ]]; then
-  sips -Z 768 "$ROOT_DIR/Sources/ORAMApp/Resources/logo-oram.png" --out "$RESOURCES_DIR/logo-oram.png" >/dev/null
+  cp "$ROOT_DIR/Sources/ORAMApp/Resources/logo-oram.png" "$RESOURCES_DIR/logo-oram.png"
 fi
 if [[ -f "$ROOT_DIR/Assets/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/Assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"

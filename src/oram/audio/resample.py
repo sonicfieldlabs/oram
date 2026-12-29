@@ -24,8 +24,8 @@ def ensure_stereo_float32(
     3. resample if source_sr != target_sr
     4. conservative normalization
     """
-    # 1. ensure float32
-    audio = audio.astype(np.float32)
+    # 1. ensure float32 and finite samples before any filtering/resampling
+    audio = audio.astype(np.float32, copy=True)
 
     if audio.size == 0:
         if audio.ndim == 1:
@@ -33,6 +33,9 @@ def ensure_stereo_float32(
         channels = audio.shape[1] if audio.ndim == 2 and audio.shape[1] > 0 else 2
         channels = 2 if channels != 2 else channels
         return np.zeros((0, channels), dtype=np.float32)
+
+    if not np.isfinite(audio).all():
+        np.nan_to_num(audio, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
     # 2. ensure stereo
     if audio.ndim == 1:
@@ -47,12 +50,14 @@ def ensure_stereo_float32(
     # 3. resample if needed
     if source_sr != target_sr and source_sr > 0 and target_sr > 0:
         audio = _resample(audio, source_sr, target_sr, match_frames=match_frames)
+        if not np.isfinite(audio).all():
+            np.nan_to_num(audio, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
     # 4. normalize if too hot (prevent dominating the mix)
     if normalize_peak:
-        peak = np.max(np.abs(audio))
+        peak = float(np.max(np.abs(audio)))
         if peak > 0.95:
-            audio = audio * (0.9 / peak)
+            audio = audio * np.float32(0.9 / peak)
 
     return audio
 

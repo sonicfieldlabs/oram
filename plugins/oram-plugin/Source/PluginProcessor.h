@@ -50,6 +50,8 @@ public:
     void clearSelectedLayer();
     void undo();
     void redo();
+    bool canUndo() const;
+    bool canRedo() const;
     void resetAll();
     void toggleReversePlaybackSelected();
     bool setLoopRegion (double start, double end, bool enabled);

@@ -39,6 +39,11 @@ PATTERNS = [
     re.compile(_KEY_START + r"((?:sk|el)_[A-Za-z0-9]{20,})"),
     # Hugging Face and Replicate tokens
     re.compile(_KEY_START + r"((?:hf|r8)_[A-Za-z0-9]{20,})"),
+    # fal.ai keys: <uuid>:<32+ hex>
+    re.compile(
+        _KEY_START
+        + r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:[0-9a-fA-F]{32,})"
+    ),
 ]
 
 

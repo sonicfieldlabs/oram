@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import secrets
+import stat
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import RLock
-from typing import Any
+from threading import Condition, Event, RLock
+from typing import Any, Callable
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -41,6 +44,7 @@ def safe_suffix(value: str | None, fallback: str = ".wav") -> str:
 
 
 MAX_TRACKED_JOBS = 500
+DEFAULT_COMPLETED_GRACE_SECONDS = 60.0
 AUDIO_EXTENSIONS = {".aif", ".aiff", ".flac", ".m4a", ".mp3", ".ogg", ".wav", ".webm"}
 MODEL_FILE_EXTENSIONS = {".bin", ".ckpt", ".gguf", ".mlmodel", ".pt", ".pth", ".safetensors"}
 UPLOAD_CHUNK_SIZE = 1024 * 1024
@@ -55,13 +59,188 @@ class StorageManager:
         self.scratch_dir = settings.scratch_dir
         self.jobs: dict[str, dict[str, Any]] = {}
         self._lock = RLock()
+        self._job_cond = Condition(self._lock)
+        self._job_versions: dict[str, int] = {}
+        self._job_async_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+        self._cancel_events: dict[str, Event] = {}
+        self._cancel_hooks: dict[str, list[Callable[[], None]]] = {}
+        self._active_workers: set[str] = set()
+        self._cancelled_workers: set[str] = set()
         self.library_version = 0
         self.ensure_dirs()
 
+    def _notify_job_locked(self, job_id: str) -> None:
+        self._job_versions[job_id] = self._job_versions.get(job_id, 0) + 1
+        self._job_cond.notify_all()
+        waiters = self._job_async_waiters.get(job_id)
+        if waiters:
+            for loop, event in list(waiters):
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass
+
+    def job_version(self, job_id: str) -> int:
+        with self._lock:
+            return self._job_versions.get(job_id, 0)
+
+    def get_job_with_version(self, job_id: str) -> tuple[JobStatus | None, int]:
+        with self._lock:
+            version = self._job_versions.get(job_id, 0)
+            job = dict(self.jobs[job_id]) if job_id in self.jobs else None
+        return (JobStatus(**job) if job else None), version
+
+    def wait_for_job_change(self, job_id: str, last_version: int, timeout: float = 1.0) -> int:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._job_cond:
+            while self._job_versions.get(job_id, 0) == last_version:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._job_cond.wait(timeout=remaining)
+            return self._job_versions.get(job_id, 0)
+
+    async def await_job_change(self, job_id: str, last_version: int, timeout: float = 1.0) -> int:
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        entry = (loop, event)
+        with self._lock:
+            current = self._job_versions.get(job_id, 0)
+            if current != last_version:
+                return current
+            self._job_async_waiters.setdefault(job_id, set()).add(entry)
+        try:
+            try:
+                await asyncio.wait_for(event.wait(), timeout=max(0.0, timeout))
+            except asyncio.TimeoutError:
+                pass
+            with self._lock:
+                return self._job_versions.get(job_id, 0)
+        finally:
+            with self._lock:
+                waiters = self._job_async_waiters.get(job_id)
+                if waiters is not None:
+                    waiters.discard(entry)
+                    if not waiters:
+                        self._job_async_waiters.pop(job_id, None)
+
+    def create_cancel_event(self, job_id: str) -> Event:
+        with self._lock:
+            self._active_workers.add(job_id)
+            event = self._cancel_events.get(job_id)
+            if event is None:
+                event = Event()
+                self._cancel_events[job_id] = event
+            self._cancel_hooks.setdefault(job_id, [])
+            return event
+
+    def cancel_event(self, job_id: str | None) -> Event | None:
+        if not job_id:
+            return None
+        with self._lock:
+            return self._cancel_events.get(job_id)
+
+    def is_job_cancelled(self, job_id: str | None) -> bool:
+        if not job_id:
+            return False
+        with self._lock:
+            if job_id in self._cancelled_workers:
+                return True
+            event = self._cancel_events.get(job_id)
+            if event is not None and event.is_set():
+                return True
+            job = self.jobs.get(job_id)
+            return bool(job and job.get("status") == "cancelled")
+
+    def register_cancel_hook(
+        self,
+        job_id: str | None,
+        callback: Callable[[], None],
+    ) -> Callable[[], None]:
+        if not job_id:
+            return lambda: None
+        already_cancelled = False
+        with self._lock:
+            event = self._cancel_events.setdefault(job_id, Event())
+            job = self.jobs.get(job_id)
+            already_cancelled = event.is_set() or bool(job and job.get("status") == "cancelled")
+            if not already_cancelled:
+                self._cancel_hooks.setdefault(job_id, []).append(callback)
+        if already_cancelled:
+            try:
+                callback()
+            except Exception:
+                pass
+            return lambda: None
+        return lambda: self.unregister_cancel_hook(job_id, callback)
+
+    def unregister_cancel_hook(self, job_id: str | None, callback: Callable[[], None]) -> None:
+        if not job_id:
+            return
+        with self._lock:
+            hooks = self._cancel_hooks.get(job_id)
+            if hooks:
+                try:
+                    hooks.remove(callback)
+                except ValueError:
+                    pass
+
+    def trigger_job_cancel(self, job_id: str) -> None:
+        with self._lock:
+            if job_id in self._active_workers:
+                self._cancelled_workers.add(job_id)
+            event = self._cancel_events.setdefault(job_id, Event())
+            event.set()
+            hooks = list(self._cancel_hooks.get(job_id, ()))
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:
+                pass
+
+    def cancel_job(self, job_id: str, *, error: str = "job cancelled") -> tuple[bool, str]:
+        """Atomically signal cancellation and mark an active job cancelled under self._lock."""
+        hooks: list[Callable[[], None]] = []
+        with self._lock:
+            job = self.jobs.get(job_id)
+            in_flight = job_id in self._active_workers
+            if job is None and not in_flight:
+                return False, "missing"
+            if job is not None:
+                status = str(job.get("status") or "")
+                if status not in {"queued", "running"}:
+                    return False, status
+            event = self._cancel_events.setdefault(job_id, Event())
+            event.set()
+            if in_flight:
+                self._cancelled_workers.add(job_id)
+            if job is not None:
+                job["status"] = "cancelled"
+                job["error"] = error
+                job["updated_at"] = utc_now_iso()
+                self._notify_job_locked(job_id)
+            hooks = list(self._cancel_hooks.get(job_id, ()))
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:
+                pass
+        return True, "cancelled"
+
+    def clear_job_cancel(self, job_id: str) -> None:
+        with self._lock:
+            self._active_workers.discard(job_id)
+            self._cancelled_workers.discard(job_id)
+            self._cancel_hooks.pop(job_id, None)
+            # Keep the event only if still referenced by a tracked cancelled job.
+            event = self._cancel_events.get(job_id)
+            if event is not None and (not event.is_set() or job_id not in self.jobs):
+                self._cancel_events.pop(job_id, None)
+
     def _evict_old_jobs(self) -> None:
         # dict preserves insertion order; drop the oldest TERMINAL jobs past the
-        # cap. Running/queued jobs are protected so a flurry of mock requests
-        # cannot evict a long-running job that a WebSocket is still polling.
+        # cap. Running/queued jobs AND still-running cancelled workers keep their
+        # cancellation state until clear_job_cancel runs after worker termination.
         with self._lock:
             if len(self.jobs) <= MAX_TRACKED_JOBS:
                 return
@@ -71,6 +250,10 @@ class StorageManager:
                     return
                 if job.get("status") in terminal:
                     self.jobs.pop(job_id, None)
+                    self._job_versions.pop(job_id, None)
+                    if job_id not in self._active_workers:
+                        self._cancel_events.pop(job_id, None)
+                        self._cancel_hooks.pop(job_id, None)
 
     def ensure_dirs(self) -> None:
         self.audio_dir.mkdir(parents=True, exist_ok=True)
@@ -103,10 +286,12 @@ class StorageManager:
                 "metadata_files": [],
                 "error": None,
                 "metrics": {},
+                "ephemeral": bool(request_data.get("ephemeral", False)),
                 "created_at": timestamp,
                 "updated_at": timestamp,
             }
             self._evict_old_jobs()
+            self._notify_job_locked(job_id)
         return job_id
 
     def update_job(
@@ -124,7 +309,12 @@ class StorageManager:
             if not job:
                 return
             if status is not None:
+                # Never overwrite a cancelled job with a non-cancelled state.
+                if job.get("status") == "cancelled" and status != "cancelled":
+                    return
                 job["status"] = status
+                if status == "done":
+                    job["completed_at"] = time.time()
             if error is not None:
                 job["error"] = error
             if audio_files is not None:
@@ -135,6 +325,7 @@ class StorageManager:
                 current_metrics = job.get("metrics") if isinstance(job.get("metrics"), dict) else {}
                 job["metrics"] = {**current_metrics, **metrics}
             job["updated_at"] = utc_now_iso()
+            self._notify_job_locked(job_id)
 
     def relative_path(self, path: str | Path) -> str:
         path = Path(path).resolve()
@@ -405,9 +596,12 @@ class StorageManager:
             "metadata_path": self.relative_path(metadata_path),
             "absolute_metadata_path": self.absolute_path(metadata_path),
             "sample_rate": sample_rate,
+            "job_id": getattr(request, "job_id", None),
             "created_at": utc_now_iso(),
+            "completed_at": time.time() if status == "done" else None,
             "status": status,
             "error": error,
+            "ephemeral": bool(request_data.get("ephemeral", False)),
             "lora": request_data.get("lora", []),
             "lora_strains": lora_strains,
             "strain_stack": lora_strains,
@@ -638,27 +832,31 @@ class StorageManager:
         provider: str | None = None,
         model: str | None = None,
     ) -> GenerationResult:
-        metadata_path = self.reserve_paths(request=request, mode=mode, job_id=job_id)[0][1]
         request_data = request.model_dump(exclude={"job_id"})
         provider = provider or request_data.get("provider", "unknown")
         model = model or request_data.get("model", "unknown")
-        self.write_metadata(
-            metadata_path=metadata_path,
-            request=request,
-            mode=mode,
-            provider=provider,
-            model=model,
-            seed=request_data.get("seed"),
-            output_audio_path=None,
-            sample_rate=None,
-            status="error",
-            error=error,
-        )
+        ephemeral = bool(request_data.get("ephemeral", False))
+        metadata_files: list[str] = []
+        if not ephemeral:
+            metadata_path = self.reserve_paths(request=request, mode=mode, job_id=job_id)[0][1]
+            self.write_metadata(
+                metadata_path=metadata_path,
+                request=request,
+                mode=mode,
+                provider=provider,
+                model=model,
+                seed=request_data.get("seed"),
+                output_audio_path=None,
+                sample_rate=None,
+                status="error",
+                error=error,
+            )
+            metadata_files = [self.relative_path(metadata_path)]
         result = GenerationResult(
             job_id=job_id,
             status="error",
             audio_files=[],
-            metadata_files=[self.relative_path(metadata_path)],
+            metadata_files=metadata_files,
             seed=request_data.get("seed"),
             duration=request_data.get("duration"),
             sample_rate=None,
@@ -666,13 +864,24 @@ class StorageManager:
             provider=provider,
             model=model,
             mode=mode,
+            ephemeral=ephemeral,
         )
         self.record_result(result)
         return result
 
     def record_result(self, result: GenerationResult) -> None:
+        completed_at: float | None = None
+        meta_refs_to_stamp: list[str] = []
         with self._lock:
+            cancel_ev = self._cancel_events.get(result.job_id)
             job = self.jobs.get(result.job_id)
+            is_cancelled = (
+                result.job_id in self._cancelled_workers
+                or (cancel_ev is not None and cancel_ev.is_set())
+                or (job is not None and job.get("status") == "cancelled")
+            )
+            if is_cancelled and result.status != "cancelled":
+                return
             if not job:
                 timestamp = utc_now_iso()
                 job = {
@@ -686,11 +895,24 @@ class StorageManager:
                     "metadata_files": [],
                     "error": None,
                     "metrics": {},
+                    "ephemeral": bool(result.ephemeral),
                     "created_at": timestamp,
                     "updated_at": timestamp,
                 }
                 self.jobs[result.job_id] = job
                 self._evict_old_jobs()
+            if result.status == "done":
+                completed_at = time.time()
+                meta_refs_to_stamp = list(result.metadata_files or [])
+                if meta_refs_to_stamp:
+                    # Complete and synchronize sidecar stamping BEFORE exposing terminal
+                    # status="done" so cleanup/metadata-edit callers cannot race it.
+                    self._stamp_result_metadata(
+                        meta_refs_to_stamp,
+                        job_id=result.job_id,
+                        completed_at=completed_at,
+                    )
+                job["completed_at"] = completed_at
             job["status"] = result.status
             job["provider"] = result.provider
             job["model"] = result.model
@@ -698,7 +920,525 @@ class StorageManager:
             job["audio_files"] = result.audio_files
             job["metadata_files"] = result.metadata_files
             job["error"] = result.error
+            if result.ephemeral:
+                job["ephemeral"] = True
             job["updated_at"] = utc_now_iso()
+            self._notify_job_locked(result.job_id)
+        if result.status == "done":
+            try:
+                self.evict_outputs()
+            except Exception:
+                pass
+
+    def _stamp_result_metadata(
+        self,
+        meta_refs: list[str],
+        *,
+        job_id: str,
+        completed_at: float,
+    ) -> None:
+        """Persist authoritative job completion timestamp (and missing job_id) across all batch sidecars."""
+        try:
+            audio_root = self.audio_dir.resolve()
+            meta_root = self.metadata_dir.resolve()
+        except OSError:
+            return
+        for ref in meta_refs:
+            canonical = self._canonical_output_file(ref, audio_root=audio_root, meta_root=meta_root)
+            if canonical is None or canonical.parent != meta_root or canonical.suffix.lower() != ".json":
+                continue
+            meta = self._read_metadata_safe(canonical)
+            if meta is None or self._is_import_metadata(meta):
+                continue
+            meta["completed_at"] = completed_at
+            if not meta.get("job_id"):
+                meta["job_id"] = job_id
+            try:
+                self._write_json_atomic(canonical, meta)
+            except OSError:
+                continue
+
+    def _read_metadata_safe(self, meta_path: Path) -> dict[str, Any] | None:
+        """Read a regular non-symlink metadata JSON file conservatively."""
+        try:
+            if meta_path.is_symlink():
+                return None
+            st = os.lstat(meta_path)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    @staticmethod
+    def _has_audio_ownership_claim(meta: dict[str, Any]) -> bool:
+        return any(
+            isinstance(meta.get(key), str) and bool(meta.get(key).strip())
+            for key in ("output_audio_path", "absolute_output_audio_path")
+        )
+
+    def _metadata_owned_audio(
+        self,
+        meta: dict[str, Any],
+        *,
+        audio_root: Path,
+        meta_root: Path,
+    ) -> Path | None:
+        """Return the exact audio file recorded as owned by metadata, or None if absent/ambiguous."""
+        candidates: list[Path] = []
+        for key in ("output_audio_path", "absolute_output_audio_path"):
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                canonical = self._canonical_output_file(val, audio_root=audio_root, meta_root=meta_root)
+                if canonical is None or canonical.parent != audio_root:
+                    return None
+                candidates.append(canonical)
+        if not candidates:
+            return None
+        first = candidates[0]
+        if any(item != first for item in candidates[1:]):
+            return None
+        return first
+
+    def _metadata_completed_timestamp(self, meta: dict[str, Any], meta_path: Path) -> float | None:
+        raw_ts = meta.get("completed_at")
+        if isinstance(raw_ts, (int, float)):
+            return float(raw_ts)
+        created = meta.get("created_at")
+        if isinstance(created, str) and created:
+            try:
+                return datetime.fromisoformat(created).timestamp()
+            except ValueError:
+                pass
+        try:
+            return float(os.lstat(meta_path).st_mtime)
+        except OSError:
+            return None
+
+    def cleanup_job_artifacts(self, job_id: str) -> int:
+        """Delete explicitly disposable ephemeral audio and metadata artifacts owned by a terminal job."""
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                return 0
+            if job.get("status") in {"queued", "running"}:
+                raise RuntimeError("cannot clean up artifacts for an active job")
+            mode = str(job.get("mode") or "").lower()
+            if mode in {"import", "audio-import", "audio-metadata"} or job.get("ephemeral") is not True:
+                return 0
+            audio_refs = list(job.get("audio_files") or [])
+            meta_refs = list(job.get("metadata_files") or [])
+
+        output_root = self.settings.output_root.resolve()
+        audio_root = self.audio_dir.resolve()
+        meta_root = self.metadata_dir.resolve()
+        if not (self.is_within(audio_root, output_root) and self.is_within(meta_root, output_root)):
+            return 0
+
+        # Authoritative ownership rule:
+        # 1. A metadata sidecar is disposable ONLY if it is regular, non-symlink JSON with
+        #    ephemeral=True, non-import, matching job_id (if recorded), AND if it names an
+        #    output_audio_path, this metadata file MUST be that audio file's canonical sidecar
+        #    (no conflicting cross-stem ownership claims!).
+        # 2. An audio file is disposable ONLY if its own canonical sidecar exists, passes
+        #    all checks above, and explicitly names that exact audio file via output_audio_path.
+        verified_meta: list[Path] = []
+        owned_audio_from_meta: set[Path] = set()
+        for ref in meta_refs:
+            canonical = self._canonical_output_file(ref, audio_root=audio_root, meta_root=meta_root)
+            if canonical is None or canonical.parent != meta_root or canonical.suffix.lower() != ".json":
+                continue
+            meta = self._read_metadata_safe(canonical)
+            if meta is None or self._is_import_metadata(meta) or meta.get("ephemeral") is not True:
+                continue
+            meta_job_id = meta.get("job_id")
+            if meta_job_id is not None and str(meta_job_id) != job_id:
+                continue
+            owned_audio = self._metadata_owned_audio(meta, audio_root=audio_root, meta_root=meta_root)
+            if self._has_audio_ownership_claim(meta) and owned_audio is None:
+                # Ambiguous or out-of-root ownership claim (e.g. conflicting relative/absolute paths): reject.
+                continue
+            if owned_audio is not None:
+                expected_sidecar = meta_root / f"{owned_audio.stem}.json"
+                if canonical != expected_sidecar:
+                    # Conflicting metadata claiming another audio file's ownership: reject both.
+                    continue
+                owned_audio_from_meta.add(owned_audio)
+            verified_meta.append(canonical)
+
+        verified_audio: list[Path] = []
+        for ref in audio_refs:
+            canonical = self._canonical_output_file(ref, audio_root=audio_root, meta_root=meta_root)
+            if canonical is None or canonical.parent != audio_root:
+                continue
+            if canonical in owned_audio_from_meta:
+                verified_audio.append(canonical)
+                continue
+            # Require authoritative canonical sidecar on disk — never delete unbacked audio files.
+            sidecar = meta_root / f"{canonical.stem}.json"
+            meta = self._read_metadata_safe(sidecar)
+            if meta is None or self._is_import_metadata(meta) or meta.get("ephemeral") is not True:
+                continue
+            meta_job_id = meta.get("job_id")
+            if meta_job_id is not None and str(meta_job_id) != job_id:
+                continue
+            owned_audio = self._metadata_owned_audio(meta, audio_root=audio_root, meta_root=meta_root)
+            if owned_audio != canonical:
+                continue
+            verified_audio.append(canonical)
+
+        deleted = 0
+        deleted_set: set[Path] = set()
+        for target in verified_audio + verified_meta:
+            if target in deleted_set:
+                continue
+            try:
+                if target.is_symlink():
+                    continue
+                st = os.lstat(target)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                target.unlink(missing_ok=True)
+                deleted_set.add(target)
+                deleted += 1
+            except OSError:
+                continue
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is not None and deleted > 0:
+                job["audio_files"] = []
+                job["metadata_files"] = []
+                job["updated_at"] = utc_now_iso()
+                self._notify_job_locked(job_id)
+        return deleted
+
+    def _canonical_output_file(
+        self,
+        ref: str | Path,
+        *,
+        audio_root: Path,
+        meta_root: Path,
+    ) -> Path | None:
+        """Normalize a non-symlink output file path under audio_dir or metadata_dir."""
+        candidate = Path(ref).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.settings.project_root / candidate
+        try:
+            if candidate.is_symlink():
+                return None
+            parent_resolved = candidate.parent.resolve()
+        except OSError:
+            return None
+        if parent_resolved not in {audio_root, meta_root}:
+            return None
+        canonical = parent_resolved / candidate.name
+        try:
+            if canonical.is_symlink():
+                return None
+        except OSError:
+            return None
+        return canonical
+
+    @staticmethod
+    def _job_completed_timestamp(job: dict[str, Any]) -> float | None:
+        raw_ts = job.get("completed_at")
+        if isinstance(raw_ts, (int, float)):
+            return float(raw_ts)
+        updated = job.get("updated_at")
+        if isinstance(updated, str) and updated:
+            try:
+                return datetime.fromisoformat(updated).timestamp()
+            except ValueError:
+                return None
+        return None
+
+    def _protected_output_paths(
+        self,
+        *,
+        now: float | None = None,
+        recent_grace_seconds: float = DEFAULT_COMPLETED_GRACE_SECONDS,
+    ) -> set[Path]:
+        protected: set[Path] = set()
+        now_ts = time.time() if now is None else float(now)
+        audio_root = self.audio_dir.resolve()
+        meta_root = self.metadata_dir.resolve()
+        with self._lock:
+            active_jobs = [
+                dict(job)
+                for job in self.jobs.values()
+                if job.get("status") in {"queued", "running"}
+            ]
+            recent_done_jobs: list[dict[str, Any]] = []
+            if recent_grace_seconds > 0:
+                for job in self.jobs.values():
+                    if job.get("status") != "done":
+                        continue
+                    completed_at = self._job_completed_timestamp(job)
+                    if completed_at is None or (now_ts - completed_at) < recent_grace_seconds:
+                        recent_done_jobs.append(dict(job))
+
+        def _add_with_pairs(canonical: Path) -> None:
+            protected.add(canonical)
+            if canonical.parent == audio_root:
+                protected.add(meta_root / f"{canonical.stem}.json")
+            elif canonical.parent == meta_root:
+                for ext in (".wav", ".flac", ".mp3", ".ogg"):
+                    protected.add(audio_root / f"{canonical.stem}{ext}")
+
+        for job in active_jobs:
+            short = str(job.get("job_id", "")).split("-")[0]
+            if short:
+                for directory, dir_root in ((self.audio_dir, audio_root), (self.metadata_dir, meta_root)):
+                    if directory.is_dir() and not directory.is_symlink():
+                        for candidate in directory.glob(f"*{short}*"):
+                            if candidate.is_symlink():
+                                continue
+                            _add_with_pairs(dir_root / candidate.name)
+            for ref in list(job.get("audio_files") or []) + list(job.get("metadata_files") or []):
+                canonical = self._canonical_output_file(ref, audio_root=audio_root, meta_root=meta_root)
+                if canonical is not None:
+                    _add_with_pairs(canonical)
+
+        for job in recent_done_jobs:
+            for ref in list(job.get("audio_files") or []) + list(job.get("metadata_files") or []):
+                canonical = self._canonical_output_file(ref, audio_root=audio_root, meta_root=meta_root)
+                if canonical is not None:
+                    _add_with_pairs(canonical)
+        return protected
+
+    def _job_ephemeral_classification(
+        self,
+        *,
+        audio_root: Path,
+        meta_root: Path,
+    ) -> tuple[set[Path], set[Path]]:
+        ephemeral_paths: set[Path] = set()
+        durable_paths: set[Path] = set()
+        with self._lock:
+            snapshot = [dict(job) for job in self.jobs.values()]
+        for job in snapshot:
+            mode = str(job.get("mode") or "").lower()
+            is_import = mode in {"import", "audio-import"}
+            is_ephemeral = (job.get("ephemeral") is True) and not is_import
+            for ref in list(job.get("audio_files") or []) + list(job.get("metadata_files") or []):
+                canonical = self._canonical_output_file(ref, audio_root=audio_root, meta_root=meta_root)
+                if canonical is None:
+                    continue
+                if is_ephemeral:
+                    ephemeral_paths.add(canonical)
+                else:
+                    durable_paths.add(canonical)
+        return ephemeral_paths, durable_paths
+
+    @staticmethod
+    def _is_import_metadata(meta: dict[str, Any]) -> bool:
+        if meta.get("imported") is True:
+            return True
+        if str(meta.get("mode") or "").lower() in {"import", "audio-import"}:
+            return True
+        if str(meta.get("source_type") or "").lower() == "import":
+            return True
+        source = meta.get("source")
+        if isinstance(source, dict) and str(source.get("type") or "").lower() == "import":
+            return True
+        return False
+
+    def _is_disposable_ephemeral_file(
+        self,
+        canonical: Path,
+        *,
+        audio_root: Path,
+        meta_root: Path,
+        ephemeral_paths: set[Path],
+        durable_paths: set[Path],
+        now: float,
+        grace: float,
+    ) -> tuple[bool, Path | None]:
+        """Return (is_disposable, exact_paired_path) ONLY for explicitly owned ephemeral artifacts.
+
+        Never guesses extensions across basenames; an audio file is only eligible if
+        its canonical sidecar metadata on disk explicitly names that exact file via
+        `output_audio_path`. Standalone ephemeral metadata without an audio ownership
+        claim remains disposable once past grace.
+        """
+        try:
+            if canonical.is_symlink():
+                return False, None
+            st = os.lstat(canonical)
+            if not stat.S_ISREG(st.st_mode):
+                return False, None
+        except OSError:
+            return False, None
+
+        if canonical in durable_paths:
+            return False, None
+
+        if canonical.parent == meta_root:
+            if canonical.suffix.lower() != ".json":
+                return False, None
+            meta = self._read_metadata_safe(canonical)
+            if meta is None or self._is_import_metadata(meta) or meta.get("ephemeral") is not True:
+                return False, None
+            if grace > 0:
+                completed_ts = self._metadata_completed_timestamp(meta, canonical)
+                if completed_ts is not None and (now - completed_ts) < grace:
+                    return False, None
+            owned_audio = self._metadata_owned_audio(meta, audio_root=audio_root, meta_root=meta_root)
+            if self._has_audio_ownership_claim(meta) and owned_audio is None:
+                return False, None
+            if owned_audio is not None:
+                if canonical != meta_root / f"{owned_audio.stem}.json":
+                    return False, None
+                if owned_audio in durable_paths:
+                    return False, None
+            return True, owned_audio
+
+        if canonical.parent == audio_root:
+            # Every audio deletion requires its own authoritative, current canonical sidecar
+            # on disk; never rely on stale in-memory job paths when no sidecar exists.
+            meta_path = meta_root / f"{canonical.stem}.json"
+            meta = self._read_metadata_safe(meta_path)
+            if meta is None or self._is_import_metadata(meta) or meta.get("ephemeral") is not True:
+                return False, None
+            owned_audio = self._metadata_owned_audio(meta, audio_root=audio_root, meta_root=meta_root)
+            if owned_audio != canonical:
+                return False, None
+            if grace > 0:
+                completed_ts = self._metadata_completed_timestamp(meta, meta_path)
+                if completed_ts is not None and (now - completed_ts) < grace:
+                    return False, None
+            return True, meta_path
+
+        return False, None
+
+    def evict_outputs(
+        self,
+        *,
+        max_bytes: int | None = None,
+        ttl_seconds: float | None = None,
+        recent_grace_seconds: float | None = None,
+    ) -> int:
+        """Evict expired or over-quota explicitly ephemeral artifacts in output_root/{audio,metadata}.
+
+        Durable renders, imports, symlinks, unrelated same-stem audio files, active jobs,
+        and newly completed unconsumed results within the persisted grace window are never deleted.
+        """
+        cap = self.settings.max_output_bytes if max_bytes is None else max_bytes
+        ttl = self.settings.retention_ttl_seconds if ttl_seconds is None else ttl_seconds
+        if cap <= 0 and ttl <= 0:
+            return 0
+        if recent_grace_seconds is None:
+            grace = (
+                min(DEFAULT_COMPLETED_GRACE_SECONDS, ttl)
+                if ttl > 0
+                else DEFAULT_COMPLETED_GRACE_SECONDS
+            )
+        else:
+            grace = max(0.0, float(recent_grace_seconds))
+
+        now = time.time()
+        output_root = self.settings.output_root.resolve()
+        audio_root = self.audio_dir.resolve()
+        meta_root = self.metadata_dir.resolve()
+        if not (self.is_within(audio_root, output_root) and self.is_within(meta_root, output_root)):
+            return 0
+
+        protected = self._protected_output_paths(now=now, recent_grace_seconds=grace)
+        ephemeral_paths, durable_paths = self._job_ephemeral_classification(
+            audio_root=audio_root,
+            meta_root=meta_root,
+        )
+        entries: list[tuple[float, int, Path, Path | None]] = []
+        total_bytes = 0
+        for directory, dir_root in ((self.audio_dir, audio_root), (self.metadata_dir, meta_root)):
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            for path in directory.iterdir():
+                if path.name.startswith(".") or path.is_symlink():
+                    continue
+                canonical = dir_root / path.name
+                try:
+                    st = os.lstat(canonical)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                total_bytes += st.st_size
+                ok, paired = self._is_disposable_ephemeral_file(
+                    canonical,
+                    audio_root=audio_root,
+                    meta_root=meta_root,
+                    ephemeral_paths=ephemeral_paths,
+                    durable_paths=durable_paths,
+                    now=now,
+                    grace=grace,
+                )
+                if ok:
+                    entries.append((st.st_mtime, st.st_size, canonical, paired))
+
+        entries.sort(key=lambda item: item[0])
+        removed: set[Path] = set()
+
+        def _remove_with_pair(target: Path, paired: Path | None) -> int:
+            nonlocal total_bytes
+            # Never guess extensions: only target and its exact recorded partner.
+            candidates = [target]
+            if paired is not None and paired != target:
+                candidates.append(paired)
+            approved: list[tuple[Path, int]] = []
+            for item in candidates:
+                if item in removed or item in protected or item in durable_paths:
+                    continue
+                if item.parent not in {audio_root, meta_root}:
+                    continue
+                try:
+                    if item.is_symlink():
+                        continue
+                    st = os.lstat(item)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                item_ok, _ = self._is_disposable_ephemeral_file(
+                    item,
+                    audio_root=audio_root,
+                    meta_root=meta_root,
+                    ephemeral_paths=ephemeral_paths,
+                    durable_paths=durable_paths,
+                    now=now,
+                    grace=grace,
+                )
+                if not item_ok:
+                    continue
+                approved.append((item, st.st_size))
+
+            count = 0
+            for item, size in approved:
+                try:
+                    if item.is_symlink():
+                        continue
+                    item.unlink(missing_ok=True)
+                    removed.add(item)
+                    total_bytes = max(0, total_bytes - size)
+                    count += 1
+                except OSError:
+                    continue
+            return count
+
+        deleted = 0
+        if ttl > 0:
+            cutoff = now - ttl
+            for mtime, _size, path, paired in entries:
+                if mtime < cutoff and path not in protected and path not in removed:
+                    deleted += _remove_with_pair(path, paired)
+        if cap > 0 and total_bytes > cap:
+            for _mtime, _size, path, paired in entries:
+                if total_bytes <= cap:
+                    break
+                if path not in protected and path not in removed:
+                    deleted += _remove_with_pair(path, paired)
+        return deleted
 
     def get_job(self, job_id: str) -> JobStatus | None:
         with self._lock:

@@ -57,15 +57,11 @@ The app:
 
 ## App Sections
 
-- Welcome
-- Provider setup
-- Engine status
-- Recorder
-- Summoner
-- Listening
-- Library (search, paged loading, favourite, delete)
-- Settings
-- Security
+- Dashboard (`ContentView`: layer transport, waveforms, loop/fade/inpaint editing, FX palette, command & sound prompt, agent log, and command palette)
+- Library (search, paged loading, favourite, reveal, drag-to-DAW, delete)
+- Provider setup (Keychain API keys)
+- Settings (audio devices, sample rate, block size, bit depth, format, Stable Audio local controls, and update checker)
+- Privacy & security
 
 ## Provider Setup
 

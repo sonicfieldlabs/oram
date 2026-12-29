@@ -86,16 +86,48 @@ OramDaemonClient::GenerateResult OramDaemonClient::pluginGenerate (
     if (job.isNotEmpty() && stringFromObject (response, "status") == "ok")
     {
         const auto deadline = juce::Time::getMillisecondCounterHiRes() + 1860000.0;
+        constexpr int maxPollFailures = 5;
+        int consecutiveFailures = 0;
+        const auto sleepInterruptible = [&detached] (int totalMs)
+        {
+            int remaining = totalMs;
+            while (remaining > 0 && ! detached())
+            {
+                const int step = juce::jmin (remaining, 50);
+                juce::Thread::sleep (step);
+                remaining -= step;
+            }
+        };
+
         while (! (bool) objectProperty (response, "terminal"))
         {
             if (detached()) return {}; // Daemon still saves to the library.
             if (juce::Time::getMillisecondCounterHiRes() > deadline)
                 return { false, "timeout", {}, {}, "Timed out waiting. Check the ORAM library." };
-            response = request ("/jobs/" + job);
-            if (stringFromObject (response, "job_id") != job)
+
+            int statusCode = 0;
+            auto poll = request ("/jobs/" + job, {}, &statusCode);
+            if (statusCode == 401)
+                loadMetadata();
+
+            if (statusCode == 404)
                 return { false, "offline", {}, {}, "Lost job connection. Check the ORAM library." };
+
+            if (stringFromObject (poll, "job_id") != job)
+            {
+                ++consecutiveFailures;
+                if (consecutiveFailures >= maxPollFailures)
+                    return { false, "offline", {}, {}, "Lost job connection. Check the ORAM library." };
+                const int baseMs = send ? 10 : 250;
+                const int backoffMs = juce::jmin (send ? 80 : 2000, baseMs * (1 << (consecutiveFailures - 1)));
+                sleepInterruptible (backoffMs);
+                continue;
+            }
+
+            consecutiveFailures = 0;
+            response = poll;
             if (! (bool) objectProperty (response, "terminal"))
-                juce::Thread::sleep (250);
+                sleepInterruptible (send ? 10 : 250);
         }
     }
     GenerateResult result;
@@ -137,9 +169,15 @@ juce::URL OramDaemonClient::endpoint (const juce::String& path) const
     return juce::URL ("http://" + host + ":" + juce::String (port) + path);
 }
 
-juce::var OramDaemonClient::request (const juce::String& path, const juce::var& body) const
+juce::var OramDaemonClient::request (const juce::String& path, const juce::var& body, int* outStatusCode) const
 {
-    if (send) return send (path, body);
+    if (send)
+    {
+        auto result = send (path, body);
+        if (outStatusCode != nullptr)
+            *outStatusCode = intFromObject (result, "_http_status");
+        return result;
+    }
     auto statusCode = 0;
     auto url = endpoint (path);
     auto headers = authHeaders();
@@ -153,6 +191,9 @@ juce::var OramDaemonClient::request (const juce::String& path, const juce::var& 
             .withConnectionTimeoutMs (4000)
             .withExtraHeaders (headers)
             .withStatusCode (&statusCode));
+
+    if (outStatusCode != nullptr)
+        *outStatusCode = statusCode;
 
     if (stream == nullptr || statusCode < 200 || statusCode >= 500)
         return {};

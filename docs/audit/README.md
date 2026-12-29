@@ -4,6 +4,8 @@
 
 The [25 December audio and generation audit](AUDIO_GENERATION.md) covers subsequent fixes, local measurements and remaining qualification work.
 
+The [28 December optimization audit (Phases A–F)](OPTIMIZATION_AUDIT.md) records the subsequent real-time audio, startup, security, listening, generation, resident MLX GPU, and client optimization pass.
+
 The findings below describe the original revision. See [Phase 8 qualification](PHASE8.md), [Phase 7 interaction](PHASE7.md), [Phase 6 sound](PHASE6.md), [Phase 5 performance and continuity](PHASE5.md), [Phase 4 generation and clients](PHASE4.md), [Phase 3 edits and archive recovery](PHASE3.md), [Phase 2 transport](PHASE2.md) and [Phase 1 safeguards](PHASE1.md) for the current status.
 
 **Recommendation — hold the next release for take integrity, local routing, transport and export fixes.** The fastest route to a better instrument is to make Record, Stop, Undo, Save and Local predictable across every surface. The existing mixer has useful steady-state headroom on this Mac. A wholesale rewrite would leave the most serious failures intact.

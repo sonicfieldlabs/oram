@@ -1524,6 +1524,44 @@ def test_nested_action_outcomes_two_recordings_without_overdub_and_same_take_ove
     assert enc_real["layers"][enc_real["layer_order"][1]]["operation"] == "overdub"
 
 
+def test_auditum_provenance_preserved_past_2000_routed_commands():
+    """Routing >2,000 selections must never truncate earlier record/overdub provenance."""
+    from oram.audio.engine import MockAudioEngine
+    from oram.command.router import ActionRouter
+    from oram.command.schemas import SelectLayerAction
+
+    session, manager, secret_prompt = _build_rich_session()
+    engine = MockAudioEngine(session=session, layer_manager=manager, sample_rate=session.sample_rate)
+    router = ActionRouter(session=session, layer_manager=manager, engine=engine)
+    try:
+        for i in range(2010):
+            res = router.route(SelectLayerAction(target=(i % 4) + 1), raw_text=f"select {(i % 4) + 1}")
+            assert res.status == "ok"
+
+        assert len(session.commands) == 4 + 2010
+
+        exported = session_to_auditum(session, created_at=T3)
+        _assert_valid_collection(exported["collection"])
+        enc_by_slot = {enc["slot"]: enc for enc in exported["encounters"]}
+
+        # Overdub provenance on slot 1 must remain 'overdub' (never degraded to 'dsp_transform')
+        s1 = enc_by_slot[1]
+        s1_deriv = s1["layers"][s1["layer_order"][1]]
+        assert s1_deriv["operation"] == "overdub"
+        assert s1_deriv["reversibility"] == "irreversible"
+
+        # All original 4 moves + all 2010 routed selections are preserved chronologically
+        moves = exported["collection"]["moves"]
+        assert len(moves) == 4 + 2010
+        assert [m["role"] for m in moves[:4]] == ["sounding", "sounding", "listening", "sounding"]
+        s2 = enc_by_slot[2]
+        assert moves[3]["genesis_id"] == s2["genesis_id"]
+        assert f"prompt_sha256={prompt_sha256(secret_prompt)[:12]}" in moves[3]["summary"]
+    finally:
+        for worker in router._dsp_workers:
+            worker.shutdown(wait=False, cancel_futures=True)
+
+
 def _build_upstream_germ_decoded_bundle(
     *,
     wav_sha: str,

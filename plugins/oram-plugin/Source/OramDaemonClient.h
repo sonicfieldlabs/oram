@@ -31,7 +31,7 @@ public:
 private:
     juce::URL endpoint (const juce::String& path) const;
     Transport send;
-    juce::var request (const juce::String& path, const juce::var& body = {}) const;
+    juce::var request (const juce::String& path, const juce::var& body = {}, int* outStatusCode = nullptr) const;
     juce::String authHeaders() const;
 
     juce::String host = "127.0.0.1";

@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 
 from oram.command.schemas import (
+    VALID_EFFECTS,
     AnalyzeMixAction,
     ApplyEffectAction,
     ClearLayerAction,
@@ -73,6 +74,7 @@ def normalize(text: str) -> str:
     text = text.lower().strip()
     text = re.sub(r"[^\w\s.-]", "", text)
     text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\.+$", "", text).strip()
     return text
 
 
@@ -131,19 +133,24 @@ def extract_entities(text: str) -> ExtractedEntities:
             entities.bars = int(WORD_NUMBERS[val])
 
     # extract semitones
-    semi_match = re.search(r"(\w+)\s+semitones?", text)
+    semi_match = re.search(r"([+-]?\d+(?:\.\d+)?|[a-z]+)\s+(?:semitones?|st)\b", text)
     if semi_match:
-        val = semi_match.group(1)
-        if val.isdigit():
-            entities.semitones = float(val)
-        elif val in WORD_NUMBERS:
-            entities.semitones = float(WORD_NUMBERS[val])
+        val = _number_from_token(semi_match.group(1))
+        if val is not None:
+            entities.semitones = val
+    elif re.search(r"\bpitch\b", text):
+        pitch_num = re.search(
+            r"\bpitch\b(?:\s+(?:it|this|to|on|by|layer\s+\w+|up|down|shift))*\s+([+-]?\d+(?:\.\d+)?)\b",
+            text,
+        )
+        if pitch_num:
+            entities.semitones = float(pitch_num.group(1))
 
     # detect "up" / "down" for pitch direction
     if entities.semitones is not None:
         if "down" in text:
             entities.semitones = -abs(entities.semitones)
-        else:
+        elif "up" in text:
             entities.semitones = abs(entities.semitones)
     elif "down" in text and entities.semitones is None:
         # "pitch it down" without explicit semitones
@@ -176,6 +183,30 @@ def _number_from_token(token: str) -> float | None:
 # each returns an action or None
 
 
+_REMOVE_EFFECT_ALIASES: dict[str, str] = {
+    "echo": "delay",
+    "low pass": "lowpass",
+    "high pass": "highpass",
+    "band pass": "bandpass",
+    "bit crush": "bitcrush",
+    "distort": "distortion",
+    "saturation": "distortion",
+    "saturate": "distortion",
+    "overdrive": "distortion",
+    "fuzz": "distortion",
+    "fade in": "fade_in",
+    "fade out": "fade_out",
+    "trim start": "trim_start",
+    "trim end": "trim_end",
+    "spatial near": "spatial_near",
+    "spatial far": "spatial_far",
+    "spatial wide": "spatial_wide",
+    "stretch breathe": "stretch_breathe",
+    "granulate": "granular",
+    "normalise": "normalize",
+}
+
+
 def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match transport commands."""
     text = text.rstrip(".")
@@ -200,8 +231,12 @@ def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | Non
             bars=entities.bars,
         )
 
-    if re.match(r"overdub", text):
-        return OverdubAction(target=_target(entities), duration=entities.duration_seconds)
+    if re.match(r"overdub\b", text):
+        return OverdubAction(
+            target=_target(entities),
+            duration=entities.duration_seconds,
+            bars=entities.bars,
+        )
 
     if re.match(r"loop\s+this", text):
         return SetModeAction(mode="loop")
@@ -253,8 +288,22 @@ def _match_transport(text: str, entities: ExtractedEntities) -> OramAction | Non
     if name_match:
         return NameSessionAction(name=name_match.group(1).strip()[:64])
 
-    if re.match(r"(undo\s+(the\s+)?(last\s+)?effect|remove\s+(the\s+)?last\s+effect)$", text):
-        return RemoveEffectAction(target="selected", effect="last")
+    if re.match(
+        r"^(?:undo\s+(?:the\s+)?(?:last\s+)?effect|remove\s+(?:the\s+)?(?:last\s+)?effect)"
+        r"(?:\s+(?:on|from)?\s*layer\s+\w+)?$",
+        text,
+    ):
+        return RemoveEffectAction(target=_target(entities), effect="last")
+
+    rem_fx = re.match(
+        r"^(?:remove|undo)\s+(?:the\s+)?(?:layer\s+\w+\s+)?(.+?)(?:\s+(?:on|from)?\s*layer\s+\w+)?$",
+        text,
+    )
+    if rem_fx:
+        raw_fx = rem_fx.group(1).strip()
+        canonical = _REMOVE_EFFECT_ALIASES.get(raw_fx, raw_fx.replace(" ", "_"))
+        if canonical in VALID_EFFECTS:
+            return RemoveEffectAction(target=_target(entities), effect=canonical)
 
     if re.match(r"undo(\s+(that|last|it))?$", text):
         return UndoAction()
@@ -279,7 +328,7 @@ def _match_mix(text: str, entities: ExtractedEntities) -> OramAction | None:
         if value is None:
             return None
         # Spoken "50" is treated as 50%; web sliders send 0.0-2.0 directly.
-        volume = value / 100.0 if value > 2.0 else value
+        volume = max(0.0, min(2.0, value / 100.0 if value > 2.0 else value))
         return SetVolumeAction(target=target, volume=volume)
 
     pan_match = re.search(
@@ -324,17 +373,71 @@ def _fx_command(text: str, *nouns: str) -> re.Match | None:
     """match an anchored 1-click fx phrase for the given effect nouns."""
     noun = "|".join(nouns)
     pattern = (
-        rf"^{_FX_PREFIX}(?:a\s+|some\s+|)(?:{noun}){_FX_SUFFIX}"
+        rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)(?:{noun}){_FX_SUFFIX}"
         rf"(?:\s+(?:at\s+)?{_NUM}\s*(?:ms|hz|hertz|bits?|db)?)?$"
     )
     return re.match(pattern, text)
+
+
+_DISTORT_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)(warm\s+|soft\s+|fuzzy?\s+|)"
+    rf"(?:distortion|distort|saturation|saturate|overdrive|fuzz){_FX_SUFFIX}"
+    rf"(?:\s+drive\s+{_NUM})?$"
+)
+_BITCRUSH_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)(?:bit\s*crush(?:er|ed)?|crush){_FX_SUFFIX}"
+    rf"(?:\s+(?:to\s+)?(\d+)\s*bits?)?$"
+)
+
+
+_PITCH_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)?pitch"
+    rf"(?:\s+(?:it|this|on|to|by|layer\s+\w+|up|down|shift))*"
+    rf"(?:\s+[+-]?\d+(?:\.\d+)?(?:\s*(?:semitones?|st))?)?"
+    rf"{_FX_SUFFIX}$"
+)
+_SPEED_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:(?:half|double)\s+speed|speed(?:\s+layer\s+\w+)?(?:\s+ratio)?\s+{_NUM}){_FX_SUFFIX}$"
+)
+_FILTER_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)?"
+    rf"(?:filter(?:\s+layer\s+\w+)?\s+)?"
+    rf"(?:low[\s-]*pass|high[\s-]*pass|band[\s-]*pass)(?:\s+filter)?"
+    rf"{_FX_SUFFIX}"
+    rf"(?:\s+(?:at\s+)?{_NUM}(?:\s*(?:hz|hertz))?)?"
+    rf"(?:\s+q\s+{_NUM})?"
+    rf"{_FX_SUFFIX}$"
+)
+_REVERSE_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|)?(?:reverse|reversed){_FX_SUFFIX}$"
+)
+
+
+def _is_explicit_fx(text: str) -> bool:
+    """True if text is an anchored imperative FX command (e.g. 'add reverb', 'add pitch +2 semitones')."""
+    return bool(
+        _fx_command(
+            text,
+            r"ping[\s-]*pong\s+delay", "delay", "echo", "chorus", "flanger?", "phaser?",
+            "stutter", "glitch", "reverb",
+            r"fade[\s-]+in", r"fade[\s-]+out", r"trim\s+(?:the\s+)?(?:start|beginning|end)",
+            r"spatial\s+(?:near|far|wide)", r"stereo\s+wide", r"stretch\s+breathe",
+            "granular", "normalize", "normalise",
+        )
+        or _DISTORT_FX_RE.match(text)
+        or _BITCRUSH_FX_RE.match(text)
+        or _PITCH_FX_RE.match(text)
+        or _SPEED_FX_RE.match(text)
+        or _FILTER_FX_RE.match(text)
+        or _REVERSE_FX_RE.match(text)
+    )
 
 
 def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match transform / DSP commands."""
     target = _target(entities)
 
-    if re.search(r"\breverse\b", text):
+    if _REVERSE_FX_RE.match(text) or re.match(r"^(?:play\s+it\s+)?backwards?(?:\s+layer\s+\w+)?$", text):
         return ApplyEffectAction(target=target, effect="reverse")
 
     if re.search(r"\bslower\b", text):
@@ -371,6 +474,7 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
 
     if re.search(r"\bpitch\b", text):
         semitones = entities.semitones if entities.semitones is not None else -2.0
+        semitones = max(-12.0, min(12.0, semitones))
         return ApplyEffectAction(
             target=target, effect="pitch",
             parameters=EffectParameters(semitones=semitones),
@@ -378,12 +482,13 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
 
     # --- filters with explicit frequency / resonance ---
     filter_match = re.search(
-        rf"\b(?:filter(?:\s+layer\s+\w+)?\s+)?(low\s*pass|high\s*pass|band\s*pass)\b"
+        rf"\b(?:filter(?:\s+layer\s+\w+)?\s+)?(low[\s-]*pass|high[\s-]*pass|band[\s-]*pass)(?:\s+filter)?\b"
+        rf"(?:\s+(?:on|to)\s+layer\s+\w+)?"
         rf"(?:\s+(?:at\s+)?{_NUM}(?:\s*(?:hz|hertz))?)?(?:\s+q\s+{_NUM})?",
         text,
     )
     if filter_match:
-        kind = filter_match.group(1).replace(" ", "")
+        kind = re.sub(r"[\s-]+", "", filter_match.group(1))
         cutoff = float(filter_match.group(2)) if filter_match.group(2) else None
         q = float(filter_match.group(3)) if filter_match.group(3) else None
         if cutoff is not None:
@@ -416,28 +521,19 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
     if _fx_command(text, "phaser?", "phase\\s+it"):
         return ApplyEffectAction(target=target, effect="phaser")
 
-    distort_match = re.match(
-        rf"^{_FX_PREFIX}(?:a\s+|some\s+|)(warm\s+|soft\s+|fuzzy?\s+|)"
-        rf"(?:distortion|distort|saturation|saturate|overdrive|fuzz){_FX_SUFFIX}"
-        rf"(?:\s+drive\s+{_NUM})?$",
-        text,
-    )
+    distort_match = _DISTORT_FX_RE.match(text)
     if distort_match:
         flavor = (distort_match.group(1) or "").strip()
         character = {"warm": "warm", "soft": "soft", "fuzz": "fuzz", "fuzzy": "fuzz"}.get(flavor)
         if character is None and ("fuzz" in text):
             character = "fuzz"
-        drive = float(distort_match.group(2)) if distort_match.group(2) else None
+        drive = max(1.0, min(20.0, float(distort_match.group(2)))) if distort_match.group(2) else None
         return ApplyEffectAction(
             target=target, effect="distortion",
             parameters=EffectParameters(character=character, drive=drive),
         )
 
-    bitcrush_match = re.match(
-        rf"^{_FX_PREFIX}(?:a\s+|some\s+|)(?:bit\s*crush(?:er|ed)?|crush){_FX_SUFFIX}"
-        rf"(?:\s+(?:to\s+)?(\d+)\s*bits?)?$",
-        text,
-    )
+    bitcrush_match = _BITCRUSH_FX_RE.match(text)
     if bitcrush_match:
         bits = int(bitcrush_match.group(1)) if bitcrush_match.group(1) else None
         if bits is not None:
@@ -450,19 +546,25 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
     if _fx_command(text, "stutter", "glitch"):
         return ApplyEffectAction(target=target, effect="stutter")
 
-    if re.match(r"^normali[sz]e(\s+(it|this|the\s+mix|layer\s+\w+))?$", text):
+    if _fx_command(text, "normali[sz]e") or re.match(r"^normali[sz]e(\s+(it|this|the\s+mix|layer\s+\w+))?$", text):
         return ApplyEffectAction(target=target, effect="normalize")
 
-    if re.match(r"^(?:bring\s+it\s+|make\s+it\s+|)(closer|nearby|intimate|near)(\s+(it|this|layer\s+\w+))?$", text):
+    if (
+        _fx_command(text, "spatial\\s+near")
+        or re.match(r"^(?:bring\s+it\s+|make\s+it\s+|)(closer|nearby|intimate|near)(\s+(it|this|layer\s+\w+))?$", text)
+    ):
         return ApplyEffectAction(target=target, effect="spatial_near")
 
-    if re.match(r"^(?:make\s+it\s+|)(wider|wide|stereo\s+wide|spread(\s+it)?(\s+out)?)$", text):
+    if (
+        _fx_command(text, "spatial\\s+wide", "stereo\\s+wide", "wide", "wider")
+        or re.match(r"^(?:make\s+it\s+|)(wider|wide|stereo\s+wide|spread(\s+it)?(\s+out)?)$", text)
+    ):
         return ApplyEffectAction(target=target, effect="spatial_wide")
 
-    if re.search(r"\bfade\s+(the\s+)?end\b|fade\s+out\b", text):
+    if re.search(r"\bfade\s+(the\s+)?end\b|\bfade[\s-]+out\b", text):
         return ApplyEffectAction(target=target, effect="fade_out")
 
-    if re.search(r"\bfade\s+in\b|fade\s+(the\s+)?start\b|fade\s+(the\s+)?beginning\b", text):
+    if re.search(r"\bfade[\s-]+in\b|\bfade\s+(the\s+)?start\b|\bfade\s+(the\s+)?beginning\b", text):
         return ApplyEffectAction(target=target, effect="fade_in")
 
     if re.search(r"\btrim\s+(the\s+)?(beginning|start)\b", text):
@@ -477,7 +579,11 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
     if re.search(r"\bthinner\b", text):
         return ApplyEffectAction(target=target, effect="highpass")
 
-    if re.search(r"\bgranulat\w*\b", text) or re.match(r"granular(\s+layer\s+\d+)?$", text):
+    if (
+        re.search(r"\bgranulat\w*\b", text)
+        or _fx_command(text, "granular")
+        or re.match(r"granular(\s+layer\s+\d+)?$", text)
+    ):
         density = 0.3
         jitter = 0.15
         if "softly" in text or "soft" in text:
@@ -507,7 +613,11 @@ def _match_spatial(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match spatial / reverb commands."""
     target = _target(entities)
 
-    if re.search(r"\bfar\s+away\b|\bdistance\b", text) or re.match(r"(make\s+it\s+)?far(\s+layer\s+\d+)?$", text):
+    if (
+        _fx_command(text, "spatial\\s+far")
+        or re.search(r"\bfar\s+away\b|\bdistance\b", text)
+        or re.match(r"(make\s+it\s+)?far(\s+layer\s+\d+)?$", text)
+    ):
         return ApplyEffectAction(target=target, effect="spatial_far")
 
     if re.search(r"\bsmall\s+room\b", text):
@@ -537,8 +647,24 @@ def _match_spatial(text: str, entities: ExtractedEntities) -> OramAction | None:
     return None
 
 
+_GEN_SOUND_WORDS = (
+    "tone", "drone", "rain", "noise", "ambien", "forest",
+    "machine", "recording", "field", "pad", "texture", "synth",
+    "bell", "cymbal", "swell", "wind", "water", "percussion",
+)
+
+
 def _match_generative(text: str, entities: ExtractedEntities) -> OramAction | None:
     """match generative / summon commands."""
+    if text.startswith("add "):
+        if _is_explicit_fx(text):
+            return None
+        # Only defer anchored effect/spatial commands, not descriptive prompts like
+        # "add a reverse guitar riff" or "add a dark ambient drone".
+        stripped = re.sub(r"^add\s+(?:(?:a|an|some|more)\s+)?", "", text).strip()
+        if stripped != text and _is_explicit_fx(stripped):
+            return None
+
     gen_patterns = [
         r"^add\s+(?:a\s+)?(.+)",
         r"^create\s+(?:a\s+)?(.+)",
@@ -558,10 +684,8 @@ def _match_generative(text: str, entities: ExtractedEntities) -> OramAction | No
             ]
             # allow generative prompts with sound-related words even if
             # they contain 'room' or 'reverb' (e.g. 'room tone')
-            sound_words = ["tone", "drone", "rain", "noise", "ambien", "forest",
-                           "machine", "recording", "field"]
-            has_sound_word = any(w in prompt for w in sound_words)
-            if any(word in prompt for word in reject_words):
+            has_sound_word = any(w in prompt for w in _GEN_SOUND_WORDS)
+            if not has_sound_word and any(word in prompt for word in reject_words):
                 return None
             if not has_sound_word and any(w in prompt for w in ["reverb", "room"]):
                 return None
@@ -675,6 +799,7 @@ _SYSTEM_WORDS = frozenset({
     "exit", "stop", "record", "overdub", "set", "mode", "help",
     "undo", "redo", "settings", "device", "kill", "make", "loop",
     "listen", "name", "regenerate", "normalize", "normalise",
+    "replace", "confirm", "fork", "clone", "retrigger", "open", "load",
 })
 
 
@@ -731,15 +856,16 @@ def match_rules(text: str) -> OramAction:
     normalized = normalize(text)
     entities = extract_entities(normalized)
 
-    # priority order: generative before spatial to prevent 'room tone'
-    # from matching spatial's generic 'room' rule.
+    # priority order: anchored generative runs before unanchored transform
+    # (excluding explicit FX commands like 'add reverb'/'add delay') so
+    # prompts like 'generate a reverse cymbal swell' are not misrouted.
     # sound-prompt catch-all is last before unknown.
     matchers = [
         _match_transport,
         _match_mix,
         _match_listening,
-        _match_transform,
         _match_generative,
+        _match_transform,
         _match_spatial,
         _match_sound_prompt,
     ]

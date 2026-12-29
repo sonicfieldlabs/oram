@@ -134,6 +134,21 @@ class OverdubAction(BaseModel):
     action: Literal["overdub"] = "overdub"
     target: int | str = "selected"
     duration: float | None = None
+    bars: int | None = None
+
+    @field_validator("duration")
+    @classmethod
+    def _clamp_duration(cls, v: float | None) -> float | None:
+        if v is not None and v <= 0:
+            raise ValueError("duration must be positive")
+        return v
+
+    @field_validator("bars")
+    @classmethod
+    def _positive_bars(cls, v: int | None) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError("bars must be positive")
+        return v
 
 
 class SelectLayerAction(BaseModel):

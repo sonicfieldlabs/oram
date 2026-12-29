@@ -265,64 +265,59 @@ def _clip_sample(value: float) -> int:
 
 def _normalize_frames(payload: WavPayload) -> bytes:
     _require_pcm16(payload, "Normalize")
-    samples = _samples_from_frames(payload.frames)
-    peak = max((abs(sample) for sample in samples), default=0)
-    if peak <= 0:
+    samples = np.frombuffer(payload.frames, dtype="<i2").astype(np.float64)
+    if not samples.size:
         return payload.frames
-    gain = (32767 * 0.98) / peak
-    return _frames_from_samples(array("h", (_clip_sample(sample * gain) for sample in samples)))
+    peak = float(np.max(np.abs(samples)))
+    if peak <= 0.0:
+        return payload.frames
+    gain = (32767.0 * 0.98) / peak
+    return np.clip(np.rint(samples * gain), -32768, 32767).astype("<i2").tobytes()
 
 
 def _fade_frames(payload: WavPayload, fade_in_sec: float, fade_out_sec: float) -> bytes:
     _require_pcm16(payload, "Fade")
-    samples = _samples_from_frames(payload.frames)
     channels = payload.channels
-    total_frames = len(samples) // channels
+    samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, channels).astype(np.float64)
+    total_frames = samples.shape[0]
+    if total_frames == 0:
+        return payload.frames
     fade_in = min(total_frames, round(fade_in_sec * payload.sample_rate))
     fade_out = min(total_frames, round(fade_out_sec * payload.sample_rate))
-    for frame in range(total_frames):
-        factor = 1.0
-        if fade_in > 0 and frame < fade_in:
-            factor = min(factor, frame / float(fade_in))
-        if fade_out > 0 and frame >= total_frames - fade_out:
-            factor = min(factor, (total_frames - frame - 1) / float(fade_out))
-        if factor >= 0.999:
-            continue
-        for channel in range(channels):
-            index = frame * channels + channel
-            samples[index] = _clip_sample(samples[index] * factor)
-    return _frames_from_samples(samples)
+    factors = np.ones(total_frames, dtype=np.float64)
+    if fade_in > 0:
+        factors[:fade_in] = np.minimum(factors[:fade_in], np.arange(fade_in, dtype=np.float64) / float(fade_in))
+    if fade_out > 0:
+        ramp_out = np.arange(fade_out - 1, -1, -1, dtype=np.float64) / float(fade_out)
+        factors[total_frames - fade_out :] = np.minimum(factors[total_frames - fade_out :], ramp_out)
+    mask = factors < 0.999
+    if np.any(mask):
+        samples[mask] *= factors[mask, None]
+    return np.clip(np.rint(samples), -32768, 32767).astype("<i2").tobytes()
 
 
 def _crossfade_loop_frames(payload: WavPayload, crossfade_sec: float) -> bytes:
     _require_pcm16(payload, "Crossfade Loop")
-    samples = _samples_from_frames(payload.frames)
     channels = payload.channels
-    total_frames = len(samples) // channels
+    samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, channels).astype(np.float64)
+    total_frames = samples.shape[0]
     overlap = min(total_frames // 2, max(1, round(crossfade_sec * payload.sample_rate)))
-    if overlap <= 0:
+    if overlap <= 0 or total_frames < 2:
         return payload.frames
-    output = array("h", samples)
-    for frame in range(overlap):
-        blend = (frame + 1) / float(overlap + 1)
-        start_frame = frame
-        end_frame = total_frames - overlap + frame
-        for channel in range(channels):
-            start_index = start_frame * channels + channel
-            end_index = end_frame * channels + channel
-            start = samples[start_index]
-            end = samples[end_index]
-            output[start_index] = _clip_sample(start * (1.0 - blend) + end * blend)
-            output[end_index] = _clip_sample(end * (1.0 - blend) + start * blend)
-    return _frames_from_samples(output)
+    output = samples.copy()
+    blend = (np.arange(1, overlap + 1, dtype=np.float64) / float(overlap + 1))[:, None]
+    head = samples[:overlap]
+    tail = samples[total_frames - overlap :]
+    output[:overlap] = head * (1.0 - blend) + tail * blend
+    output[total_frames - overlap :] = tail * (1.0 - blend) + head * blend
+    return np.clip(np.rint(output), -32768, 32767).astype("<i2").tobytes()
 
 
 def _reverse_frames(payload: WavPayload) -> bytes:
     frame_width = payload.frame_width
-    return b"".join(
-        payload.frames[index : index + frame_width]
-        for index in range(len(payload.frames) - frame_width, -1, -frame_width)
-    )
+    if not payload.frames or frame_width <= 0:
+        return payload.frames
+    return np.frombuffer(payload.frames, dtype=np.uint8).reshape(-1, frame_width)[::-1].tobytes()
 
 
 def _payload_with_frames(payload: WavPayload, frames: bytes) -> WavPayload:
@@ -338,79 +333,59 @@ def _mono_safe_frames(payload: WavPayload) -> bytes:
     _require_pcm16(payload, "Phase / Mono Check")
     if payload.channels <= 1:
         return payload.frames
-    samples = _samples_from_frames(payload.frames)
-    output = array("h", samples)
-    total_frames = len(samples) // payload.channels
-    for frame in range(total_frames):
-        start = frame * payload.channels
-        mono = _clip_sample(sum(samples[start + channel] for channel in range(payload.channels)) / payload.channels)
-        for channel in range(payload.channels):
-            output[start + channel] = mono
-    return _frames_from_samples(output)
+    samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, payload.channels).astype(np.float64)
+    mono = np.clip(np.rint(samples.mean(axis=1, keepdims=True)), -32768, 32767).astype("<i2")
+    return np.repeat(mono, payload.channels, axis=1).tobytes()
 
 
 def _texture_flatten_frames(payload: WavPayload) -> bytes:
     _require_pcm16(payload, "Texture Flatten")
-    samples = _samples_from_frames(payload.frames)
-    threshold = 32767 * 0.28
+    samples = np.frombuffer(payload.frames, dtype="<i2").astype(np.float64)
+    if not samples.size:
+        return payload.frames
+    threshold = 32767.0 * 0.28
     ratio = 0.24
-    flattened = array("h")
-    for sample in samples:
-        sign = -1 if sample < 0 else 1
-        magnitude = abs(sample)
-        if magnitude > threshold:
-            magnitude = threshold + (magnitude - threshold) * ratio
-        flattened.append(_clip_sample(sign * magnitude))
-    peak = max((abs(sample) for sample in flattened), default=0)
-    if peak > 0:
-        gain = (32767 * 0.72) / peak
-        flattened = array("h", (_clip_sample(sample * gain) for sample in flattened))
-    return _frames_from_samples(flattened)
+    mag = np.abs(samples)
+    compressed = np.where(mag > threshold, threshold + (mag - threshold) * ratio, mag)
+    flattened = np.clip(np.rint(np.where(samples < 0, -compressed, compressed)), -32768, 32767)
+    peak = float(np.max(np.abs(flattened)))
+    if peak > 0.0:
+        gain = (32767.0 * 0.72) / peak
+        flattened = np.clip(np.rint(flattened * gain), -32768, 32767)
+    return flattened.astype("<i2").tobytes()
 
 
 def _tail_extend_frames(payload: WavPayload, extension_sec: float) -> bytes:
     _require_pcm16(payload, "Tail Extender")
-    samples = _samples_from_frames(payload.frames)
     channels = payload.channels
-    total_frames = len(samples) // channels
+    samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, channels)
+    total_frames = samples.shape[0]
+    if total_frames == 0:
+        return payload.frames
     extension_frames = max(1, round(extension_sec * payload.sample_rate))
     tail_frames = min(total_frames, max(1, round(min(1.5, max(0.08, extension_sec * 0.5)) * payload.sample_rate)))
     tail_start = max(0, total_frames - tail_frames)
-    output = array("h", samples)
-    for frame in range(extension_frames):
-        source_frame = tail_start + (frame % tail_frames)
-        gain = math.exp(-3.2 * (frame / max(1, extension_frames - 1)))
-        for channel in range(channels):
-            output.append(_clip_sample(samples[source_frame * channels + channel] * gain))
-    return _frames_from_samples(output)
+    source_indices = tail_start + (np.arange(extension_frames) % tail_frames)
+    gains = np.exp(-3.2 * (np.arange(extension_frames, dtype=np.float64) / max(1, extension_frames - 1)))[:, None]
+    extended = np.clip(np.rint(samples[source_indices].astype(np.float64) * gains), -32768, 32767).astype("<i2")
+    return np.concatenate((samples, extended), axis=0).tobytes()
 
 
 def _trim_silence_frames(payload: WavPayload, threshold: float) -> bytes:
     _require_pcm16(payload, "Silence Cleaner")
-    samples = _samples_from_frames(payload.frames)
     channels = payload.channels
-    total_frames = len(samples) // channels
-    limit = max(0, min(32767, round(32767 * threshold)))
-
-    first = None
-    for frame in range(total_frames):
-        start = frame * channels
-        if max(abs(samples[start + channel]) for channel in range(channels)) > limit:
-            first = frame
-            break
-    if first is None:
+    samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, channels)
+    total_frames = samples.shape[0]
+    if total_frames == 0:
         return payload.frames
-
-    last = first
-    for frame in range(total_frames - 1, first - 1, -1):
-        start = frame * channels
-        if max(abs(samples[start + channel]) for channel in range(channels)) > limit:
-            last = frame
-            break
-
+    limit = max(0, min(32767, round(32767 * threshold)))
+    frame_peaks = np.max(np.abs(samples.astype(np.int32)), axis=1)
+    active = np.flatnonzero(frame_peaks > limit)
+    if active.size == 0:
+        return payload.frames
     pad = round(0.025 * payload.sample_rate)
-    first = max(0, first - pad)
-    last = min(total_frames - 1, last + pad)
+    first = max(0, int(active[0]) - pad)
+    last = min(total_frames - 1, int(active[-1]) + pad)
     return payload.frames[first * payload.frame_width : (last + 1) * payload.frame_width]
 
 
@@ -463,27 +438,23 @@ def _spectral_freeze_frames(payload: WavPayload, request: AudioToolRequest) -> t
 
 def _onset_regions(payload: WavPayload, threshold: float, max_regions: int = 16) -> list[tuple[float, float]]:
     _require_pcm16(payload, "Onset Splitter")
-    samples = _samples_from_frames(payload.frames)
     channels = payload.channels
+    samples = np.frombuffer(payload.frames, dtype="<i2").reshape(-1, channels).astype(np.float64) / 32768.0
+    frame_count = samples.shape[0]
+    if frame_count == 0:
+        return []
     window = max(64, round(0.012 * payload.sample_rate))
     hop = max(32, window // 2)
-    energies: list[tuple[int, float]] = []
-    for frame in range(0, max(1, payload.frame_count - window), hop):
-        total = 0.0
-        count = 0
-        for local_frame in range(window):
-            sample_frame = frame + local_frame
-            if sample_frame >= payload.frame_count:
-                break
-            start = sample_frame * channels
-            for channel in range(channels):
-                sample = samples[start + channel] / 32768.0
-                total += sample * sample
-                count += 1
-        rms = math.sqrt(total / max(1, count))
-        energies.append((frame, rms))
-    peak = max((energy for _, energy in energies), default=0)
-    if peak <= 0:
+    frame_energy = np.mean(samples * samples, axis=1)
+    cumsum = np.empty(frame_count + 1, dtype=np.float64)
+    cumsum[0] = 0.0
+    np.cumsum(frame_energy, out=cumsum[1:])
+    starts = np.arange(0, max(1, frame_count - window), hop)
+    ends = np.minimum(frame_count, starts + window)
+    counts = np.maximum(1, ends - starts)
+    rms_values = np.sqrt(np.maximum(0.0, (cumsum[ends] - cumsum[starts]) / counts))
+    peak = float(np.max(rms_values)) if rms_values.size else 0.0
+    if peak <= 0.0:
         return []
     gate = peak * threshold
     min_gap = round(0.08 * payload.sample_rate)
@@ -492,10 +463,10 @@ def _onset_regions(payload: WavPayload, threshold: float, max_regions: int = 16)
     regions: list[tuple[float, float]] = []
     last_start = -min_gap
     was_low = True
-    for frame, energy in energies:
+    for frame, energy in zip(starts.tolist(), rms_values.tolist()):
         if energy >= gate and was_low and frame - last_start >= min_gap:
             start_frame = max(0, frame - pre)
-            end_frame = min(payload.frame_count, frame + post)
+            end_frame = min(frame_count, frame + post)
             regions.append((start_frame / payload.sample_rate, end_frame / payload.sample_rate))
             last_start = frame
             if len(regions) >= max_regions:
@@ -889,6 +860,7 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
             provider="local",
             model="wav-tools",
             mode="audio-metadata",
+            ephemeral=False,
         )
         storage.record_result(result)
         return result

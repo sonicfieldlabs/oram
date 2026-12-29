@@ -16,7 +16,6 @@ from typing import Any
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from oram import __version__
 from oram.audio.importer import MAX_UPLOAD_BYTES
@@ -34,10 +33,11 @@ from oram_daemon.metadata import (
 )
 from oram_library import OramLibrary
 from oram_security import CredentialStore, default_credential_store
-from oram_security.credentials import PROVIDER_ENV_KEYS
+from oram_security.credentials import PROVIDER_ENV_KEYS, test_provider_credential
 from oram_security.local_http import is_loopback_host, is_loopback_origin
 
 logger = logging.getLogger(__name__)
+_DEFAULT_REQUEST_BODY = Request.body
 
 
 def package_version() -> str:
@@ -198,8 +198,8 @@ def _bearer_matches(header_value: str, token: str) -> bool:
     return _token_matches(header_value, f"Bearer {token}")
 
 
-class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """Guard every daemon route.
+class BearerAuthMiddleware:
+    """Pure ASGI middleware guarding every daemon HTTP route.
 
     - The Host header must name a loopback address and any Origin must be a
       loopback origin (blocks DNS rebinding and drive-by browser requests,
@@ -209,19 +209,41 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     """
 
     def __init__(self, app, token: str | None = None):
-        super().__init__(app)
+        self.app = app
         self.token = token or ""
 
-    async def dispatch(self, request: Request, call_next):
-        if not is_loopback_host(request.headers.get("host")):
-            return JSONResponse({"error": "forbidden host"}, status_code=403)
-        if not is_loopback_origin(request.headers.get("origin")):
-            return JSONResponse({"error": "forbidden origin"}, status_code=403)
-        if not self.token or request.method == "OPTIONS" or request.url.path in UNAUTHENTICATED_PATHS:
-            return await call_next(request)
-        if not _bearer_matches(request.headers.get("authorization", ""), self.token):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return await call_next(request)
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        host: str | None = None
+        origin: str | None = None
+        authorization = ""
+        for raw_key, raw_value in scope.get("headers") or ():
+            key = raw_key.lower()
+            if key == b"host" and host is None:
+                host = raw_value.decode("latin-1")
+            elif key == b"origin" and origin is None:
+                origin = raw_value.decode("latin-1")
+            elif key == b"authorization" and not authorization:
+                authorization = raw_value.decode("latin-1")
+
+        if not is_loopback_host(host):
+            response = JSONResponse({"error": "forbidden host"}, status_code=403)
+            await response(scope, receive, send)
+            return
+        if not is_loopback_origin(origin):
+            response = JSONResponse({"error": "forbidden origin"}, status_code=403)
+            await response(scope, receive, send)
+            return
+        if self.token and scope.get("method") != "OPTIONS" and scope.get("path") not in UNAUTHENTICATED_PATHS:
+            if not _bearer_matches(authorization, self.token):
+                response = JSONResponse({"error": "unauthorized"}, status_code=401)
+                await response(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
 
 
 def _normalize_provider(provider: str) -> str:
@@ -253,6 +275,7 @@ class LocalOramService(OramRuntime):
         mock_audio: bool = False,
     ):
         self.credential_store = credential_store or default_credential_store()
+        self._cred_lock = threading.Lock()
         library = library or OramLibrary()
         super().__init__(config, mock_audio=mock_audio, library=library, export_dir=library.exports_dir)
         self.start()
@@ -260,29 +283,34 @@ class LocalOramService(OramRuntime):
 
     def state(self) -> dict[str, Any]:
         payload = super().state()
+        with self._log_lock:
+            recent_logs = list(self.logs[-24:])
+            recent_events = list(self.log_events[-24:])
         payload.update(
             version=package_version(),
             session_dir=str(self.config.session_dir),
             library_dir=str(self.library.root),
             selected_layer=self.layers.selected + 1,
-            log=list(self.logs[-24:]),
-            log_events=self.log_events[-24:],
+            log=recent_logs,
+            log_events=recent_events,
         )
         return payload
 
     def refresh_provider_credentials(self) -> None:
         """Pick up provider keys added to or removed from the credential store."""
         changed = False
-        for provider, attr in _CREDENTIAL_CONFIG_ATTRS.items():
-            try:
-                value = self.credential_store.get_secret(provider) or ""
-            except Exception:
-                value = ""
-            if getattr(self.config, attr, "") != value:
-                setattr(self.config, attr, value)
-                changed = True
+        with self._cred_lock:
+            for provider, attr in _CREDENTIAL_CONFIG_ATTRS.items():
+                try:
+                    value = self.credential_store.get_secret(provider) or ""
+                except Exception:
+                    value = ""
+                if getattr(self.config, attr, "") != value:
+                    setattr(self.config, attr, value)
+                    changed = True
+            if changed:
+                self.refresh_engines()
         if changed:
-            self.refresh_engines()
             self.append_log("provider engines refreshed")
 
     def providers(self) -> dict[str, Any]:
@@ -347,41 +375,14 @@ class LocalOramService(OramRuntime):
         return {"status": "ok", "provider": provider, "configured": configured}
 
     def test_credentials(self, provider: str) -> dict[str, Any]:
-        status = self.credential_store.status(provider)
-        if not status.configured:
-            return {"provider": provider, "configured": False, "status": "missing"}
-        try:
-            import httpx
-
-            key = self.credential_store.get_secret(provider)
-            if provider == "elevenlabs":
-                resp = httpx.get(
-                    "https://api.elevenlabs.io/v1/models",
-                    headers={"xi-api-key": key or ""},
-                    timeout=10.0,
-                )
-            elif provider == "stability":
-                resp = httpx.get(
-                    "https://api.stability.ai/v1/user/balance",
-                    headers={"Authorization": f"Bearer {key or ''}"},
-                    timeout=10.0,
-                )
-            else:
-                return {"provider": provider, "configured": True, "status": "not_supported"}
-            return {"provider": provider, "configured": True, "status": "ok" if resp.status_code < 400 else "failed"}
-        except Exception:
-            logger.warning("credential test failed", exc_info=True)
-            return {
-                "provider": provider,
-                "configured": True,
-                "status": "failed",
-                "message": "credential test failed",
-            }
+        return test_provider_credential(provider, self.credential_store)
 
 
 def _ok_or_400(payload: dict[str, Any]):
     if payload.get("status") == "error":
-        return JSONResponse(payload, status_code=409 if payload.get("error") in {"busy", "conflict"} else 400)
+        error = payload.get("error")
+        status_code = 409 if error in {"busy", "conflict"} else 403 if error == "forbidden" else 400
+        return JSONResponse(payload, status_code=status_code)
     return payload
 
 
@@ -485,8 +486,7 @@ def create_app(
                 {"status": "error", "error": "invalid_request", "message": "Stable Audio request is invalid"},
                 status_code=400,
             )
-        status = 400 if payload.get("status") == "error" else 200
-        return JSONResponse(payload, status_code=status)
+        return _ok_or_400(payload)
 
     @app.post("/plugin/stable-audio/render")
     async def plugin_stable_audio_render(req: StableAudioRenderRequest, wait: bool = True):
@@ -498,8 +498,7 @@ def create_app(
                 {"status": "error", "error": "invalid_request", "message": "Stable Audio request is invalid"},
                 status_code=400,
             )
-        status = 400 if payload.get("status") == "error" else 200
-        return JSONResponse(payload, status_code=status)
+        return _ok_or_400(payload)
 
     @app.post("/record/start")
     async def record_start(req: RecordStartRequest):
@@ -533,14 +532,43 @@ def create_app(
                 status_code=400,
             )
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > MAX_UPLOAD_BYTES:
-            return JSONResponse(
-                {"status": "error", "error": "file_too_large", "message": "audio upload is larger than 100 MB"},
-                status_code=413,
-            )
+        if content_length is not None:
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                return JSONResponse(
+                    {"status": "error", "error": "invalid_request", "message": "invalid Content-Length header"},
+                    status_code=400,
+                )
+            if declared_length < 0:
+                return JSONResponse(
+                    {"status": "error", "error": "invalid_request", "message": "invalid Content-Length header"},
+                    status_code=400,
+                )
+            if declared_length > MAX_UPLOAD_BYTES:
+                return JSONResponse(
+                    {"status": "error", "error": "file_too_large", "message": "audio upload is larger than 100 MB"},
+                    status_code=413,
+                )
         try:
             expected = await asyncio.to_thread(service.upload_target, target)
-            data = await request.body()
+            if Request.body is _DEFAULT_REQUEST_BODY:
+                chunks = bytearray()
+                async for chunk in request.stream():
+                    chunks.extend(chunk)
+                    if len(chunks) > MAX_UPLOAD_BYTES:
+                        return JSONResponse(
+                            {"status": "error", "error": "file_too_large", "message": "audio upload is larger than 100 MB"},
+                            status_code=413,
+                        )
+                data = bytes(chunks)
+            else:
+                data = await request.body()
+                if len(data) > MAX_UPLOAD_BYTES:
+                    return JSONResponse(
+                        {"status": "error", "error": "file_too_large", "message": "audio upload is larger than 100 MB"},
+                        status_code=413,
+                    )
             payload = await asyncio.to_thread(service.upload_layer, target=target, filename=filename,
                                               data=data, expected=expected)
         except ValueError:
@@ -561,31 +589,23 @@ def create_app(
 
     @app.post("/layer/loop-region")
     async def loop_region(req: LoopRegionRequest):
-        payload = service.set_loop_region(**req.model_dump())
-        if payload.get("status") == "error":
-            return JSONResponse(payload, status_code=400)
-        return payload
+        payload = await asyncio.to_thread(service.set_loop_region, **req.model_dump())
+        return _ok_or_400(payload)
 
     @app.post("/layer/loop-fades")
     async def loop_fades(req: LoopFadeRequest):
-        payload = service.set_loop_fades(**req.model_dump())
-        if payload.get("status") == "error":
-            return JSONResponse(payload, status_code=400)
-        return payload
+        payload = await asyncio.to_thread(service.set_loop_fades, **req.model_dump())
+        return _ok_or_400(payload)
 
     @app.post("/layer/inpaint-regions")
     async def inpaint_regions(req: InpaintRegionsRequest):
-        payload = service.set_inpaint_regions(req.target, req.regions)
-        if payload.get("status") == "error":
-            return JSONResponse(payload, status_code=400)
-        return payload
+        payload = await asyncio.to_thread(service.set_inpaint_regions, req.target, req.regions)
+        return _ok_or_400(payload)
 
     @app.post("/layer/playback-reverse")
     async def playback_reverse(req: PlaybackReverseRequest):
-        payload = service.set_playback_reverse(req.target, req.enabled)
-        if payload.get("status") == "error":
-            return JSONResponse(payload, status_code=400)
-        return payload
+        payload = await asyncio.to_thread(service.set_playback_reverse, req.target, req.enabled)
+        return _ok_or_400(payload)
 
     @app.get("/waveform/{target}")
     async def waveform(target: int, points: int = 1024):
@@ -593,11 +613,11 @@ def create_app(
 
     @app.post("/layer/volume")
     async def set_volume(req: VolumeRequest):
-        return _ok_or_400(service.set_volume(req.target, req.volume, gesture=req.gesture))
+        return _ok_or_400(await asyncio.to_thread(service.set_volume, req.target, req.volume, gesture=req.gesture))
 
     @app.post("/layer/pan")
     async def set_pan(req: PanRequest):
-        return _ok_or_400(service.set_pan(req.target, req.pan, gesture=req.gesture))
+        return _ok_or_400(await asyncio.to_thread(service.set_pan, req.target, req.pan, gesture=req.gesture))
 
     @app.get("/sessions")
     async def sessions():
@@ -626,11 +646,11 @@ def create_app(
 
     @app.post("/input-mode")
     async def input_mode(req: InputModeRequest):
-        return service.set_input_mode(req.mode)
+        return await asyncio.to_thread(service.set_input_mode, req.mode)
 
     @app.post("/auto-listen")
     async def auto_listen():
-        return service.toggle_auto_listen()
+        return await asyncio.to_thread(service.toggle_auto_listen)
 
     @app.get("/devices")
     async def devices():
@@ -651,7 +671,18 @@ def create_app(
     @app.post("/export")
     async def export(req: ExportRequest):
         if req.sound_id:
-            path = await asyncio.to_thread(service.library.export_sound, req.sound_id, fmt=req.format)
+            try:
+                path = await asyncio.to_thread(service.library.export_sound, req.sound_id, fmt=req.format)
+            except FileNotFoundError:
+                return JSONResponse(
+                    {"status": "error", "error": "not_found", "message": "sound not found"},
+                    status_code=404,
+                )
+            except ValueError:
+                return JSONResponse(
+                    {"status": "error", "error": "invalid_request", "message": "invalid export request"},
+                    status_code=400,
+                )
             return {"status": "ok", "path": str(path)}
         return await asyncio.to_thread(service.export_session_mix)
 
@@ -725,7 +756,17 @@ def create_app(
     @app.post("/library/reveal")
     async def library_reveal(req: RevealRequest):
         try:
-            path = await asyncio.to_thread(service.library.reveal, sound_id=req.sound_id, path=req.path)
+            path = await asyncio.to_thread(
+                service.library.reveal,
+                sound_id=req.sound_id,
+                path=req.path,
+                allowed_roots=(service.config.session_dir,),
+            )
+        except PermissionError:
+            return JSONResponse(
+                {"status": "error", "error": "forbidden", "message": "path outside allowed directories"},
+                status_code=403,
+            )
         except FileNotFoundError:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return {"status": "ok", "path": str(path)}
@@ -863,6 +904,7 @@ def run_daemon(
 
     sock = None
     metadata_path = None
+    service = None
     try:
         sock = bind_listening_socket(host, 0 if str(port) == "auto" else int(port))
         selected_port = int(sock.getsockname()[1])
@@ -892,6 +934,8 @@ def run_daemon(
         print(f"metadata: {metadata_path}", flush=True)
         server.run(sockets=[sock])
     finally:
+        if service is not None:
+            service.shutdown()
         if metadata_path is not None:
             remove_daemon_metadata(metadata_path)
         if sock is not None:

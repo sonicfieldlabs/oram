@@ -684,7 +684,9 @@ static void checkShortOverdub (bool reverse, bool timed)
     require (! core.snapshot()[0].recording, "overdub did not finish");
     for (int i = 0; i < 32; ++i)
     {
-        const auto visits = i < 11 || i % 3 != 2 ? 0 : (! timed && i >= 17 ? 2 : 1);
+        // Read-before-write: input captured at i=11 is heard from the next lap (i=14),
+        // and input captured at i=17 is heard from i=20.
+        const auto visits = i % 3 != 2 || i <= 11 ? 0 : (! timed && i > 17 ? 2 : 1);
         const auto expected = visits * 0.175f / std::sqrt (2.0f);
         require (std::abs (input.getSample (0, i) - expected) < 1.0e-6f, "non-causal overdub");
     }
@@ -1020,10 +1022,16 @@ static void checkConcurrentSaves (int block)
             break;
         }
         const int cursor = juce::roundToInt (copy.snapshot()[0].playheadPct * 64.0 / 100.0);
+        const float first = data.getSample (0, 0);
         const float last = data.getSample (0, 63);
+        const float rawNext = last + 0.7f * 0.00001f;
+        const float nextLap = rawNext <= 0.95f ? rawNext : 0.95f + 0.05f * (rawNext - 0.95f) / (rawNext - 0.90f);
+        // The tight audio loop can finish the full 120 s maxRecordSeconds overdub
+        // (an exact multiple of 64 frames), leaving all frames uniform at `last`.
+        const bool completedFullTake = ! core.snapshot()[0].recording && std::abs (first - last) < 1e-7f;
         for (int i = 0; i < data.getNumSamples(); ++i)
         {
-            const float expected = i < cursor ? last + 0.7f * 0.00001f : last;
+            const float expected = (! completedFullTake && i < cursor) ? nextLap : last;
             ok &= data.getSample (0, i) == -data.getSample (1, i)
                && std::abs (data.getSample (0, i) - expected) < 1e-7f;
         }
@@ -1041,6 +1049,175 @@ static void checkConcurrentSaves (int block)
     audio.join();
     require (ok, "torn stereo or failed concurrent edit");
     require (gaps.load() == 0, "a concurrent edit interrupted playback");
+}
+
+static void checkOverdubMonitorIsolation()
+{
+    constexpr double rate = 48000.0;
+    constexpr int frames = 128;
+
+    // 1. inputMonitor == 0.0f: zero live input bleed during overdub
+    {
+        OramAudioCore core;
+        core.prepare (rate, frames, 2);
+        auto bed = makeSignal (frames, [] (int, int) { return 0.2f; });
+        require (core.loadAudioToFirstEmpty (bed, rate) == 1, "load overdub bed");
+        require (core.startRecordingSelected (true), "start overdub zero monitor");
+        auto block = makeSignal (frames, [] (int, int) { return 0.4f; });
+        core.process (block, 0.0f, 1.0f);
+        const float expectedPass1 = 0.2f / std::sqrt (2.0f);
+        for (int i = 0; i < frames; ++i)
+            require (std::abs (block.getSample (0, i) - expectedPass1) < 1.0e-5f,
+                     "input bled into output at inputMonitor == 0");
+        // Second lap plays the committed overdub (0.2 + 0.4 * 0.7 = 0.48)
+        block.clear();
+        core.process (block, 0.0f, 1.0f);
+        const float expectedPass2 = 0.48f / std::sqrt (2.0f);
+        require (std::abs (block.getSample (0, 0) - expectedPass2) < 1.0e-5f,
+                 "committed overdub missing on next lap");
+        core.stopRecording();
+    }
+
+    // 2. inputMonitor == 1.0f: no +3.5 dB double-monitor on the live pass
+    {
+        OramAudioCore core;
+        core.prepare (rate, frames, 2);
+        auto silence = makeSignal (frames, [] (int, int) { return 0.0f; });
+        require (core.loadAudioToFirstEmpty (silence, rate) == 1, "load silent bed");
+        require (core.startRecordingSelected (true), "start overdub unity monitor");
+        auto block = makeSignal (frames, [] (int, int) { return 0.4f; });
+        core.process (block, 1.0f, 1.0f);
+        for (int i = 0; i < frames; ++i)
+            require (std::abs (block.getSample (0, i) - 0.4f) < 1.0e-5f,
+                     "double-monitor bleed at inputMonitor == 1");
+        core.stopRecording();
+    }
+}
+
+static void checkResamplerAliasFloor()
+{
+    // 2x speed-up at 48 kHz: 14.4 kHz is above new Nyquist (12 kHz) and must be attenuated > 60 dB
+    {
+        const int in = 48000, out = 24000;
+        std::vector<float> source ((size_t) in), dest ((size_t) out);
+        for (int i = 0; i < in; ++i)
+            source[(size_t) i] = (float) std::sin (twoPi * 14400.0 * i / in);
+        OramAudioCore::resample (source.data(), in, dest.data(), out, 2.0, true);
+        double energy = 0.0;
+        for (auto v : dest)
+            energy += (double) v * v;
+        const auto rms = std::sqrt (energy / out);
+        require (rms < 1.0e-3, "2x speed-up alias floor rms " + std::to_string (rms));
+    }
+
+    // 96 kHz -> 44.1 kHz: 25 kHz tone (just above 22.05 kHz Nyquist) attenuated > 60 dB
+    {
+        const int in = 96000, out = 44100;
+        std::vector<float> source ((size_t) in), dest ((size_t) out);
+        for (int i = 0; i < in; ++i)
+            source[(size_t) i] = (float) std::sin (twoPi * 25000.0 * i / in);
+        OramAudioCore::resample (source.data(), in, dest.data(), out, (double) in / out, true);
+        double energy = 0.0;
+        for (auto v : dest)
+            energy += (double) v * v;
+        const auto rms = std::sqrt (energy / out);
+        require (rms < 1.0e-3, "96k->44.1k near-Nyquist alias floor rms " + std::to_string (rms));
+    }
+}
+
+static void checkCoreParity()
+{
+    constexpr double rate = 48000.0;
+
+    // 1. Wait-free 0.95 / 150 ms master peak limiter + smooth release
+    {
+        OramAudioCore core;
+        core.prepare (rate, 512, 2);
+        auto hot = makeSignal (512, [] (int, int) { return 0.6f; });
+        for (int s = 1; s <= 4; ++s)
+            require (core.loadAudioToFirstEmpty (hot, rate) == s, "load hot layer");
+        juce::AudioBuffer<float> block (2, 512);
+        block.clear();
+        core.process (block, 0.0f, 1.0f);
+        const float peak = block.getMagnitude (0, 512);
+        require (std::isfinite (peak) && peak <= 0.95f + 1.0e-6f && peak > 0.90f,
+                 "master limiter failed to hold 0.95 ceiling: " + std::to_string (peak));
+
+        // Mute all layers and feed a quiet probe to verify 150 ms release recovery
+        for (int s = 1; s <= 4; ++s)
+        {
+            core.selectLayer (s);
+            core.toggleMuteSelected();
+        }
+        // Let mute smoothing settle while feeding quiet monitor signal
+        std::vector<float> levels;
+        for (int b = 0; b < 30; ++b)
+        {
+            for (int ch = 0; ch < 2; ++ch)
+                juce::FloatVectorOperations::fill (block.getWritePointer (ch), 0.2f, 512);
+            core.process (block, 1.0f, 0.0f);
+            levels.push_back (block.getSample (0, 511));
+        }
+        require (levels.front() < 0.19f && levels.back() > 0.18f && levels.back() > levels.front(),
+                 "master limiter did not release smoothly");
+    }
+
+    // 2. Gentle overdub soft ceiling above 0.95 (identity below 0.95)
+    {
+        OramAudioCore core;
+        core.prepare (rate, 128, 2);
+        auto base = makeSignal (128, [] (int, int) { return 0.9f; });
+        require (core.loadAudioToFirstEmpty (base, rate) == 1, "load loud base");
+        require (core.startRecordingSelected (true), "start repeated overdub");
+        runBlocks (core, 20, 128, 0.8f);
+        core.stopRecording();
+        const auto saved = layerAudio (core, 1);
+        for (int i = 0; i < 128; ++i)
+        {
+            const float v = saved.getSample (0, i);
+            require (std::isfinite (v) && v > 0.95f && v < 1.0f,
+                     "overdub soft ceiling out of (0.95, 1.0): " + std::to_string (v));
+        }
+    }
+
+    // 3. ~5 ms outgoing tail crossfade on writeBackSelectedAudio and applyHistory
+    {
+        OramAudioCore core;
+        core.prepare (rate, 512, 2);
+        const int frames = 48000;
+        auto step = makeSignal (frames, [&] (int, int i) { return i < frames / 2 ? 0.5f : -0.5f; });
+        require (core.loadAudioToFirstEmpty (step, rate) == 1, "load step signal");
+        juce::AudioBuffer<float> block (2, 64);
+        block.clear();
+        core.process (block, 0.0f, 1.0f);
+        const float posLevel = 0.5f / std::sqrt (2.0f);
+        const float negLevel = -0.5f / std::sqrt (2.0f);
+        require (std::abs (block.getSample (0, 63) - posLevel) < 1.0e-5f, "pre-swap level");
+
+        History edit;
+        require (core.reverseSelected (&edit), "reverse for swap crossfade");
+        juce::AudioBuffer<float> afterEdit (2, 512);
+        afterEdit.clear();
+        core.process (afterEdit, 0.0f, 1.0f);
+        require (std::abs (afterEdit.getSample (0, 0) - posLevel) < 1.0e-4f, "swap did not start from outgoing tail");
+        float maxStep = 0.0f;
+        for (int i = 1; i < 512; ++i)
+            maxStep = std::max (maxStep, std::abs (afterEdit.getSample (0, i) - afterEdit.getSample (0, i - 1)));
+        require (maxStep < 0.02f, "click on writeBackSelectedAudio swap: " + std::to_string (maxStep));
+        require (std::abs (afterEdit.getSample (0, 300) - negLevel) < 1.0e-4f, "swap did not reach incoming audio");
+
+        // Undo via applyHistory also crossfades smoothly back to +0.5
+        require (core.applyHistory (edit), "undo for swap crossfade");
+        juce::AudioBuffer<float> afterUndo (2, 512);
+        afterUndo.clear();
+        core.process (afterUndo, 0.0f, 1.0f);
+        require (std::abs (afterUndo.getSample (0, 0) - negLevel) < 1.0e-4f, "undo did not start from outgoing tail");
+        float maxUndoStep = 0.0f;
+        for (int i = 1; i < 512; ++i)
+            maxUndoStep = std::max (maxUndoStep, std::abs (afterUndo.getSample (0, i) - afterUndo.getSample (0, i - 1)));
+        require (maxUndoStep < 0.02f, "click on applyHistory swap: " + std::to_string (maxUndoStep));
+        require (std::abs (afterUndo.getSample (0, 300) - posLevel) < 1.0e-4f, "undo did not reach restored audio");
+    }
 }
 
 int main (int argc, char** argv)
@@ -1104,6 +1281,9 @@ int main (int argc, char** argv)
         checkConcurrentSaves (64);
         checkConcurrentSaves (16);
         checkConcurrentCapture (64, 2000);
+        checkOverdubMonitorIsolation();
+        checkResamplerAliasFloor();
+        checkCoreParity();
     }
     catch (const std::exception& error)
     {

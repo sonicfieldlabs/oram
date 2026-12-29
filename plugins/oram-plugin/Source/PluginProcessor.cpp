@@ -339,6 +339,18 @@ void OramAudioProcessor::redo()
     setStatus ("redo");
 }
 
+bool OramAudioProcessor::canUndo() const
+{
+    const juce::ScopedLock lock (historyLock);
+    return ! undoStack.empty();
+}
+
+bool OramAudioProcessor::canRedo() const
+{
+    const juce::ScopedLock lock (historyLock);
+    return ! redoStack.empty();
+}
+
 void OramAudioProcessor::invalidateJobs()
 {
     const juce::ScopedLock publish (publicationLock);

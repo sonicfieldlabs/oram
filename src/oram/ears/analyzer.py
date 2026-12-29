@@ -131,16 +131,30 @@ def analysis_mono(buffer: np.ndarray) -> tuple[np.ndarray, float]:
     return (buffer[:, int(energy.argmax())] if retention < 0.1 else mono), retention
 
 
-def analyze_buffer(buffer: np.ndarray, sample_rate: int = 44100) -> AnalysisResult:
+def analyze_buffer(
+    buffer: np.ndarray,
+    sample_rate: int = 44100,
+    *,
+    mono: np.ndarray | None = None,
+    mono_retention: float | None = None,
+    flux: np.ndarray | None = None,
+) -> AnalysisResult:
     """analyze a single audio buffer."""
     result = AnalysisResult()
     if buffer.shape[0] == 0:
         return result
-    mono, result.mono_retention = analysis_mono(buffer)
+    if mono is None:
+        mono, result.mono_retention = analysis_mono(buffer)
+    else:
+        result.mono_retention = 1.0 if mono_retention is None else float(mono_retention)
 
-    # RMS and peak
-    result.rms = float(np.sqrt(np.mean(buffer**2)))
-    result.peak = float(np.max(np.abs(buffer)))
+    # RMS (allocation-free float64 sum of squares) and peak
+    if buffer.ndim == 1:
+        sq_sum = float(np.einsum("i,i->", buffer, buffer, dtype=np.float64))
+    else:
+        sq_sum = float(np.einsum("ij,ij->", buffer, buffer, dtype=np.float64))
+    result.rms = float(np.sqrt(sq_sum / buffer.size))
+    result.peak = max(float(buffer.max()), -float(buffer.min()))
 
     # crest factor (peak / rms) — indicates transient sharpness
     if result.rms > 1e-10:
@@ -154,7 +168,7 @@ def analyze_buffer(buffer: np.ndarray, sample_rate: int = 44100) -> AnalysisResu
     if len(mono) > 1024:
         from oram.ears.musical_features import _detect_onsets
 
-        result.onset_density = len(_detect_onsets(mono, sample_rate)) * sample_rate / len(mono)
+        result.onset_density = len(_detect_onsets(mono, sample_rate, flux=flux)) * sample_rate / len(mono)
 
     # dynamic range
     if result.peak > 0 and result.rms > 0:

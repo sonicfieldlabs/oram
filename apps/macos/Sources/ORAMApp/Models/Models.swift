@@ -50,7 +50,7 @@ struct Health: Decodable {
     }
 }
 
-struct MasterWriterState: Decodable {
+struct MasterWriterState: Decodable, Equatable {
     let finishing: Bool?
     let path: String?
     let error: String
@@ -64,7 +64,7 @@ struct MasterWriterState: Decodable {
     }
 }
 
-struct GenerationJob: Decodable, Identifiable {
+struct GenerationJob: Decodable, Identifiable, Equatable {
     let id: String
     let state: String
     let message: String
@@ -80,13 +80,46 @@ struct GenerationJob: Decodable, Identifiable {
     }
 }
 
-struct LogEvent: Decodable, Identifiable {
+struct LogEvent: Decodable, Identifiable, Equatable {
     let id: String
     let message: String
     let time: Double?
 }
 
-struct EngineState: Decodable {
+struct EngineState: Decodable, Equatable {
+    static func == (lhs: EngineState, rhs: EngineState) -> Bool {
+        // Structural equality: intentionally excludes volatile meter/clock fields
+        // (inputLevel, outputLevel, recordingSeconds, masterRecordingSeconds)
+        // which are routed through LiveMeters.
+        lhs.logEvents == rhs.logEvents
+            && lhs.recordingFinishing == rhs.recordingFinishing
+            && lhs.inputAvailable == rhs.inputAvailable
+            && lhs.jobs == rhs.jobs
+            && lhs.generationRevision == rhs.generationRevision
+            && lhs.version == rhs.version
+            && lhs.mode == rhs.mode
+            && lhs.scene == rhs.scene
+            && lhs.sampleRate == rhs.sampleRate
+            && lhs.blockSize == rhs.blockSize
+            && lhs.sessionDir == rhs.sessionDir
+            && lhs.libraryDir == rhs.libraryDir
+            && lhs.selectedLayer == rhs.selectedLayer
+            && lhs.audioRunning == rhs.audioRunning
+            && lhs.recording == rhs.recording
+            && lhs.masterRecording == rhs.masterRecording
+            && lhs.masterWriter == rhs.masterWriter
+            && lhs.captureError == rhs.captureError
+            && lhs.inputMode == rhs.inputMode
+            && lhs.autoListen == rhs.autoListen
+            && lhs.gateway == rhs.gateway
+            && lhs.engineCount == rhs.engineCount
+            && lhs.canUndo == rhs.canUndo
+            && lhs.canRedo == rhs.canRedo
+            && lhs.undoLabel == rhs.undoLabel
+            && lhs.redoLabel == rhs.redoLabel
+            && lhs.layers == rhs.layers
+            && lhs.log == rhs.log
+    }
     var logEvents: [LogEvent]? = nil
     var recordingSeconds: Double? = nil
     var recordingFinishing: Bool? = nil
@@ -183,7 +216,46 @@ struct LayerInpaintRegion: Decodable, Equatable {
     }
 }
 
-struct LayerState: Decodable, Identifiable {
+struct LayerState: Decodable, Identifiable, Equatable {
+    static func == (lhs: LayerState, rhs: LayerState) -> Bool {
+        // Structural equality: intentionally excludes volatile playheadPct
+        // which is routed through LiveMeters.
+        lhs.id == rhs.id
+            && lhs.slot == rhs.slot
+            && lhs.name == rhs.name
+            && lhs.state == rhs.state
+            && lhs.sourceType == rhs.sourceType
+            && lhs.layerMode == rhs.layerMode
+            && lhs.oneShot == rhs.oneShot
+            && lhs.playbackEnded == rhs.playbackEnded
+            && lhs.duration == rhs.duration
+            && lhs.muted == rhs.muted
+            && lhs.solo == rhs.solo
+            && lhs.volume == rhs.volume
+            && lhs.pan == rhs.pan
+            && lhs.playbackReverse == rhs.playbackReverse
+            && lhs.effects == rhs.effects
+            && lhs.isGenerated == rhs.isGenerated
+            && lhs.generationPrompt == rhs.generationPrompt
+            && lhs.parentLayerID == rhs.parentLayerID
+            && lhs.generationDepth == rhs.generationDepth
+            && lhs.listeningRoute == rhs.listeningRoute
+            && lhs.generationEngine == rhs.generationEngine
+            && lhs.waveformRevision == rhs.waveformRevision
+            && (lhs.waveformRevision != nil || lhs.waveform == rhs.waveform)
+            && lhs.loopEnabled == rhs.loopEnabled
+            && lhs.loopStartPct == rhs.loopStartPct
+            && lhs.loopEndPct == rhs.loopEndPct
+            && lhs.loopStartSeconds == rhs.loopStartSeconds
+            && lhs.loopEndSeconds == rhs.loopEndSeconds
+            && lhs.loopFadeInPct == rhs.loopFadeInPct
+            && lhs.loopFadeOutPct == rhs.loopFadeOutPct
+            && lhs.loopFadeInLoopPct == rhs.loopFadeInLoopPct
+            && lhs.loopFadeOutLoopPct == rhs.loopFadeOutLoopPct
+            && lhs.loopFadeInSeconds == rhs.loopFadeInSeconds
+            && lhs.loopFadeOutSeconds == rhs.loopFadeOutSeconds
+            && lhs.inpaintRegions == rhs.inpaintRegions
+    }
     var oneShot: Bool? = nil
     var playbackEnded: Bool? = nil
     let id: String

@@ -43,7 +43,7 @@ _KS_MINOR: np.ndarray = np.array(
 def _to_mono(buffer: np.ndarray) -> np.ndarray:
     from oram.ears.analyzer import analysis_mono
 
-    return analysis_mono(buffer)[0].astype(np.float64) if len(buffer) else np.empty(0)
+    return analysis_mono(buffer)[0] if len(buffer) else np.empty(0, dtype=np.float32)
 
 
 def hz_to_note(hz: float) -> str:
@@ -168,11 +168,11 @@ def detect_pitch(
 def estimate_bpm(
     mono: np.ndarray, sample_rate: int, *, flux: np.ndarray | None = None
 ) -> tuple[float, float]:
-    """BPM estimation via onset autocorrelation.
+    """BPM estimation via onset autocorrelation with parabolic peak refinement.
 
-    computes spectral flux onset envelope, then searches its
-    autocorrelation for periodicity in the 40–220 BPM range.
-    returns (bpm, confidence).
+    Finds local autocorrelation peaks in 40–220 BPM, refines lag positions via
+    3-point parabolic interpolation, and prefers the earliest strong peak under
+    a gentle musical tempo prior (75–160 BPM) to avoid half-tempo octave errors.
     """
     hop = 512
     if flux is None:
@@ -181,64 +181,105 @@ def estimate_bpm(
         return (0.0, 0.0)
 
     # normalize flux
-    flux = flux - np.mean(flux)
-    std = np.std(flux)
+    centered = flux - np.mean(flux, dtype=np.float64)
+    std = float(np.std(centered, dtype=np.float64))
     if std < 1e-12:
         return (0.0, 0.0)
-    flux = flux / std
+    norm_flux = centered / std
 
     # autocorrelation of onset envelope
-    n = len(flux)
-    fft_size = 1
-    while fft_size < 2 * n:
-        fft_size *= 2
-    fft_flux = np.fft.rfft(flux, fft_size)
-    acf = np.fft.irfft(fft_flux * np.conj(fft_flux))[:n]
+    n = len(norm_flux)
+    fft_size = 1 << (2 * n - 1).bit_length()
+    fft_flux = np.fft.rfft(norm_flux, fft_size)
+    acf = np.fft.irfft(fft_flux * np.conj(fft_flux), fft_size)[:n]
 
-    if acf[0] < 1e-12:
+    if not np.isfinite(acf[0]) or acf[0] < 1e-12:
         return (0.0, 0.0)
     acf = acf / acf[0]
 
     # onset envelope frame rate
-    frame_rate = sample_rate / hop  # frames per second
+    frame_rate = sample_rate / hop
 
-    # BPM range → lag range in frames
-    #   BPM = 60 * frame_rate / lag  →  lag = 60 * frame_rate / BPM
-    min_lag = max(1, int(np.ceil(60.0 * frame_rate / 220.0)))
-    max_lag = min(n - 1, int(60.0 * frame_rate / 40.0))
-
-    if min_lag >= max_lag:
+    # Search local maxima in [40, 220] BPM with 1-frame margins for parabolic fit
+    lo = max(2, int(np.ceil(60.0 * frame_rate / 220.0)))
+    hi = min(n - 2, int(60.0 * frame_rate / 40.0))
+    if hi <= lo:
         return (0.0, 0.0)
 
-    search = acf[min_lag:max_lag + 1]
-    if len(search) == 0:
+    peaks = np.flatnonzero(
+        (acf[lo:hi + 1] > acf[lo - 1:hi]) & (acf[lo:hi + 1] >= acf[lo + 1:hi + 2])
+    ) + lo
+    if not len(peaks):
         return (0.0, 0.0)
 
-    peak_idx = int(np.argmax(search))
-    confidence = float(search[peak_idx])
+    # 3-point parabolic interpolation around every local peak
+    left = acf[peaks - 1]
+    mid = acf[peaks]
+    right = acf[peaks + 1]
+    denom = left - 2.0 * mid + right
+    curved = np.abs(denom) > 1e-12
+    offset = np.where(curved, 0.5 * (left - right) / np.where(curved, denom, 1.0), 0.0)
+    offset = np.clip(offset, -0.5, 0.5)
+    refined_lags = peaks.astype(np.float64) + offset
+    heights = mid + 0.25 * (right - left) * offset
+    bpms = 60.0 * frame_rate / refined_lags
 
-    if confidence < 0.2:
+    valid = (heights >= 0.2) & (bpms >= 40.0) & (bpms <= 220.0)
+    if not np.any(valid):
         return (0.0, 0.0)
+    heights = heights[valid]
+    bpms = bpms[valid]
 
-    lag = peak_idx + min_lag
-    if lag == 0:
-        return (0.0, 0.0)
+    # Gentle musical tempo prior: flat 1.0 in [75, 160] BPM, slight taper outside
+    prior = np.ones_like(bpms)
+    low_mask = bpms < 75.0
+    high_mask = bpms > 160.0
+    prior[low_mask] = 0.88 + 0.12 * (bpms[low_mask] - 40.0) / 35.0
+    prior[high_mask] = 0.88 + 0.12 * (220.0 - bpms[high_mask]) / 60.0
 
-    bpm = float(60.0 * frame_rate / lag)
-    return (bpm, min(confidence, 1.0))
+    # Earliest strong peak (peaks are already sorted by ascending lag = descending BPM)
+    scores = heights * prior
+    best_score = float(scores.max())
+    chosen = int(np.flatnonzero(scores >= best_score * 0.80)[0])
+    return (float(bpms[chosen]), float(np.clip(heights[chosen], 0.0, 1.0)))
 
 
 # ── harmonic extraction ──────────────────────────────────────────────
 
-def _spectrum(mono, sample_rate):
-    """Share a single DC-corrected transform for pitch-class and band analysis."""
-    window = np.hanning(len(mono))
-    windowed = np.subtract(mono, np.mean(mono, dtype=np.float64), dtype=np.float64)
-    windowed *= window
-    del window
-    magnitude = np.abs(np.fft.rfft(windowed))
-    del windowed
-    return np.fft.rfftfreq(len(mono), 1.0 / sample_rate), magnitude
+def _spectrum(mono: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
+    """Bounded Welch/STFT magnitude spectrum with O(1) memory."""
+    n = len(mono)
+    mean = float(np.mean(mono, dtype=np.float64))
+    if n <= 16384:
+        size = 1 << (n - 1).bit_length()
+        window = np.hanning(n)
+        windowed = np.subtract(mono, mean, dtype=np.float64)
+        windowed *= window
+        magnitude = np.abs(np.fft.rfft(windowed, n=size))
+        return np.fft.rfftfreq(size, 1.0 / sample_rate), magnitude
+
+    size = 16384
+    hop = size // 2
+    window = np.hanning(size)
+    power = np.zeros(size // 2 + 1, dtype=np.float64)
+    count = 0
+    frames = np.lib.stride_tricks.sliding_window_view(mono, size)[::hop]
+    for i in range(0, len(frames), 16):
+        batch = np.subtract(frames[i:i + 16], mean, dtype=np.float64)
+        batch *= window
+        spec = np.fft.rfft(batch, axis=1)
+        power += np.einsum("ij,ij->j", spec.real, spec.real)
+        power += np.einsum("ij,ij->j", spec.imag, spec.imag)
+        count += len(batch)
+    rem_start = len(frames) * hop
+    if rem_start < n and n - rem_start >= 256:
+        tail = np.subtract(mono[rem_start:], mean, dtype=np.float64)
+        tail *= np.hanning(len(tail))
+        spec = np.fft.rfft(tail, n=size)
+        power += spec.real * spec.real + spec.imag * spec.imag
+        count += 1
+    magnitude = np.sqrt(power / max(1, count))
+    return np.fft.rfftfreq(size, 1.0 / sample_rate), magnitude
 
 
 def extract_harmonics(
@@ -264,9 +305,11 @@ def extract_harmonics(
         if target_hz > nyquist:
             break
 
-        # ±5% search window
-        lo = target_hz * 0.95
-        hi = target_hz * 1.05
+        # ±5% search window (at least 1 FFT bin half-width for low notes at high SR)
+        bin_hz = float(freqs[1]) if len(freqs) > 1 else 0.0
+        half_span = max(target_hz * 0.05, bin_hz)
+        lo = target_hz - half_span
+        hi = target_hz + half_span
         left = np.searchsorted(freqs, lo)
         right = np.searchsorted(freqs, hi, side="right")
         if right <= left:
@@ -369,9 +412,13 @@ def estimate_key(
 
     chroma = np.zeros(12, dtype=np.float64)
 
-    # accumulate energy into chroma bins
-    # only use frequencies between ~32 Hz (C1) and ~4200 Hz (C8)
+    # accumulate energy from spectral local peaks into chroma bins so a single
+    # low tone's Hann mainlobe cannot bleed across adjacent semitones
     valid = (freqs >= 32.0) & (freqs <= 4200.0)
+    if len(magnitudes) >= 3:
+        is_peak = np.zeros(len(magnitudes), dtype=bool)
+        is_peak[1:-1] = (magnitudes[1:-1] > magnitudes[:-2]) & (magnitudes[1:-1] >= magnitudes[2:])
+        valid &= is_peak
     valid_freqs = freqs[valid]
     valid_mags = magnitudes[valid]
 
@@ -443,13 +490,18 @@ class MusicalFeatures:
 
 
 def extract_musical_features(
-    buffer: np.ndarray, sample_rate: int
+    buffer: np.ndarray,
+    sample_rate: int,
+    *,
+    mono: np.ndarray | None = None,
+    flux: np.ndarray | None = None,
 ) -> MusicalFeatures:
     """extract all musical features from an audio buffer."""
     if buffer.size == 0:
         return MusicalFeatures()
 
-    mono = _to_mono(buffer)
+    if mono is None:
+        mono = _to_mono(buffer)
 
     features = MusicalFeatures()
 
@@ -459,8 +511,9 @@ def extract_musical_features(
     )
 
     # Onsets and tempo share one flux pass. The remaining measurements
-    # read a common spectrum instead of transforming the whole take again.
-    flux = _spectral_flux_envelope(mono, sample_rate)
+    # read a common bounded spectrum instead of transforming the whole take again.
+    if flux is None:
+        flux = _spectral_flux_envelope(mono, sample_rate)
     features.bpm, features.bpm_confidence = estimate_bpm(mono, sample_rate, flux=flux)
     spectrum = _spectrum(mono, sample_rate) if len(mono) >= 256 else None
 
