@@ -845,6 +845,9 @@ def test_p0_storage_retention_protects_imports_durable_symlinks_and_recent_resul
         )
         sa3_store.jobs[old_eph_job]["status"] = "done"
         sa3_store.jobs[old_eph_job]["completed_at"] = ancient
+        old_meta_obj = json.loads(old_eph_meta.read_text(encoding="utf-8"))
+        old_meta_obj["completed_at"] = ancient
+        old_eph_meta.write_text(json.dumps(old_meta_obj), encoding="utf-8")
         os.utime(old_eph_wav, (ancient, ancient))
         os.utime(old_eph_meta, (ancient, ancient))
 
@@ -912,9 +915,12 @@ def test_p0_storage_retention_protects_imports_durable_symlinks_and_recent_resul
         assert ext_link.is_symlink() and external_target.exists()
         assert internal_link.is_symlink() and durable_wav.exists()
 
-        # Once the newly completed ephemeral job ages past grace (both in-memory and on disk),
+        # Once the newly completed ephemeral job ages past grace (both in-memory and persisted metadata),
         # byte-cap eviction removes it cleanly, while imports, durable renders, and symlinks remain intact.
         sa3_store.jobs[fresh_job]["completed_at"] = ancient
+        fresh_meta_obj = json.loads(fresh_meta.read_text(encoding="utf-8"))
+        fresh_meta_obj["completed_at"] = ancient
+        fresh_meta.write_text(json.dumps(fresh_meta_obj), encoding="utf-8")
         os.utime(fresh_wav, (ancient, ancient))
         os.utime(fresh_meta, (ancient, ancient))
         deleted = sa3_store.evict_outputs(max_bytes=512, ttl_seconds=60.0)
@@ -1756,3 +1762,149 @@ def test_astra_reaudit_storage_ownership_cleanup_grace_cancel_and_malformed_meta
     )
     assert storage.get_job(job_id).status == "cancelled"
     evict_spy.assert_not_called()
+
+
+def test_astra_final_storage_authoritative_ownership_grace_and_turnover_cancel(sa3_store):
+    """Verify every remaining edge case from Astra's 2nd pre-push re-audit."""
+    from oram_sa3_server.schemas import GenerationResult as Sa3GenerationResult
+    from oram_sa3_server.storage import MAX_TRACKED_JOBS, StorageManager
+
+    storage = sa3_store
+    storage.settings.max_output_bytes = 1
+    storage.settings.retention_ttl_seconds = 60.0
+    storage.ensure_dirs()
+    old_ts = time.time() - 3600.0
+
+    # 1. [P0] Replacement audio placed at evicted path without a sidecar must NEVER be deleted.
+    j1 = storage.new_job("text-to-audio", {"prompt": "ephem", "ephemeral": True})
+    wav1 = storage.audio_dir / "reused_name.wav"
+    meta1 = storage.metadata_dir / "reused_name.json"
+    wav1.write_bytes(b"old-ephem" * 100)
+    meta1.write_text(
+        json.dumps(
+            {
+                "ephemeral": True,
+                "job_id": j1,
+                "output_audio_path": storage.relative_path(wav1),
+                "completed_at": old_ts,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(wav1, (old_ts, old_ts))
+    os.utime(meta1, (old_ts, old_ts))
+    storage.update_job(
+        j1,
+        status="done",
+        audio_files=[storage.relative_path(wav1)],
+        metadata_files=[storage.relative_path(meta1)],
+    )
+    assert storage.evict_outputs(max_bytes=1, ttl_seconds=60.0, recent_grace_seconds=0.0) == 2
+    assert not wav1.exists() and not meta1.exists()
+
+    # Now user places unrelated recording at the same path with NO sidecar:
+    wav1.write_bytes(b"unrelated-replacement" * 100)
+    os.utime(wav1, (old_ts, old_ts))
+    assert storage.evict_outputs(max_bytes=1, ttl_seconds=60.0, recent_grace_seconds=0.0) == 0
+    assert wav1.exists(), "replacement audio without sidecar must never be evicted via stale job refs"
+
+    # 2. [P0] cleanup_job_artifacts refuses unbacked audio AND conflicting sidecar claiming a durable import.
+    unbacked = storage.audio_dir / "unbacked.wav"
+    unbacked.write_bytes(b"keep-me" * 20)
+    j_unbacked = storage.new_job("text-to-audio", {"ephemeral": True}, status="done")
+    storage.update_job(j_unbacked, audio_files=[storage.relative_path(unbacked)], metadata_files=[])
+    assert storage.cleanup_job_artifacts(j_unbacked) == 0
+    assert unbacked.exists()
+
+    imp_wav = storage.audio_dir / "durable_imp.wav"
+    imp_wav.write_bytes(b"durable-import" * 20)
+    imp_meta = storage.metadata_dir / "durable_imp.json"
+    imp_meta.write_text(
+        json.dumps(
+            {
+                "ephemeral": False,
+                "imported": True,
+                "mode": "audio-import",
+                "output_audio_path": storage.relative_path(imp_wav),
+            }
+        ),
+        encoding="utf-8",
+    )
+    conflict_meta = storage.metadata_dir / "conflict_other_stem.json"
+    conflict_meta.write_text(
+        json.dumps(
+            {
+                "ephemeral": True,
+                "output_audio_path": storage.relative_path(imp_wav),
+            }
+        ),
+        encoding="utf-8",
+    )
+    j_conflict = storage.new_job("text-to-audio", {"ephemeral": True}, status="done")
+    storage.update_job(
+        j_conflict,
+        audio_files=[storage.relative_path(imp_wav)],
+        metadata_files=[storage.relative_path(conflict_meta)],
+    )
+    assert storage.cleanup_job_artifacts(j_conflict) == 0
+    assert imp_wav.exists() and imp_meta.exists() and conflict_meta.exists()
+
+    # 3. [P1] Persisted completed_at wins over older st_mtime and stamps all items in a slow batch.
+    batch_job = storage.new_job("text-to-audio", {"ephemeral": True}, status="running")
+    b1_wav, b1_meta = storage.audio_dir / "batch_01.wav", storage.metadata_dir / "batch_01.json"
+    b2_wav, b2_meta = storage.audio_dir / "batch_02.wav", storage.metadata_dir / "batch_02.json"
+    for w, m in ((b1_wav, b1_meta), (b2_wav, b2_meta)):
+        w.write_bytes(b"B" * 200)
+        m.write_text(
+            json.dumps({"ephemeral": True, "output_audio_path": storage.relative_path(w), "completed_at": old_ts}),
+            encoding="utf-8",
+        )
+        os.utime(w, (old_ts, old_ts))
+        os.utime(m, (old_ts, old_ts))
+    storage.record_result(
+        Sa3GenerationResult(
+            job_id=batch_job,
+            status="done",
+            audio_files=[storage.relative_path(b1_wav), storage.relative_path(b2_wav)],
+            metadata_files=[storage.relative_path(b1_meta), storage.relative_path(b2_meta)],
+            provider="mock",
+            model="mock-v1",
+            mode="text-to-audio",
+            ephemeral=True,
+        )
+    )
+    # Even after older st_mtime and storage restart, both batch items stay protected by stamped completed_at.
+    os.utime(b1_meta, (old_ts, old_ts))
+    restarted = StorageManager(storage.settings)
+    restarted.evict_outputs(max_bytes=1, ttl_seconds=60.0, recent_grace_seconds=300.0)
+    assert b1_wav.exists() and b1_meta.exists()
+    assert b2_wav.exists() and b2_meta.exists()
+    assert json.loads(b1_meta.read_text(encoding="utf-8"))["job_id"] == batch_job
+
+    # 4. [P1] Cancellation survives >500-job turnover while worker is still active.
+    slow_id = storage.new_job("text-to-audio", {"ephemeral": True}, status="running")
+    storage.create_cancel_event(slow_id)
+    ok, status = storage.cancel_job(slow_id, error="cancelled")
+    assert ok is True and status == "cancelled"
+    for i in range(MAX_TRACKED_JOBS + 25):
+        tid = storage.new_job("text-to-audio", {"prompt": f"turn-{i}"}, status="done")
+        storage.update_job(tid, status="done")
+    assert storage.get_job(slow_id) is None  # evicted from bounded self.jobs
+    assert storage.is_job_cancelled(slow_id) is True  # still remembered while worker active!
+    evict_spy = Mock()
+    storage.evict_outputs = evict_spy  # type: ignore[method-assign]
+    storage.record_result(
+        Sa3GenerationResult(
+            job_id=slow_id,
+            status="done",
+            audio_files=[],
+            metadata_files=[],
+            provider="mock",
+            model="mock-v1",
+            mode="text-to-audio",
+            ephemeral=True,
+        )
+    )
+    assert storage.get_job(slow_id) is None  # must NOT be recreated as done
+    evict_spy.assert_not_called()
+    storage.clear_job_cancel(slow_id)

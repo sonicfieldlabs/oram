@@ -51,7 +51,7 @@ Key guarantees established in [Phases 0–8](README.md), [PR #34](AUDIO_GENERATI
 
 | Suite / check | Baseline (`origin/main@932ce95`) | Revised (with PR #35 + Astra fixes) | Delta |
 | --- | --- | --- | --- |
-| Python `pytest` (full) | 1,311 passed, 1 skipped (1,293 on `88e75f1` + 18 on `932ce95`) | **1,441 passed**, 0 failed, 1 skipped (external Auditum pkg) | **+130 passing tests** |
+| Python `pytest` (full) | 1,311 passed, 1 skipped (1,293 on `88e75f1` + 18 on `932ce95`) | **1,442 passed**, 0 failed, 1 skipped (external Auditum pkg) | **+131 passing tests** |
 | Dashboard JS (`node --check` + `node --test`) | 29 passed (`236.8 ms`) | **32 passed**, 0 failed (`113.3 ms`) | +3 tests |
 | macOS Swift (`swift test`, SDK 26.5, `--build-system native`) | 2 passed (`0.022s` run; `135.5s` clean build) | **8 passed**, 0 failed | +6 tests |
 | Native C++ Release CTest (`ORAMCoreTests` w/ `ORAM_LOCK_AUDIT=ON`, `ORAMProcessorTests`, `ORAMAUSmoke`, `ORAMVST3Smoke`) | 6/6 existing targets | **6/6 passed** (`2.97s`; 0 ORAM warnings; lock audit: 0 heap changes, `0.0011 ms` max hold) | Existing targets + new core/processor assertions |

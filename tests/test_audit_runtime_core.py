@@ -912,3 +912,26 @@ def test_astra_reaudit_grammar_hyphens_units_and_reverse_prompt():
 
     a5 = parser.parse("reverse layer 2")
     assert isinstance(a5, ApplyEffectAction) and a5.effect == "reverse" and a5.target == 2
+
+    a6 = parser.parse("add speed 0.5")
+    assert isinstance(a6, ApplyEffectAction) and a6.effect == "speed" and a6.parameters.speed == 0.5
+
+    a7 = parser.parse("add low pass 800 hz q 1")
+    assert (
+        isinstance(a7, ApplyEffectAction)
+        and a7.effect == "lowpass"
+        and a7.parameters.cutoff_hz == 800.0
+        and a7.parameters.q == 1.0
+    )
+
+    a8 = parser.parse("add pitch layer 2 up 5")
+    assert isinstance(a8, ApplyEffectAction) and a8.effect == "pitch" and a8.target == 2 and a8.parameters.semitones == 5.0
+
+    a9 = parser.parse("add a reverse to layer 2")
+    assert isinstance(a9, ApplyEffectAction) and a9.effect == "reverse" and a9.target == 2
+
+    a10 = parser.parse("reverse layer 2.")
+    assert isinstance(a10, ApplyEffectAction) and a10.effect == "reverse" and a10.target == 2
+
+    a11 = parser.parse("add pitch -1.5 semitones")
+    assert isinstance(a11, ApplyEffectAction) and a11.effect == "pitch" and a11.parameters.semitones == -1.5

@@ -72,8 +72,9 @@ class ExtractedEntities:
 def normalize(text: str) -> str:
     """normalize command text: lowercase, strip punctuation, collapse whitespace."""
     text = text.lower().strip()
-    text = re.sub(r"[^\w\s.-]", "", text)
+    text = re.sub(r"[^\w\s.+-]", "", text)
     text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\.+$", "", text).strip()
     return text
 
 
@@ -132,14 +133,14 @@ def extract_entities(text: str) -> ExtractedEntities:
             entities.bars = int(WORD_NUMBERS[val])
 
     # extract semitones
-    semi_match = re.search(r"(-?\w+)\s+semitones?", text)
+    semi_match = re.search(r"([+-]?\d+(?:\.\d+)?|[a-z]+)\s+(?:semitones?|st)\b", text)
     if semi_match:
         val = _number_from_token(semi_match.group(1))
         if val is not None:
             entities.semitones = val
     elif re.search(r"\bpitch\b", text):
         pitch_num = re.search(
-            r"\bpitch\b(?:\s+(?:it|this|to|on|layer\s+\w+|up|down))*\s+(-?\d+(?:\.\d+)?)\b",
+            r"\bpitch\b(?:\s+(?:it|this|to|on|by|layer\s+\w+|up|down|shift))*\s+([+-]?\d+(?:\.\d+)?)\b",
             text,
         )
         if pitch_num:
@@ -391,13 +392,24 @@ _BITCRUSH_FX_RE = re.compile(
 
 _PITCH_FX_RE = re.compile(
     rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)?pitch"
-    rf"(?:\s+(?:up|down|shift))?"
-    rf"(?:\s+(?:on|to)\s+layer\s+\w+)?"
-    rf"(?:\s+(?:by\s+)?[+-]?\d+(?:\.\d+)?\s*(?:semitones?|st)?)?"
+    rf"(?:\s+(?:it|this|on|to|by|layer\s+\w+|up|down|shift))*"
+    rf"(?:\s+[+-]?\d+(?:\.\d+)?(?:\s*(?:semitones?|st))?)?"
+    rf"{_FX_SUFFIX}$"
+)
+_SPEED_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:(?:half|double)\s+speed|speed(?:\s+layer\s+\w+)?(?:\s+ratio)?\s+{_NUM}){_FX_SUFFIX}$"
+)
+_FILTER_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)?"
+    rf"(?:filter(?:\s+layer\s+\w+)?\s+)?"
+    rf"(?:low[\s-]*pass|high[\s-]*pass|band[\s-]*pass)(?:\s+filter)?"
+    rf"{_FX_SUFFIX}"
+    rf"(?:\s+(?:at\s+)?{_NUM}(?:\s*(?:hz|hertz))?)?"
+    rf"(?:\s+q\s+{_NUM})?"
     rf"{_FX_SUFFIX}$"
 )
 _REVERSE_FX_RE = re.compile(
-    rf"^{_FX_PREFIX}(?:reverse|reversed){_FX_SUFFIX}$"
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|)?(?:reverse|reversed){_FX_SUFFIX}$"
 )
 
 
@@ -408,7 +420,6 @@ def _is_explicit_fx(text: str) -> bool:
             text,
             r"ping[\s-]*pong\s+delay", "delay", "echo", "chorus", "flanger?", "phaser?",
             "stutter", "glitch", "reverb",
-            r"low[\s-]*pass(?:\s+filter)?", r"high[\s-]*pass(?:\s+filter)?", r"band[\s-]*pass(?:\s+filter)?",
             r"fade[\s-]+in", r"fade[\s-]+out", r"trim\s+(?:the\s+)?(?:start|beginning|end)",
             r"spatial\s+(?:near|far|wide)", r"stereo\s+wide", r"stretch\s+breathe",
             "granular", "normalize", "normalise",
@@ -416,6 +427,8 @@ def _is_explicit_fx(text: str) -> bool:
         or _DISTORT_FX_RE.match(text)
         or _BITCRUSH_FX_RE.match(text)
         or _PITCH_FX_RE.match(text)
+        or _SPEED_FX_RE.match(text)
+        or _FILTER_FX_RE.match(text)
         or _REVERSE_FX_RE.match(text)
     )
 
