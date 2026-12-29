@@ -279,3 +279,128 @@ private final class RecordingDaemon: URLProtocol, @unchecked Sendable {
     #expect(stamp2 != stamp1)
     #expect(DaemonManager.directExecutable(venvDir: venv, expectedStamp: stamp2) == nil)
 }
+
+@Test func daemonStampInvalidatesOnSourceAndBuildIdentityChanges() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let srcDir = root.appendingPathComponent("src/oram", isDirectory: true)
+    let venv = root.appendingPathComponent("venv", isDirectory: true)
+    let bin = venv.appendingPathComponent("bin", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+
+    try "[project]\nversion = \"0.4.3\"\n".write(to: root.appendingPathComponent("pyproject.toml"), atomically: true, encoding: .utf8)
+    try "lock-v1".write(to: root.appendingPathComponent("uv.lock"), atomically: true, encoding: .utf8)
+    let pyFile = srcDir.appendingPathComponent("cli.py")
+    try "VERSION_IMPL = 1\n".write(to: pyFile, atomically: true, encoding: .utf8)
+
+    let oramBin = bin.appendingPathComponent("oram")
+    try "#!/bin/sh\nexit 0\n".write(to: oramBin, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oramBin.path)
+
+    let stamp1 = DaemonManager.expectedStamp(root: root, buildIdentity: "bv:100|exe:1024:1.0")
+    #expect(stamp1 != nil)
+    DaemonManager.writeStamp(stamp1, venvDir: venv)
+    #expect(DaemonManager.directExecutable(venvDir: venv, expectedStamp: stamp1) == oramBin)
+
+    // Mutate Python source with identical pyproject.toml version and uv.lock
+    try "VERSION_IMPL = 2\n".write(to: pyFile, atomically: true, encoding: .utf8)
+    let stamp2 = DaemonManager.expectedStamp(root: root, buildIdentity: "bv:100|exe:1024:1.0")
+    #expect(stamp2 != stamp1)
+    #expect(DaemonManager.directExecutable(venvDir: venv, expectedStamp: stamp2) == nil)
+
+    // Re-stamp after source change, then mutate build identity with identical files
+    DaemonManager.writeStamp(stamp2, venvDir: venv)
+    #expect(DaemonManager.directExecutable(venvDir: venv, expectedStamp: stamp2) == oramBin)
+
+    let stamp3 = DaemonManager.expectedStamp(root: root, buildIdentity: "bv:101|exe:2048:2.0")
+    #expect(stamp3 != stamp2)
+    #expect(DaemonManager.directExecutable(venvDir: venv, expectedStamp: stamp3) == nil)
+}
+
+@Test @MainActor func directLaunchFailureInvalidatesStampAndFallsBackToUV() async throws {
+    let port = 12348
+    RecordingDaemon.reset(port: port)
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let venv = root.appendingPathComponent("venv", isDirectory: true)
+    let bin = venv.appendingPathComponent("bin", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+
+    try "[project]\nversion = \"0.4.3\"\n".write(to: root.appendingPathComponent("pyproject.toml"), atomically: true, encoding: .utf8)
+    try "lock-v1".write(to: root.appendingPathComponent("uv.lock"), atomically: true, encoding: .utf8)
+
+    // Broken direct executable that exits immediately before becoming healthy
+    let oramBin = bin.appendingPathComponent("oram")
+    let directMarker = root.appendingPathComponent("direct-ran")
+    try "#!/bin/sh\necho ran > \"\(directMarker.path)\"\nexit 1\n".write(to: oramBin, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oramBin.path)
+
+    let stamp = DaemonManager.expectedStamp(root: root, buildIdentity: "bv:100")
+    DaemonManager.writeStamp(stamp, venvDir: venv)
+    let stampURL = venv.appendingPathComponent(".oram-stamp")
+    #expect(FileManager.default.fileExists(atPath: stampURL.path))
+
+    let discoveryFile = root.appendingPathComponent("oram-daemon.json")
+    let fallbackMarker = root.appendingPathComponent("fallback-ran")
+    let stampAbsentMarker = root.appendingPathComponent("stamp-absent-before-fallback")
+    let fakeUV = root.appendingPathComponent("fake-uv.sh")
+    let fakeUVScript = """
+    #!/bin/sh
+    echo fallback > "\(fallbackMarker.path)"
+    if [ ! -f "\(stampURL.path)" ]; then
+      echo absent > "\(stampAbsentMarker.path)"
+    fi
+    cat > "\(discoveryFile.path)" <<'EOF'
+    {"pid":1,"host":"127.0.0.1","port":\(port),"started_at":"","version":"0.4.3","auth_token_configured":true,"metadata_path":"","auth":{"enabled":true,"token":"tok"}}
+    EOF
+    sleep 5
+    """
+    try fakeUVScript.write(to: fakeUV, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeUV.path)
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RecordingDaemon.self]
+    let client = DaemonClient(session: URLSession(configuration: config), discoveryFile: discoveryFile)
+
+    let manager = DaemonManager()
+    let outcome = await manager.launchWithDirectFallback(
+        root: root,
+        venvDir: venv,
+        stamp: stamp,
+        environment: ProcessInfo.processInfo.environment,
+        fallbackCommand: DaemonManager.LaunchCommand(executableURL: fakeUV, arguments: []),
+        waitTimeoutMs: 3_000,
+        client: client
+    )
+    await manager.stop(client: client)
+
+    #expect(outcome.status == "connected")
+    #expect(outcome.health?.version == "0.4.3")
+    #expect(FileManager.default.fileExists(atPath: directMarker.path))
+    #expect(FileManager.default.fileExists(atPath: fallbackMarker.path))
+    #expect(FileManager.default.fileExists(atPath: stampAbsentMarker.path))
+    // Once fallback succeeds, .oram-stamp is re-written
+    #expect(DaemonManager.directExecutable(venvDir: venv, expectedStamp: stamp) == oramBin)
+
+    // Also verify spawn failure (broken shebang) invalidates stamp and does not re-write when fallback fails
+    try "#!/nonexistent/oram-interpreter\n".write(to: oramBin, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oramBin.path)
+    let failingFallback = root.appendingPathComponent("failing-uv.sh")
+    try "#!/bin/sh\nexit 1\n".write(to: failingFallback, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failingFallback.path)
+    try? FileManager.default.removeItem(at: discoveryFile)
+
+    let failOutcome = await manager.launchWithDirectFallback(
+        root: root,
+        venvDir: venv,
+        stamp: stamp,
+        environment: ProcessInfo.processInfo.environment,
+        fallbackCommand: DaemonManager.LaunchCommand(executableURL: failingFallback, arguments: []),
+        waitTimeoutMs: 1_000,
+        client: client
+    )
+    #expect(failOutcome.health == nil)
+    #expect(!FileManager.default.fileExists(atPath: stampURL.path))
+    #expect(DaemonManager.directExecutable(venvDir: venv, expectedStamp: stamp) == nil)
+}

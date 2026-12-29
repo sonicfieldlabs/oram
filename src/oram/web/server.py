@@ -29,6 +29,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.websockets import WebSocketState
 
 from oram import __version__
 from oram.audio.importer import MAX_UPLOAD_BYTES
@@ -696,6 +697,38 @@ async def _handle_ws_message(ws: WebSocket, msg: dict[str, Any]) -> None:
         await ws.send_text(json.dumps({"type": "generate_result", **result}))
 
 
+_WS_RESULT_TYPES = {
+    "command": "command_result",
+    "listen": "listen_result",
+    "generate": "generate_result",
+}
+
+
+def _ws_is_connected(ws: WebSocket) -> bool:
+    return (
+        ws.client_state == WebSocketState.CONNECTED
+        and ws.application_state == WebSocketState.CONNECTED
+    )
+
+
+async def _send_ws_error(ws: WebSocket, msg: dict[str, Any], *, error: str, message: str) -> bool:
+    """Send a structured error frame if the socket is still open. Returns False if disconnected."""
+    if not _ws_is_connected(ws):
+        return False
+    kind = msg.get("type") if isinstance(msg, dict) else None
+    reply_type = _WS_RESULT_TYPES.get(kind, "error")
+    try:
+        await ws.send_text(json.dumps({
+            "type": reply_type,
+            "status": "error",
+            "error": error,
+            "message": message,
+        }))
+        return True
+    except (RuntimeError, WebSocketDisconnect):
+        return False
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     """bidirectional websocket for state + commands."""
@@ -728,8 +761,30 @@ async def websocket_endpoint(ws: WebSocket):
             queued = await slow_queue.get()
             try:
                 await _handle_ws_message(ws, queued)
-            except (RuntimeError, WebSocketDisconnect):
+            except asyncio.CancelledError:
+                raise
+            except WebSocketDisconnect:
                 return
+            except RuntimeError:
+                if not _ws_is_connected(ws):
+                    return
+                logger.exception("websocket command runtime error")
+                if not await _send_ws_error(
+                    ws, queued, error="internal_error", message="websocket command failed",
+                ):
+                    return
+            except (ValueError, KeyError, TypeError):
+                logger.warning("invalid websocket message payload", exc_info=True)
+                if not await _send_ws_error(
+                    ws, queued, error="invalid_request", message="invalid websocket request",
+                ):
+                    return
+            except Exception:
+                logger.exception("websocket command worker error")
+                if not await _send_ws_error(
+                    ws, queued, error="internal_error", message="websocket command failed",
+                ):
+                    return
             finally:
                 slow_queue.task_done()
 
@@ -743,22 +798,31 @@ async def websocket_endpoint(ws: WebSocket):
             except json.JSONDecodeError:
                 continue
             if isinstance(msg, dict):
-                if not _handle_ws_fast_message(msg):
+                try:
+                    handled = _handle_ws_fast_message(msg)
+                except (ValueError, KeyError, TypeError):
+                    logger.warning("invalid fast websocket message payload", exc_info=True)
+                    handled = True
+                if not handled:
                     await slow_queue.put(msg)
     except WebSocketDisconnect:
         pass
     finally:
-        worker_task.cancel()
         try:
-            await worker_task
-        except asyncio.CancelledError:
-            pass
-        _state_gates.pop(ws, None)
-        pending = _state_sends.pop(ws, None)
-        if pending:
-            pending.cancel()
-        if ws in _connections:
-            _connections.remove(ws)
+            worker_task.cancel()
+            try:
+                await worker_task
+            except (asyncio.CancelledError, WebSocketDisconnect):
+                pass
+            except Exception:
+                logger.exception("websocket worker terminated unexpectedly")
+        finally:
+            _state_gates.pop(ws, None)
+            pending = _state_sends.pop(ws, None)
+            if pending:
+                pending.cancel()
+            if ws in _connections:
+                _connections.remove(ws)
 
 
 # ── recording ──

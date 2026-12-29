@@ -20,6 +20,11 @@ final class DaemonManager: @unchecked Sendable {
         let health: Health?
     }
 
+    struct LaunchCommand {
+        let executableURL: URL
+        let arguments: [String]
+    }
+
     func launchIfNeeded(client: DaemonClient) async -> String {
         await launchWithHealth(client: client).status
     }
@@ -40,23 +45,78 @@ final class DaemonManager: @unchecked Sendable {
         let support = Self.supportDirectory()
         let venvDir = support.appendingPathComponent("venv", isDirectory: true)
         let stamp = Self.expectedStamp(root: root)
-        let process = Process()
-        let usedDirectExecutable: Bool
+        let env = daemonEnvironment()
+        let fallback = fallbackLaunchCommand(root: root)
+
+        return await launchWithDirectFallback(
+            root: root,
+            venvDir: venvDir,
+            stamp: stamp,
+            environment: env,
+            fallbackCommand: fallback,
+            logHandleProvider: { self.daemonLogHandle() },
+            client: client
+        )
+    }
+
+    func launchWithDirectFallback(
+        root: URL,
+        venvDir: URL,
+        stamp: String?,
+        environment: [String: String],
+        fallbackCommand: LaunchCommand,
+        logHandleProvider: () -> FileHandle = { FileHandle.nullDevice },
+        waitTimeoutMs: UInt64 = 9_000,
+        client: DaemonClient
+    ) async -> LaunchOutcome {
         if let direct = Self.directExecutable(venvDir: venvDir, expectedStamp: stamp) {
-            process.executableURL = direct
-            process.arguments = directDaemonArguments()
-            usedDirectExecutable = true
-        } else {
-            let uv = bundledUV()
-            process.executableURL = uv ?? URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = uv == nil
-                ? ["uv"] + daemonArguments(root: root)
-                : daemonArguments(root: root)
-            usedDirectExecutable = false
+            let directCommand = LaunchCommand(
+                executableURL: direct,
+                arguments: directDaemonArguments()
+            )
+            let directOutcome = await runAndAwaitHealth(
+                command: directCommand,
+                root: root,
+                environment: environment,
+                logHandle: logHandleProvider(),
+                waitTimeoutMs: waitTimeoutMs,
+                client: client
+            )
+            if directOutcome.health != nil || directOutcome.status == Self.startingStatus {
+                return directOutcome
+            }
+            // Direct `.venv/bin/oram` failed to spawn or exited before becoming healthy:
+            // invalidate `.oram-stamp` and immediately retry via `uv run --locked --no-editable`.
+            Self.invalidateStamp(venvDir: venvDir)
         }
+
+        let fallbackOutcome = await runAndAwaitHealth(
+            command: fallbackCommand,
+            root: root,
+            environment: environment,
+            logHandle: logHandleProvider(),
+            waitTimeoutMs: waitTimeoutMs,
+            client: client
+        )
+        if fallbackOutcome.health != nil {
+            Self.writeStamp(stamp, venvDir: venvDir)
+        }
+        return fallbackOutcome
+    }
+
+    private func runAndAwaitHealth(
+        command: LaunchCommand,
+        root: URL,
+        environment: [String: String],
+        logHandle: FileHandle,
+        waitTimeoutMs: UInt64,
+        client: DaemonClient
+    ) async -> LaunchOutcome {
+        let process = Process()
+        process.executableURL = command.executableURL
+        process.arguments = command.arguments
         process.currentDirectoryURL = root
-        process.environment = daemonEnvironment()
-        let logHandle = daemonLogHandle()
+        process.environment = environment
         process.standardOutput = logHandle
         process.standardError = logHandle
 
@@ -72,7 +132,7 @@ final class DaemonManager: @unchecked Sendable {
         let initialBackoffMs: [UInt64] = [50, 50, 100, 100, 150, 200]
         var elapsedMs: UInt64 = 0
         var attempt = 0
-        while elapsedMs < 9_000 {
+        while elapsedMs < waitTimeoutMs {
             if !process.isRunning {
                 return LaunchOutcome(status: "daemon exited — see ORAM/daemon.log", health: nil)
             }
@@ -84,9 +144,6 @@ final class DaemonManager: @unchecked Sendable {
                 return LaunchOutcome(status: "daemon exited — see ORAM/daemon.log", health: nil)
             }
             if (try? await client.loadMetadata()) != nil, let health = try? await client.health() {
-                if !usedDirectExecutable {
-                    Self.writeStamp(stamp, venvDir: venvDir)
-                }
                 return LaunchOutcome(status: "connected", health: health)
             }
         }
@@ -96,6 +153,16 @@ final class DaemonManager: @unchecked Sendable {
             return LaunchOutcome(status: Self.startingStatus, health: nil)
         }
         return LaunchOutcome(status: "daemon exited — see ORAM/daemon.log", health: nil)
+    }
+
+    private func fallbackLaunchCommand(root: URL) -> LaunchCommand {
+        let uv = bundledUV()
+        return LaunchCommand(
+            executableURL: uv ?? URL(fileURLWithPath: "/usr/bin/env"),
+            arguments: uv == nil
+                ? ["uv"] + daemonArguments(root: root)
+                : daemonArguments(root: root)
+        )
     }
 
     /// Stop the daemon this app launched. Called from the app's quit path.
@@ -225,14 +292,125 @@ final class DaemonManager: @unchecked Sendable {
             .appendingPathComponent("ORAM", isDirectory: true)
     }
 
-    static func expectedStamp(root: URL) -> String? {
+    static func buildIdentity(bundle: Bundle = .main) -> String {
+        var parts: [String] = []
+        if let bundleVersion = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+           !bundleVersion.isEmpty {
+            parts.append("bv:\(bundleVersion)")
+        }
+        if let shortVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !shortVersion.isEmpty {
+            parts.append("sv:\(shortVersion)")
+        }
+        if let execURL = bundle.executableURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: execURL.path) {
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            parts.append(String(format: "exe:%lld:%.6f", size, mtime))
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private static func updateHasher(_ hasher: inout SHA256, label: String, data: Data) {
+        hasher.update(data: Data(label.utf8))
+        hasher.update(data: Data([0]))
+        hasher.update(data: data)
+        hasher.update(data: Data([0]))
+    }
+
+    private static func gitHeadFingerprint(root: URL) -> Data? {
+        let dotGit = root.appendingPathComponent(".git")
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dotGit.path, isDirectory: &isDir) else { return nil }
+        let gitDir: URL
+        if isDir.boolValue {
+            gitDir = dotGit
+        } else if let text = try? String(contentsOf: dotGit, encoding: .utf8),
+                  text.hasPrefix("gitdir:") {
+            let rel = text.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            gitDir = URL(fileURLWithPath: rel, relativeTo: root).standardizedFileURL
+        } else {
+            return nil
+        }
+        let headURL = gitDir.appendingPathComponent("HEAD")
+        guard let headText = try? String(contentsOf: headURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return nil
+        }
+        if headText.hasPrefix("ref:") {
+            let refPath = headText.dropFirst("ref:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            let refURL = gitDir.appendingPathComponent(refPath)
+            if let commit = try? String(contentsOf: refURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines) {
+                return Data("\(headText)\n\(commit)".utf8)
+            }
+        }
+        return Data(headText.utf8)
+    }
+
+    static func expectedStamp(root: URL, buildIdentity: String? = nil) -> String? {
+        let fm = FileManager.default
         let version = projectVersion(root: root) ?? "dev"
+        let pyprojectURL = root.appendingPathComponent("pyproject.toml")
         let lockURL = root.appendingPathComponent("uv.lock")
-        let sourceURL = FileManager.default.fileExists(atPath: lockURL.path)
-            ? lockURL
-            : root.appendingPathComponent("pyproject.toml")
-        guard let data = try? Data(contentsOf: sourceURL) else { return nil }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let pyprojectData = try? Data(contentsOf: pyprojectURL)
+        let lockData = try? Data(contentsOf: lockURL)
+        guard pyprojectData != nil || lockData != nil else { return nil }
+
+        var hasher = SHA256()
+        if let pyprojectData {
+            updateHasher(&hasher, label: "pyproject.toml", data: pyprojectData)
+        }
+        if let lockData {
+            updateHasher(&hasher, label: "uv.lock", data: lockData)
+        }
+        let identity = buildIdentity ?? Self.buildIdentity()
+        if !identity.isEmpty {
+            updateHasher(&hasher, label: "build", data: Data(identity.utf8))
+        }
+        if let gitHead = gitHeadFingerprint(root: root) {
+            updateHasher(&hasher, label: "git-head", data: gitHead)
+        }
+
+        let srcURL = root.appendingPathComponent("src", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        var isSrcDir: ObjCBool = false
+        if fm.fileExists(atPath: srcURL.path, isDirectory: &isSrcDir), isSrcDir.boolValue,
+           let enumerator = fm.enumerator(
+               at: srcURL,
+               includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+               options: [.skipsHiddenFiles]
+           ) {
+            var sourceFiles: [(String, URL)] = []
+            let prefix = srcURL.path.hasSuffix("/") ? srcURL.path : srcURL.path + "/"
+            for case let fileURL as URL in enumerator {
+                let name = fileURL.lastPathComponent
+                let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+                if values?.isDirectory == true {
+                    if name == "__pycache__" {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
+                guard values?.isRegularFile == true else { continue }
+                if name.hasSuffix(".pyc") || name.hasSuffix(".pyo") { continue }
+                let resolvedPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+                let relPath = resolvedPath.hasPrefix(prefix)
+                    ? String(resolvedPath.dropFirst(prefix.count))
+                    : resolvedPath
+                sourceFiles.append((relPath, fileURL))
+            }
+            sourceFiles.sort { $0.0 < $1.0 }
+            for (relPath, fileURL) in sourceFiles {
+                if let fileData = try? Data(contentsOf: fileURL) {
+                    updateHasher(&hasher, label: "src:\(relPath)", data: fileData)
+                }
+            }
+        }
+
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         return "\(version):\(digest)"
     }
 
@@ -247,6 +425,11 @@ final class DaemonManager: @unchecked Sendable {
             return nil
         }
         return oramBin
+    }
+
+    static func invalidateStamp(venvDir: URL) {
+        let stampURL = venvDir.appendingPathComponent(".oram-stamp")
+        try? FileManager.default.removeItem(at: stampURL)
     }
 
     static func writeStamp(_ stamp: String?, venvDir: URL) {
