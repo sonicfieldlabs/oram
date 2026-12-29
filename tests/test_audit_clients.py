@@ -153,6 +153,78 @@ class TestWebEventLoopUnblocking:
 
         srv._runtime.reset_audio_state()
 
+    def test_ws_invalid_listen_route_returns_error_keeps_worker_alive_and_cleans_up(self, web_client):
+        import oram.web.server as srv
+
+        assert srv._runtime is not None
+        srv._runtime.reset_audio_state()
+        connections_before = len(srv._connections)
+        gates_before = len(srv._state_gates)
+
+        with web_client.websocket_connect("ws://127.0.0.1/ws") as ws:
+            ws.receive_json()  # initial state frame
+            assert len(srv._connections) == connections_before + 1
+            assert len(srv._state_gates) == gates_before + 1
+
+            # Invalid listen route raises ValidationError inside the worker task
+            ws.send_json({"type": "listen", "target": "selected", "route": "bogus_invalid_route"})
+            # Immediately queue a valid command on the same socket
+            ws.send_json({"type": "command", "text": "select layer 2"})
+
+            listen_err = None
+            cmd_reply = None
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (listen_err is None or cmd_reply is None):
+                msg = ws.receive_json()
+                if msg.get("type") == "listen_result":
+                    listen_err = msg
+                elif msg.get("type") == "command_result":
+                    cmd_reply = msg
+
+            assert listen_err is not None, "invalid listen route did not return an error frame"
+            assert listen_err.get("status") == "error"
+            assert listen_err.get("error") == "invalid_request"
+            assert cmd_reply is not None, "worker died and stranded subsequent command"
+            assert cmd_reply.get("status") == "ok"
+            assert srv._runtime.layers.selected == 1
+
+        # Disconnecting must unregister the socket even after worker errors
+        assert len(srv._connections) == connections_before
+        assert len(srv._state_gates) == gates_before
+        assert not srv._state_sends
+        srv._runtime.reset_audio_state()
+
+    def test_ws_disconnect_unregisters_socket_even_if_worker_raises_unexpected_error(
+        self, web_client, monkeypatch,
+    ):
+        import oram.web.server as srv
+
+        assert srv._runtime is not None
+        connections_before = len(srv._connections)
+        gates_before = len(srv._state_gates)
+
+        async def exploding_handler(_ws, _msg):
+            raise RuntimeError("boom inside worker")
+
+        monkeypatch.setattr(srv, "_handle_ws_message", exploding_handler)
+
+        with web_client.websocket_connect("ws://127.0.0.1/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "command", "text": "select layer 3"})
+            deadline = time.monotonic() + 3.0
+            err_reply = None
+            while time.monotonic() < deadline:
+                msg = ws.receive_json()
+                if msg.get("type") == "command_result":
+                    err_reply = msg
+                    break
+            assert err_reply is not None
+            assert err_reply.get("status") == "error"
+
+        assert len(srv._connections) == connections_before
+        assert len(srv._state_gates) == gates_before
+        assert not srv._state_sends
+
 
 class TestPackagingAndClientHygiene:
     """C7: Dependencies, logos, dead SwiftUI views, CI dedup, and JUCE detach preservation."""
