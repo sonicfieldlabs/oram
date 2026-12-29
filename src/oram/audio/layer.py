@@ -316,7 +316,7 @@ class LayerManager:
                         layer.waveform_revision, id(layer.buffer), cur_playback,
                         cur_fade, cur_filtered, cur_fades, layer.one_shot,
                     )
-                    if cur_state == snap_state or _attempt == 1:
+                    if cur_state == snap_state:
                         self._commit_swap_locked(
                             layer, new_buf,
                             preserve_playhead=preserve_playhead,
@@ -329,6 +329,23 @@ class LayerManager:
                             swap_fade=precomputed_fade if cur_fade >= 2 and not (
                                 layer._ended or waiting_for_filter(layer, cur_playback)
                             ) else None,
+                        )
+                        committed = True
+                        break
+                    if _attempt == 1:
+                        # Playback or layer state drifted during both off-lock
+                        # captures; discard the stale fade rather than mixing
+                        # wrong-phase outgoing audio.
+                        self._commit_swap_locked(
+                            layer, new_buf,
+                            preserve_playhead=preserve_playhead,
+                            source_playhead=source_playhead,
+                            source_length=source_length,
+                            metadata_update=metadata_update,
+                            prepared=prepared,
+                            appended_tail=appended_tail,
+                            playback=cur_playback,
+                            swap_fade=None,
                         )
                         committed = True
                         break
@@ -347,7 +364,7 @@ class LayerManager:
                     prepared=prepared,
                     appended_tail=appended_tail,
                     playback=playback,
-                    swap_fade=precomputed_fade,
+                    swap_fade=None,
                 )
         layer.compute_waveform()
 

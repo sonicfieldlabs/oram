@@ -444,12 +444,11 @@ class SessionHistory:
         return sum(buffers.values())
 
     def _trim_locked(self, recent: list, other: list) -> None:
-        # Trim from the far ends, preserving at least the newest entry when
-        # only one entry remains so the latest edit stays undoable/redoable.
+        # Trim from the far ends. Never exceed max_bytes, and never let an
+        # oversized inverse leave a gap through which Undo could jump to an
+        # incompatible older take.
         while len(recent) + len(other) > self.limit or (self.max_bytes and self._held_bytes_locked() > self.max_bytes):
-            if len(recent) > 1:
+            if len(recent) > 1 or not other:
                 recent.pop(0)
-            elif other:
-                other.pop(0)
             else:
-                break
+                other.pop(0)

@@ -123,6 +123,11 @@ def _edit_duration(mode: str, duration: float, ranges: list[dict[str, float]], f
     return duration
 
 
+def status_for_message(message: ActionResult) -> str:
+    """Compatibility for callers that still request just the status."""
+    return message.status
+
+
 def build_gateway(config: OramConfig) -> dict | None:
     """Build the legacy ElevenLabs adapter map. Keys never leave the server."""
     if config.generator_backend not in ("elevenlabs", "auto") or not config.elevenlabs_api_key:

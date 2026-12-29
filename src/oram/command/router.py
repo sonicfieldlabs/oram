@@ -131,7 +131,6 @@ class ActionRouter:
         self._last_generate: GenerateLayerAction | None = None
 
     MAX_BACKGROUND_JOBS = 4
-    MAX_COMMAND_LOG = 2000
     _BUSY = "busy: {n} generations or listens are already running — wait for one to finish"
 
     def _reserve_background(self) -> bool:
@@ -223,8 +222,6 @@ class ActionRouter:
         )
         with self.layers.edit_lock:
             self.session.commands.append(entry)
-            if len(self.session.commands) > self.MAX_COMMAND_LOG:
-                del self.session.commands[:-self.MAX_COMMAND_LOG]
         self._on_status(str(result))
         return result
 
@@ -592,6 +589,7 @@ class ActionRouter:
                 depth_ms=(params.depth * 12.0) if params.depth is not None else 6.0,
                 wet=params.wet if params.wet is not None else 0.5,
                 sample_rate=sr,
+                loop=not one_shot,
             )
         elif action.effect == "flanger":
             buf = flanger(
@@ -600,6 +598,7 @@ class ActionRouter:
                 depth=params.depth if params.depth is not None else 0.7,
                 wet=params.wet if params.wet is not None else 0.5,
                 sample_rate=sr,
+                loop=not one_shot,
             )
         elif action.effect == "phaser":
             buf = phaser(
@@ -662,7 +661,12 @@ class ActionRouter:
         elif action.effect == "spatial_far":
             buf = spatial_far(buf, sr, tail=tail)
         elif action.effect == "spatial_wide":
-            buf = spatial_wide(buf, sr, width=params.width if params.width is not None else 1.5)
+            buf = spatial_wide(
+                buf,
+                sr,
+                width=params.width if params.width is not None else 1.5,
+                loop=not one_shot,
+            )
         elif action.effect == "stretch_breathe":
             buf = stretch_breathe(buf, sr, tail=tail)
         else:

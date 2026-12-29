@@ -5,6 +5,7 @@ from __future__ import annotations
 _EXPORTS = {
     "create_app": ("oram_daemon.server", "create_app"),
     "daemon_metadata_path": ("oram_daemon.metadata", "daemon_metadata_path"),
+    "find_available_port": ("oram_daemon.metadata", "find_available_port"),
     "run_daemon": ("oram_daemon.server", "run_daemon"),
     "write_daemon_metadata": ("oram_daemon.metadata", "write_daemon_metadata"),
 }

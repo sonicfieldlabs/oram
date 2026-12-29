@@ -23,6 +23,18 @@ def daemon_lock_path() -> Path:
     return app_support_dir() / "oram-daemon.lock"
 
 
+def find_available_port(host: str = "127.0.0.1") -> int:
+    """Return a currently free port.
+
+    Prefer :func:`bind_listening_socket` with port 0: probing a port and then
+    binding it later races with other processes.
+    """
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
 def bind_listening_socket(host: str = "127.0.0.1", port: int = 0) -> socket.socket:
     """Bind and listen on ``host:port`` (0 = any free port) and return the socket.
 

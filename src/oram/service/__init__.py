@@ -9,6 +9,7 @@ _EXPORTS = {
     "StableAudioRenderRequest": ("oram.service.stable_audio", "StableAudioRenderRequest"),
     "build_gateway": ("oram.service.runtime", "build_gateway"),
     "layer_state": ("oram.service.runtime", "layer_state"),
+    "status_for_message": ("oram.service.runtime", "status_for_message"),
 }
 
 __all__ = sorted(_EXPORTS)
