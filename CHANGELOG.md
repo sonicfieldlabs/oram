@@ -1,6 +1,54 @@
 # Changelog
 
-## Unreleased
+## v0.4.4
+
+Optimization, audio engine polish, resident MLX worker, and Auditum Record bridge (28 December 2026):
+
+- **Resident Apple Silicon MLX worker (Phase E)**: Persistent worker process
+  (`src/oram_sa3_server/providers/mlx_resident_worker.py`) keeps Stable Audio 3
+  MLX weights resident in Metal memory with single-pass multi-range inpainting,
+  floor/ceil latent coverage, non-blocking deadline-bounded RPC pipes, and
+  `SIGUSR1` cancellation — speeding warm M1 Max generations 4.7–14.1× without
+  touching `vendor/`. `scripts/install_local_engine.sh` now installs `soundfile`
+  explicitly into the private MLX environment.
+- **Audio, DSP, Ears & JUCE core (Phases A & F)**: Fixed JUCE overdub
+  read-before-write bleed, `sincPassband=0.90`, `filterLoop` warmup cap,
+  wait-free master peak limiter, overdub soft ceiling, and ~5 ms swap crossfade;
+  shrank `MixerWorkspace` working buffers ~88×; added lock-protected
+  `mute()`/`solo()`, non-blocking `MasterBusRecorder.write()`, `Inf`/`NaN`
+  guards, seamless circular vs. one-shot DSP routing (`loop=not one_shot` across
+  chorus, flanger, spatial-wide, distortion, and spatial-far), and single-pass
+  Welch STFT analysis (~3.5× lower Ears peak RAM) plus half-tempo BPM & voice
+  route fixes.
+- **Generation, storage & STT hardening (Phase D)**: Atomic job cancellation
+  preserved across bounded job turnover, authoritative canonical sidecar
+  ownership and lock-synchronized completion stamping in `evict_outputs()` and
+  `cleanup_job_artifacts()`, OOM-safe PyTorch switching with explicit LoRA
+  strength reset and MPS FP16/BF16, `ElevenLabsHTTPClient` via
+  `bounded_request()` (zero automatic paid-POST retries), bit-exact source
+  preservation in continuation `splice_render`, 12.6× faster `oversampled_peak`,
+  and faster `WhisperLocalAdapter` decoding.
+- **Runtime, daemon, security & grammar (Phases B & C)**: Lazy imports and
+  PEP 562 compatibility exports cut daemon/service startup 6–103×; offloaded
+  blocking daemon and web routes to `asyncio.to_thread` with isolated WebSocket
+  worker error handling; confined `/library/reveal` and `init_audio_path` to
+  authorized roots; fixed Keychain `has_secret` and pure-ASGI bearer auth;
+  restored strict `SessionHistory` byte budget; fixed `remove <fx>`, anchored
+  `add <fx>`, fractional negative pitch, and signed numeric grammar commands;
+  and kept uncapped `session.commands` for full provenance.
+- **Clients & packaging (Phases B & F)**: macOS app gained
+  `GenerateFromPayload.provider`, crash diagnostics & `Reconnect`, parallel
+  boot, single-`Path` waveforms, `Equatable` heartbeat diffing, build-aware
+  `.oram-stamp` with `--reinstall-package oram` fallback, and pruned dead views
+  and oversized logo assets; JUCE plugin gained 2-step `Reset` and 5-attempt
+  poll retry while keeping `Cancel placement` detach semantics; pruned unused
+  `opentelemetry-api` and `httpx2` dependencies.
+- **Auditum Record integration**: Added the Auditum Record session bridge,
+  CLI/import support, and full session provenance preservation across long
+  sessions.
+- **Audio engine & generation audit (Phases 6–8 & PR #34)**: Hardened
+  continuation preservation, one-shot playback, session persistence, and
+  multi-surface regression coverage (`docs/audit/OPTIMIZATION_AUDIT.md`).
 
 Docs, setup, CI and polish (audit Phase 5):
 
