@@ -1258,8 +1258,9 @@ class StorageManager:
         """Return (is_disposable, exact_paired_path) ONLY for explicitly owned ephemeral artifacts.
 
         Never guesses extensions across basenames; an audio file is only eligible if
-        its sidecar metadata explicitly names that exact file via `output_audio_path`
-        (or it is an in-memory ephemeral job artifact with no sidecar at all).
+        its canonical sidecar metadata on disk explicitly names that exact file via
+        `output_audio_path`. Standalone ephemeral metadata without an audio ownership
+        claim remains disposable once past grace.
         """
         try:
             if canonical.is_symlink():
