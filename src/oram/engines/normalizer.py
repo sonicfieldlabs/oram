@@ -62,23 +62,30 @@ def splice_render(source, render, rate, mode, ranges=(), continuation_format="fu
         tail_raw = render[len(source) :] if continuation_format == "full" else render
         if not len(tail_raw):
             raise ValueError("continuation returned no new audio")
-        tail = np.clip(tail_raw, -0.98, 0.98)
+        tail = np.clip(tail_raw, -0.98, 0.98).astype(source.dtype, copy=False)
+        count = min(len(tail), fade)
         if continuation_format == "full":
-            # Crossfade the final 2–4 ms of source into the rendered timeline
-            # leading into the continuation so there is no flat DC hold.
-            xfade = min(fade, len(source))
-            out_prefix = source.copy()
-            if xfade > 1:
-                overlap_render = np.clip(render[len(source) - xfade : len(source)], -0.98, 0.98)
-                weight = smoothstep(xfade + 1)[1:, None]
-                out_prefix[-xfade:] = (1.0 - weight) * out_prefix[-xfade:] + weight * overlap_render
+            # Keep every existing source frame bit-for-bit identical; resolve any
+            # boundary discrepancy exclusively inside the appended tail[:count]
+            # without a flat DC hold or overshoot past the endpoint envelope.
+            prev_render = np.clip(render[len(source) - 1], -0.98, 0.98).astype(
+                source.dtype, copy=False
+            )
+            gap = source[-1] - prev_render
+            if count == 1:
+                weight = np.array([[0.5]], dtype=np.float32)
             else:
-                out_prefix[-1] = 0.5 * out_prefix[-1] + 0.5 * np.clip(render[len(source) - 1], -0.98, 0.98)
-            return np.concatenate((out_prefix, tail))
+                weight = smoothstep(count + 1)[1:, None]
+            bound = np.maximum(np.abs(source[-1]), np.abs(tail[:count]))
+            tail[:count] = np.clip(
+                tail[:count] + (1.0 - weight) * gap,
+                -bound,
+                bound,
+            ).astype(source.dtype, copy=False)
+            return np.concatenate((source, tail))
 
         # Extension format only supplies audio after len(source): extrapolate the
         # boundary tangent (clamped to the endpoint envelope) and crossfade into tail.
-        count = min(len(tail), fade)
         if count == 1:
             tail[:1] = 0.5 * source[-1] + 0.5 * tail[:1]
         else:
@@ -88,7 +95,9 @@ def splice_render(source, render, rate, mode, ranges=(), continuation_format="fu
             extrap = source[-1] + slope * steps
             bound = np.maximum(np.abs(source[-1]), np.abs(tail[:count]))
             extrap = np.clip(extrap, -bound, bound)
-            tail[:count] = (1.0 - weight) * extrap + weight * tail[:count]
+            tail[:count] = ((1.0 - weight) * extrap + weight * tail[:count]).astype(
+                source.dtype, copy=False
+            )
         return np.concatenate((source, tail))
 
     if mode != "inpaint" or not ranges:

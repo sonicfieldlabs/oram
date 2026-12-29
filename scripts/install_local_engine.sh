@@ -101,6 +101,20 @@ if [[ "$provider" == "mlx" ]]; then
   fi
   binary="$dest/optimized/mlx/sa3"
   [[ -x "$binary" ]] || { echo "install finished but $binary is missing" >&2; exit 1; }
+  mlx_python="$dest/optimized/mlx/.venv/bin/python"
+  if [[ -x "$mlx_python" ]]; then
+    # Install soundfile explicitly in the private MLX venv so the resident
+    # worker reliably emits PCM_24 WAVs instead of falling back to PCM_16.
+    if command -v uv >/dev/null 2>&1; then
+      uv pip install --python "$mlx_python" soundfile
+    elif [[ -x "$HOME/.local/bin/uv" ]]; then
+      "$HOME/.local/bin/uv" pip install --python "$mlx_python" soundfile
+    elif [[ -x "$HOME/.cargo/bin/uv" ]]; then
+      "$HOME/.cargo/bin/uv" pip install --python "$mlx_python" soundfile
+    else
+      "$mlx_python" -m pip install soundfile
+    fi
+  fi
 else
   # the PyTorch provider is imported by ORAM's own interpreter
   python_bin="${ORAM_PYTHON:-python3}"

@@ -274,9 +274,9 @@ class StableAudioPythonProvider(AudioGenerationProvider):
         for idx, (resolved_lora, strength) in enumerate(resolved_loras):
             if resolved_lora not in self.loaded_loras:
                 self.load_lora([resolved_lora])
-            if strength is not None:
-                lora_index = None if len(resolved_loras) == 1 else idx
-                self.set_lora_strength(strength, lora_index=lora_index)
+            effective_strength = 1.0 if strength is None else float(strength)
+            lora_index = None if len(resolved_loras) == 1 else idx
+            self.set_lora_strength(effective_strength, lora_index=lora_index)
         self._active_lora_key = (request.model, tuple(self.loaded_loras))
 
         seed = request.seed if request.seed >= 0 else self.storage.random_seed()

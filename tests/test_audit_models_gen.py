@@ -419,6 +419,73 @@ def test_m6_lora_reuse_avoids_reloading_same_checkpoint_and_reloads_on_swap(sa3_
     assert provider.loaded_loras == []
 
 
+def test_p1_python_cached_lora_resets_omitted_strength_to_default(sa3_store, monkeypatch):
+    _events, models = _install_fake_sa3_and_torch(monkeypatch, mps=False, cuda=False)
+    provider = StableAudioPythonProvider(sa3_store)
+    monkeypatch.setattr(provider, "is_available", lambda: True)
+
+    ckpt_a = sa3_store.settings.output_root / "lora_a.safetensors"
+    ckpt_b = sa3_store.settings.output_root / "lora_b.safetensors"
+    ckpt_a.write_bytes(b"weights-a")
+    ckpt_b.write_bytes(b"weights-b")
+
+    # Job 1 sets single LoRA strength explicitly to 0.0.
+    provider.generate(
+        GenerateRequest(
+            provider="stable_audio_python",
+            model="small-music",
+            prompt="muted lora",
+            duration=0.2,
+            seed=21,
+            lora=[LoraSpec(path=str(ckpt_a), strength=0.0)],
+        )
+    )
+    # Job 2 reuses cached LoRA model with omitted strength (None): must reset to 1.0!
+    provider.generate(
+        GenerateRequest(
+            provider="stable_audio_python",
+            model="small-music",
+            prompt="default lora",
+            duration=0.2,
+            seed=22,
+            lora=[LoraSpec(path=str(ckpt_a))],
+        )
+    )
+    assert len(models) == 1
+    assert len(models[0].lora_loads) == 1
+    assert models[0].strength_calls == [(0.0, None), (1.0, None)]
+
+    # Multi-LoRA stack: (0.0, 0.25) followed by omitted strengths resets both indices to 1.0.
+    provider.generate(
+        GenerateRequest(
+            provider="stable_audio_python",
+            model="small-music",
+            prompt="stack zero",
+            duration=0.2,
+            seed=23,
+            lora=[
+                LoraSpec(path=str(ckpt_a), strength=0.0),
+                LoraSpec(path=str(ckpt_b), strength=0.25),
+            ],
+        )
+    )
+    provider.generate(
+        GenerateRequest(
+            provider="stable_audio_python",
+            model="small-music",
+            prompt="stack default",
+            duration=0.2,
+            seed=24,
+            lora=[
+                LoraSpec(path=str(ckpt_a)),
+                LoraSpec(path=str(ckpt_b)),
+            ],
+        )
+    )
+    assert len(models) == 2
+    assert models[1].strength_calls == [(0.0, 0), (0.25, 1), (1.0, 0), (1.0, 1)]
+
+
 def test_m6_m9b_truncate_output_false_exact_frame_slice_and_batch_provenance(sa3_store, monkeypatch):
     _events, models = _install_fake_sa3_and_torch(monkeypatch, mps=False, cuda=False)
     provider = StableAudioPythonProvider(sa3_store)
@@ -645,17 +712,21 @@ def test_m8_whisper_fast_backends_and_fallback(monkeypatch):
 
 
 def test_m9_storage_retention_eviction_and_active_job_protection(sa3_store):
-    active_job = sa3_store.new_job("text-to-audio", {"provider": "mock", "model": "mock-sine"}, status="running")
+    active_job = sa3_store.new_job(
+        "text-to-audio",
+        {"provider": "mock", "model": "mock-sine", "ephemeral": True},
+        status="running",
+    )
     short = active_job.split("-")[0]
     active_wav = sa3_store.audio_dir / f"active_{short}.wav"
     active_meta = sa3_store.metadata_dir / f"active_{short}.json"
     active_wav.write_bytes(b"a" * 2048)
-    active_meta.write_text("{}", encoding="utf-8")
+    active_meta.write_text(json.dumps({"ephemeral": True}), encoding="utf-8")
 
     old_wav = sa3_store.audio_dir / "old_item.wav"
     old_meta = sa3_store.metadata_dir / "old_item.json"
     old_wav.write_bytes(b"b" * 2048)
-    old_meta.write_text("{}", encoding="utf-8")
+    old_meta.write_text(json.dumps({"ephemeral": True}), encoding="utf-8")
     old_time = time.time() - 7200
     os.utime(old_wav, (old_time, old_time))
     os.utime(old_meta, (old_time, old_time))
@@ -663,7 +734,7 @@ def test_m9_storage_retention_eviction_and_active_job_protection(sa3_store):
     mid_wav = sa3_store.audio_dir / "mid_item.wav"
     mid_meta = sa3_store.metadata_dir / "mid_item.json"
     mid_wav.write_bytes(b"c" * 2048)
-    mid_meta.write_text("{}", encoding="utf-8")
+    mid_meta.write_text(json.dumps({"ephemeral": True}), encoding="utf-8")
     mid_time = time.time() - 60
     os.utime(mid_wav, (mid_time, mid_time))
     os.utime(mid_meta, (mid_time, mid_time))
@@ -679,6 +750,171 @@ def test_m9_storage_retention_eviction_and_active_job_protection(sa3_store):
     assert deleted == 2
     assert not mid_wav.exists() and not mid_meta.exists()
     assert active_wav.exists() and active_meta.exists()
+
+
+def test_p0_storage_retention_protects_imports_durable_symlinks_and_recent_results(
+    sa3_store, tmp_path
+):
+    from oram_sa3_server.schemas import GenerationResult as Sa3GenerationResult
+
+    sa3_store.settings.max_output_bytes = 512
+    sa3_store.settings.retention_ttl_seconds = 60.0
+    ancient = time.time() - 86400
+
+    # 1. Expired non-ephemeral import (matching import_audio.py structure).
+    import_wav = sa3_store.audio_dir / "user_import.wav"
+    import_meta = sa3_store.metadata_dir / "user_import.json"
+    import_wav.write_bytes(b"I" * 2048)
+    import_meta.write_text(
+        json.dumps(
+            {
+                "mode": "audio-import",
+                "imported": True,
+                "source_type": "import",
+                "source": {"type": "import"},
+                "ephemeral": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(import_wav, (ancient, ancient))
+    os.utime(import_meta, (ancient, ancient))
+
+    # 2. Expired durable render (written via write_metadata with ephemeral=False).
+    durable_req = GenerateRequest(provider="mock", model="mock-sine", prompt="keep", ephemeral=False)
+    durable_job = sa3_store.new_job("text-to-audio", durable_req.model_dump(exclude={"job_id"}))
+    durable_wav, durable_meta = sa3_store.reserve_paths(
+        request=durable_req, mode="text-to-audio", job_id=durable_job
+    )[0]
+    durable_wav.write_bytes(b"D" * 2048)
+    sa3_store.write_metadata(
+        metadata_path=durable_meta,
+        request=durable_req,
+        mode="text-to-audio",
+        provider="mock",
+        model="mock-sine",
+        seed=1,
+        output_audio_path=durable_wav,
+        sample_rate=44100,
+        status="done",
+    )
+    os.utime(durable_wav, (ancient, ancient))
+    os.utime(durable_meta, (ancient, ancient))
+
+    # 3. Symlinks inside output_root (external target & internal target), even paired with ephemeral meta.
+    external_target = tmp_path.parent / f"external_precious_{os.getpid()}.wav"
+    external_target.write_bytes(b"EXT" * 512)
+    try:
+        ext_link = sa3_store.audio_dir / "ext_link.wav"
+        ext_link_meta = sa3_store.metadata_dir / "ext_link.json"
+        ext_link.symlink_to(external_target)
+        ext_link_meta.write_text(json.dumps({"ephemeral": True}), encoding="utf-8")
+        os.utime(ext_link_meta, (ancient, ancient))
+
+        internal_link = sa3_store.audio_dir / "int_link.wav"
+        internal_link.symlink_to(durable_wav)
+
+        # 4. Expired explicitly ephemeral artifact.
+        old_eph_req = GenerateRequest(
+            provider="mock", model="mock-sine", prompt="old-eph", ephemeral=True
+        )
+        old_eph_job = sa3_store.new_job("text-to-audio", old_eph_req.model_dump(exclude={"job_id"}))
+        old_eph_wav, old_eph_meta = sa3_store.reserve_paths(
+            request=old_eph_req, mode="text-to-audio", job_id=old_eph_job
+        )[0]
+        old_eph_wav.write_bytes(b"E" * 2048)
+        sa3_store.write_metadata(
+            metadata_path=old_eph_meta,
+            request=old_eph_req,
+            mode="text-to-audio",
+            provider="mock",
+            model="mock-sine",
+            seed=2,
+            output_audio_path=old_eph_wav,
+            sample_rate=44100,
+            status="done",
+        )
+        sa3_store.jobs[old_eph_job]["status"] = "done"
+        sa3_store.jobs[old_eph_job]["completed_at"] = ancient
+        os.utime(old_eph_wav, (ancient, ancient))
+        os.utime(old_eph_meta, (ancient, ancient))
+
+        # (a) Failed generation MUST NOT trigger eviction or delete imports / durable / expired items!
+        fail_req = GenerateRequest(provider="mock", model="mock-sine", prompt="fail", ephemeral=True)
+        fail_job = sa3_store.new_job("text-to-audio", fail_req.model_dump(exclude={"job_id"}))
+        sa3_store.write_error_metadata(
+            request=fail_req,
+            mode="text-to-audio",
+            job_id=fail_job,
+            error="synthetic failure",
+        )
+        assert import_wav.exists() and import_meta.exists()
+        assert durable_wav.exists() and durable_meta.exists()
+        assert ext_link.is_symlink() and external_target.exists()
+        assert internal_link.is_symlink()
+        assert old_eph_wav.exists() and old_eph_meta.exists()
+
+        # (c) Newly completed ephemeral result triggers eviction of OLD ephemeral items,
+        #     protects ITSELF (even though max_output_bytes=512 is smaller than its 2048 bytes!),
+        #     and leaves imports, durable renders, and symlinks untouched!
+        fresh_req = GenerateRequest(
+            provider="mock", model="mock-sine", prompt="fresh-eph", ephemeral=True
+        )
+        fresh_job = sa3_store.new_job("text-to-audio", fresh_req.model_dump(exclude={"job_id"}))
+        fresh_wav, fresh_meta = sa3_store.reserve_paths(
+            request=fresh_req, mode="text-to-audio", job_id=fresh_job
+        )[0]
+        fresh_wav.write_bytes(b"F" * 2048)
+        sa3_store.write_metadata(
+            metadata_path=fresh_meta,
+            request=fresh_req,
+            mode="text-to-audio",
+            provider="mock",
+            model="mock-sine",
+            seed=3,
+            output_audio_path=fresh_wav,
+            sample_rate=44100,
+            status="done",
+        )
+        sa3_store.record_result(
+            Sa3GenerationResult(
+                job_id=fresh_job,
+                status="done",
+                audio_files=[sa3_store.relative_path(fresh_wav)],
+                metadata_files=[sa3_store.relative_path(fresh_meta)],
+                seed=3,
+                duration=1.0,
+                sample_rate=44100,
+                provider="mock",
+                model="mock-sine",
+                mode="text-to-audio",
+                ephemeral=True,
+            )
+        )
+
+        # (d) Expired ephemeral artifact WAS evicted cleanly.
+        assert not old_eph_wav.exists() and not old_eph_meta.exists()
+        # (c) Newly completed ephemeral result IS STILL PROTECTED.
+        assert fresh_wav.exists() and fresh_meta.exists()
+        # (a) Imports and durable renders are untouched.
+        assert import_wav.exists() and import_meta.exists()
+        assert durable_wav.exists() and durable_meta.exists()
+        # (b) Symlinks and their targets are NEVER followed or deleted.
+        assert ext_link.is_symlink() and external_target.exists()
+        assert internal_link.is_symlink() and durable_wav.exists()
+
+        # Once the newly completed ephemeral job ages past grace, byte-cap eviction removes it cleanly,
+        # while imports, durable renders, and symlinks remain intact.
+        sa3_store.jobs[fresh_job]["completed_at"] = ancient
+        deleted = sa3_store.evict_outputs(max_bytes=512, ttl_seconds=60.0)
+        assert deleted == 2
+        assert not fresh_wav.exists() and not fresh_meta.exists()
+        assert import_wav.exists() and import_meta.exists()
+        assert durable_wav.exists() and durable_meta.exists()
+        assert ext_link.is_symlink() and external_target.exists()
+        assert internal_link.is_symlink()
+    finally:
+        external_target.unlink(missing_ok=True)
 
 
 def test_m9_ephemeral_error_metadata_and_artifacts_cleanup_route(sa3_store, monkeypatch):
@@ -743,9 +979,77 @@ def test_m9_mlx_trailing_edge_inpaint_mask_and_deterministic_decoder(sa3_store):
     )
     cmd = provider._build_command(req, sa3_store.audio_dir / "out.wav", seed=7)
     assert cmd[cmd.index("--decoder") + 1] == "same-s"
+    cli_seconds = float(cmd[cmd.index("--seconds") + 1])
     start, end = map(float, cmd[cmd.index("--inpaint-range") + 1].split(","))
     assert round(start / step) == 10
     assert round(end / step) == 11
+    assert 0.0 <= start < end <= cli_seconds + 1e-12
+
+
+def test_p1_mlx_legacy_fallback_trailing_edge_inpaint_pads_and_trims(sa3_store, monkeypatch):
+    provider = StableAudioMLXProvider(sa3_store, sa3_store.settings)
+    monkeypatch.setattr(provider, "is_available", lambda: True)
+    provider.mlx_dir().mkdir(parents=True, exist_ok=True)
+    step = 4096 / 44100
+
+    for duration, sel in ((0.95, (0.93, 0.94)), (8.0, (2.0, 8.0))):
+        orig_frames = round(duration * 44100)
+        source = sa3_store.audio_dir / f"src_{duration}.wav"
+        original = np.full((orig_frames, 2), 400, dtype=np.int16)
+        sf.write(source, original, 44100, subtype="PCM_16")
+
+        seen_cmd: list[str] = []
+
+        def fake_cli(command, **kwargs):
+            seen_cmd.extend(command)
+            cli_seconds = float(command[command.index("--seconds") + 1])
+            in_start, in_end = map(float, command[command.index("--inpaint-range") + 1].split(","))
+            # Real MLX CLI rejects end > seconds!
+            assert 0.0 <= in_start < in_end <= cli_seconds + 1e-9
+            # Verify 100% of requested samples lie inside masked latents [round(start/step), round(end/step)).
+            lo_lat = round(in_start / step)
+            hi_lat = round(in_end / step)
+            req_s = round(sel[0] * 44100)
+            req_e = round(sel[1] * 44100)
+            assert lo_lat * 4096 <= req_s
+            assert hi_lat * 4096 >= req_e
+            # Verify padded input covers the CLI duration.
+            init_info = sf.info(command[command.index("--init-audio") + 1])
+            cli_frames = round(cli_seconds * 44100)
+            assert init_info.frames >= cli_frames
+            sf.write(
+                command[command.index("--out") + 1],
+                np.full((cli_frames, 2), 900, dtype=np.int16),
+                44100,
+                subtype="PCM_16",
+            )
+            proc = Mock()
+            proc.returncode = 0
+            proc.poll.return_value = 0
+            proc.communicate.return_value = ("", "")
+            return proc
+
+        monkeypatch.setattr(subprocess, "Popen", fake_cli)
+        result = provider.inpaint(
+            InpaintRequest(
+                provider="stable_audio_mlx",
+                model="sm-sfx",
+                prompt="spark",
+                duration=duration,
+                seed=9,
+                input_audio_path=str(source),
+                inpaint_ranges=[sel],
+            )
+        )
+        assert result.status == "done", result.error
+        out_path = sa3_store.resolve_existing_output_path(result.audio_files[0])
+        rendered, sr = sf.read(out_path, dtype="int16")
+        assert sr == 44100 and len(rendered) == orig_frames
+        expected = original.copy()
+        expected[round(sel[0] * 44100) : round(sel[1] * 44100)] = 900
+        np.testing.assert_array_equal(rendered, expected)
+        # No leaked padded scratch inputs.
+        assert not list(sa3_store.scratch_dir.glob("mlx_padded_*.wav"))
 
 
 def test_m9_env_unification_and_request_defaults(monkeypatch):
@@ -1070,6 +1374,46 @@ def test_m11_splice_render_clips_only_modified_slice_and_smooth_continuation():
     np.testing.assert_array_equal(spliced[:50], hot_src[:50])
     np.testing.assert_array_equal(spliced[150:], hot_src[150:])
     assert float(np.max(spliced[60:140])) == pytest.approx(0.98)
+
+
+def test_p1_splice_render_continuation_preserves_all_source_frames_at_48khz():
+    rate = 48000
+    n_src = 4800
+    t = np.arange(n_src * 2, dtype=np.float32) / rate
+    source = np.column_stack(
+        [
+            1.15 * np.sin(2.0 * np.pi * 220.0 * t[:n_src]),
+            -0.65 * np.cos(2.0 * np.pi * 330.0 * t[:n_src]),
+        ]
+    ).astype(np.float32)
+    # Divergent full timeline render whose prefix differs from source across all frames.
+    full_render = np.column_stack(
+        [
+            -0.5 * np.cos(2.0 * np.pi * 510.0 * t),
+            0.4 * np.sin(2.0 * np.pi * 610.0 * t),
+        ]
+    ).astype(np.float32)
+
+    out_full = splice_render(source, full_render, rate, "continue", continuation_format="full")
+    assert out_full.shape == (n_src * 2, 2)
+    assert out_full.dtype == source.dtype
+    # Exact 0.0 diff across ALL existing source frames (including the final 192 frames!).
+    assert np.array_equal(out_full[:n_src], source)
+    # Blended tail stays within endpoint envelope and has no 4 ms flat DC hold.
+    tail_head = out_full[n_src : n_src + 192]
+    assert np.max(np.abs(np.diff(tail_head, axis=0))) > 1e-4
+    env_max = np.maximum(np.abs(source[-1]), np.abs(np.clip(full_render[n_src : n_src + 192], -0.98, 0.98)))
+    assert np.all(np.abs(tail_head) <= env_max + 1e-6)
+    # Beyond the 4 ms fade window, tail matches clipped render verbatim.
+    np.testing.assert_array_equal(
+        out_full[n_src + 192 :],
+        np.clip(full_render[n_src + 192 :], -0.98, 0.98).astype(np.float32),
+    )
+
+    out_ext = splice_render(source, full_render[n_src:], rate, "continue", continuation_format="extension")
+    assert out_ext.shape == (n_src * 2, 2)
+    assert out_ext.dtype == source.dtype
+    assert np.array_equal(out_ext[:n_src], source)
 
 
 def test_m11_local_engine_persistent_client_and_fal_stereo():
