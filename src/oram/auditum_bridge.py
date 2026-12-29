@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import math
 import re
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, is_dataclass
@@ -3640,6 +3642,757 @@ def export_encounter_bundle(
     }
 
 
+# ── Inbound Auditum -> ORAM layer seed helper ────────────────────────
+
+_IMPORT_LAYER_PATH_RE = re.compile(r"^layers/sha256/([0-9a-f]{64})\.json$")
+_VALID_PROJECTIONS = frozenset({"full", "thin", "redacted", "absent"})
+
+
+def _topological_order_layers(
+    layers: Mapping[str, Mapping[str, Any]],
+    *,
+    pruned_layer_ids: set[str],
+) -> list[str]:
+    """Return deterministic topological order for an Auditum layer DAG (fail closed on missing parents/cycles)."""
+    children: dict[str, list[str]] = defaultdict(list)
+    pending: dict[str, int] = dict.fromkeys(layers, 0)
+    for lid, layer in layers.items():
+        parents = layer.get("parent_ids")
+        if not isinstance(parents, list):
+            raise ValueError(f"layer {lid}: parent_ids must be a list")
+        for parent_id in parents:
+            _check_sha256_ref(parent_id, f"layer {lid}.parent_ids")
+            if parent_id in layers:
+                children[parent_id].append(lid)
+                pending[lid] += 1
+            elif parent_id not in pruned_layer_ids:
+                raise ValueError(f"layer {lid}: missing parent {parent_id}")
+
+    def _sort_key(lid: str) -> tuple[str, str]:
+        return (_rfc3339_sort_key(layers[lid]["created_at"]), lid)
+
+    ready = sorted((lid for lid, deg in pending.items() if deg == 0), key=_sort_key)
+    queue: deque[str] = deque(ready)
+    order: list[str] = []
+    while queue:
+        current = queue.popleft()
+        order.append(current)
+        newly_ready: list[str] = []
+        for child in children[current]:
+            pending[child] -= 1
+            if pending[child] == 0:
+                newly_ready.append(child)
+        if newly_ready:
+            merged = sorted(list(queue) + newly_ready, key=_sort_key)
+            queue = deque(merged)
+
+    if len(order) != len(layers):
+        raise ValueError("Cycle detected in Auditum layer DAG")
+    return order
+
+
+def _layer_ancestors(layers: Mapping[str, Mapping[str, Any]], lid: str) -> set[str]:
+    seen: set[str] = set()
+    stack = list(layers[lid].get("parent_ids", ()))
+    while stack:
+        parent = stack.pop()
+        if parent not in seen and parent in layers:
+            seen.add(parent)
+            stack.extend(layers[parent].get("parent_ids", ()))
+    return seen
+
+
+def _evaluate_media_release_status(
+    layers: Mapping[str, Mapping[str, Any]],
+    *,
+    genesis_id: str,
+    media_sha256: str,
+    destination_audience: str | None = None,
+    evaluation_time: datetime | str | None = None,
+    trusted_authorities: Sequence[str] | None = None,
+    approved_receipts: Sequence[str] | None = None,
+) -> tuple[bool, bool, list[str], list[str]]:
+    """Evaluate active media_release governance receipts for one embedded media digest.
+
+    Returns ``(is_authorized, is_revoked, active_release_layer_ids, authorized_audiences)``.
+    """
+    eval_key = _rfc3339_sort_key(_format_rfc3339_utc(evaluation_time, "evaluation_time"))
+    trusted_set = set(trusted_authorities) if trusted_authorities is not None else None
+    approved_set = set(approved_receipts) if approved_receipts is not None else None
+
+    grants: dict[str, tuple[str, str]] = {}
+    revocations: dict[str, tuple[str, str]] = {}
+    untrusted_revocation = False
+
+    for lid, layer in layers.items():
+        if layer.get("kind") != "governance" or layer.get("subtype") != "media_release":
+            continue
+        created_key = _rfc3339_sort_key(layer["created_at"])
+        if created_key > eval_key:
+            continue
+        releases = layer.get("media_releases")
+        if not isinstance(releases, list):
+            continue
+        raw_authority = layer.get("authority")
+        authority = raw_authority if isinstance(raw_authority, str) and raw_authority.strip() else None
+        has_valid_layer_attr = authority is not None and ("author" not in layer or layer.get("author") == authority)
+        for rel in releases:
+            if not isinstance(rel, Mapping):
+                continue
+            if rel.get("media_sha256") != media_sha256 or rel.get("genesis_id") != genesis_id:
+                continue
+            audience = rel.get("audience")
+            if not isinstance(audience, str) or not audience:
+                continue
+            if destination_audience is not None and audience != destination_audience:
+                continue
+            raw_authorized_by = rel.get("authorized_by")
+            authorized_by = (
+                raw_authorized_by if isinstance(raw_authorized_by, str) and raw_authorized_by.strip() else None
+            )
+            attribution_valid = (
+                has_valid_layer_attr
+                and authorized_by == authority
+                and ("author" not in rel or rel.get("author") == authority)
+            )
+            receipt_authorized = (
+                attribution_valid
+                and (trusted_set is None or authority in trusted_set)
+                and (approved_set is None or lid in approved_set)
+            )
+            if rel.get("revoked") is True:
+                if not receipt_authorized:
+                    untrusted_revocation = True
+                revocations[lid] = (created_key, audience)
+            elif receipt_authorized:
+                not_before = rel.get("not_before")
+                if not_before is not None:
+                    if _rfc3339_sort_key(_format_rfc3339_utc(not_before, "media_release.not_before")) > eval_key:
+                        continue
+                expires_at = rel.get("expires_at")
+                if expires_at is not None:
+                    if _rfc3339_sort_key(_format_rfc3339_utc(expires_at, "media_release.expires_at")) <= eval_key:
+                        continue
+                grants[lid] = (created_key, audience)
+
+    if untrusted_revocation:
+        return False, True, [], []
+
+    active_ids: list[str] = []
+    active_audiences: set[str] = set()
+    superseded_revocations: set[str] = set()
+
+    for g_lid, (g_time, g_aud) in grants.items():
+        g_ancestors = _layer_ancestors(layers, g_lid)
+        matching_revs = {r_lid: r_time for r_lid, (r_time, r_aud) in revocations.items() if r_aud == g_aud}
+        if all(g_time > r_time and r_lid in g_ancestors for r_lid, r_time in matching_revs.items()):
+            active_ids.append(g_lid)
+            active_audiences.add(g_aud)
+            superseded_revocations.update(matching_revs)
+
+    has_active_revocation = any(r_lid not in superseded_revocations for r_lid in revocations)
+    return bool(active_ids), has_active_revocation, sorted(active_ids), sorted(active_audiences)
+
+
+def _normalize_auditum_input(
+    source: Path | str | Mapping[str, Any] | Any,
+    *,
+    verify_signatures: bool = False,
+) -> dict[str, Any]:
+    """Normalize a path, ContainerData, unpacked bundle dict, or encounter package into verified parts."""
+    if isinstance(source, (Path, str)):
+        try:
+            from auditum import load_container, verify_container
+            from auditum.errors import AuditumError
+        except ImportError as exc:
+            raise ImportError(
+                "Optional package 'auditum' is required to load .auditum archives or bundles from disk; "
+                "pass a decoded bundle dict or install 'auditum'."
+            ) from exc
+        try:
+            container = load_container(Path(source))
+            report = verify_container(container, verify_signatures=verify_signatures)
+            report.raise_if_invalid()
+        except AuditumError as exc:
+            raise ValueError(f"Invalid Auditum archive/bundle: {exc.message}") from exc
+        layers_from_container: dict[str, dict[str, Any]] = {}
+        for entry_path, raw_bytes in container.payloads.items():
+            match = _IMPORT_LAYER_PATH_RE.fullmatch(entry_path)
+            if match is not None:
+                layers_from_container[f"sha256:{match.group(1)}"] = json.loads(raw_bytes.decode("utf-8"))
+        manifest = container.manifest
+        return {
+            "genesis_id": manifest.get("genesis_id"),
+            "head_ids": manifest.get("head_ids"),
+            "logical_ids": manifest.get("logical_ids") or [],
+            "profiles": manifest.get("profiles") or [],
+            "projection": manifest.get("projection"),
+            "media": manifest.get("media") or [],
+            "layers": layers_from_container,
+            "verified_entry_digests": dict(container.entry_digests),
+        }
+
+    # Support an already-loaded auditum.ContainerData object via duck typing.
+    if (
+        not isinstance(source, Mapping)
+        and hasattr(source, "manifest")
+        and hasattr(source, "payloads")
+        and hasattr(source, "entry_digests")
+    ):
+        try:
+            from auditum import verify_container
+            from auditum.errors import AuditumError
+        except ImportError:
+            verify_container = None
+            AuditumError = None
+        if verify_container is not None:
+            try:
+                report = verify_container(source, verify_signatures=verify_signatures)
+                report.raise_if_invalid()
+            except AuditumError as exc:
+                raise ValueError(f"Invalid Auditum container: {exc.message}") from exc
+        elif verify_signatures:
+            raise ValueError(
+                "verify_signatures=True requires optional package 'auditum' to verify raw layer and signature bytes"
+            )
+        layers_from_obj: dict[str, dict[str, Any]] = {}
+        for entry_path, raw_bytes in source.payloads.items():
+            match = _IMPORT_LAYER_PATH_RE.fullmatch(entry_path)
+            if match is not None:
+                layers_from_obj[f"sha256:{match.group(1)}"] = json.loads(raw_bytes.decode("utf-8"))
+        manifest = source.manifest
+        return {
+            "genesis_id": manifest.get("genesis_id"),
+            "head_ids": manifest.get("head_ids"),
+            "logical_ids": manifest.get("logical_ids") or [],
+            "profiles": manifest.get("profiles") or [],
+            "projection": manifest.get("projection"),
+            "media": manifest.get("media") or [],
+            "layers": layers_from_obj,
+            "verified_entry_digests": dict(source.entry_digests),
+        }
+
+    if not isinstance(source, Mapping):
+        raise ValueError("source: expected a decoded Auditum bundle dict, ContainerData, or .auditum path")
+
+    if verify_signatures:
+        raise ValueError(
+            "verify_signatures=True is not supported for decoded dictionary imports; "
+            "pass a .auditum archive, .auditum.d bundle path, or ContainerData with raw signature/layer bytes"
+        )
+
+    # Shape 1: single encounter layer dict directly
+    if source.get("schema") == AUDITUM_LAYER_SCHEMA and source.get("kind") == "encounter":
+        enc_copy = deepcopy(dict(source))
+        gid = sha256_jcs(enc_copy)
+        ext_profiles = sorted(enc_copy["ext"].keys()) if isinstance(enc_copy.get("ext"), Mapping) else []
+        return {
+            "genesis_id": gid,
+            "head_ids": [gid],
+            "logical_ids": [],
+            "profiles": ext_profiles,
+            "projection": None,
+            "media": [],
+            "layers": {gid: enc_copy},
+            "verified_entry_digests": None,
+        }
+
+    # Shape 2: unpacked archive/bundle dict with "manifest"
+    manifest_obj = source.get("manifest")
+    if isinstance(manifest_obj, Mapping):
+        fmt = manifest_obj.get("format")
+        if fmt is not None and fmt != "auditum/1":
+            raise ValueError(f"Unsupported Auditum manifest format: {fmt!r}")
+        raw_layers = source.get("layers")
+        has_head_ids = "head_ids" in manifest_obj or "head_ids" in source
+        declared_heads = (
+            manifest_obj["head_ids"]
+            if "head_ids" in manifest_obj
+            else (source["head_ids"] if "head_ids" in source else None)
+        )
+        return {
+            "genesis_id": manifest_obj["genesis_id"] if "genesis_id" in manifest_obj else source.get("genesis_id"),
+            "head_ids": declared_heads,
+            "has_head_ids": has_head_ids,
+            "logical_ids": manifest_obj.get("logical_ids") or source.get("logical_ids") or [],
+            "profiles": manifest_obj.get("profiles") or source.get("profiles") or [],
+            "projection": manifest_obj.get("projection") or source.get("projection"),
+            "media": manifest_obj.get("media") or source.get("media") or source.get("media_entries") or [],
+            "layers": raw_layers,
+            "verified_entry_digests": None,
+        }
+
+    # Shape 3: encounter package dict (e.g. session_to_auditum() encounter or GERM/Khipu bundle dict)
+    if "layers" in source:
+        return {
+            "genesis_id": source.get("genesis_id"),
+            "head_ids": source["head_ids"] if "head_ids" in source else None,
+            "has_head_ids": "head_ids" in source,
+            "logical_ids": source.get("logical_ids") or [],
+            "profiles": source.get("profiles") or [],
+            "projection": source.get("projection"),
+            "media": source.get("media_entries") or source.get("media") or [],
+            "layers": source.get("layers"),
+            "verified_entry_digests": None,
+        }
+
+    raise ValueError("source: unrecognized Auditum archive/bundle structure (missing 'manifest' or 'layers')")
+
+
+def import_auditum_to_layer(
+    source: Path | str | Mapping[str, Any] | Any,
+    *,
+    verify_signatures: bool = False,
+    allow_embedded_audio: bool = True,
+    require_media_release: bool = False,
+    destination_audience: str | None = None,
+    evaluation_time: datetime | str | None = None,
+    trusted_authorities: Sequence[str] | None = None,
+    approved_receipts: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Extract a verified ORAM layer seed payload from an upstream Auditum Record.
+
+    Accepts either a decoded Auditum archive/bundle dict (standalone, no optional
+    ``auditum`` dependency required) or a filesystem path to a ``.auditum`` archive
+    or ``.auditum.d/`` bundle directory (verified via optional ``auditum``).
+
+    Returns a clean, portable seed dictionary with ``source_genesis_ids``,
+    ``genesis_id``, ``head_ids``, ``subject``, ``summary``, ``listening_context``,
+    ``orientation_sha256``, ``embedded_audio``, ``audio_authorized``, and
+    ``media_absences`` ready to seed an ORAM looper layer and thread its upstream
+    identity into ``render_to_derivation_layer(..., source_genesis_ids=...)``.
+
+    Never copies private ``disclosures/`` payloads, raw upstream prompt prose,
+    credentials, or local filesystem paths. Revoked or forgotten embedded media
+    is excluded fail-closed.
+    """
+    snapshot = _normalize_auditum_input(source, verify_signatures=verify_signatures)
+    raw_layers = snapshot["layers"]
+
+    layers: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_layers, Mapping):
+        for declared_id, raw_layer in raw_layers.items():
+            checked_id = _check_sha256_ref(declared_id, "layers key")
+            if not isinstance(raw_layer, Mapping):
+                raise ValueError(f"layer {checked_id}: expected JSON object")
+            layer_copy = deepcopy(dict(raw_layer))
+            if layer_copy.get("schema") != AUDITUM_LAYER_SCHEMA:
+                raise ValueError(f"layer {checked_id}: unsupported schema {layer_copy.get('schema')!r}")
+            kind = layer_copy.get("kind")
+            if not isinstance(kind, str) or not kind.strip():
+                raise ValueError(f"layer {checked_id}: missing layer kind")
+            _format_rfc3339_utc(layer_copy.get("created_at"), f"layer {checked_id}.created_at")
+            actual_id = sha256_jcs(layer_copy)
+            if actual_id != checked_id:
+                raise ValueError(
+                    f"layer digest mismatch: declared {checked_id}, computed {actual_id}"
+                )
+            layers[actual_id] = layer_copy
+    elif isinstance(raw_layers, Sequence) and not isinstance(raw_layers, (str, bytes)):
+        for idx, raw_layer in enumerate(raw_layers):
+            if not isinstance(raw_layer, Mapping):
+                raise ValueError(f"layers[{idx}]: expected JSON object")
+            layer_copy = deepcopy(dict(raw_layer))
+            if layer_copy.get("schema") != AUDITUM_LAYER_SCHEMA:
+                raise ValueError(f"layers[{idx}]: unsupported schema {layer_copy.get('schema')!r}")
+            kind = layer_copy.get("kind")
+            if not isinstance(kind, str) or not kind.strip():
+                raise ValueError(f"layers[{idx}]: missing layer kind")
+            _format_rfc3339_utc(layer_copy.get("created_at"), f"layers[{idx}].created_at")
+            actual_id = sha256_jcs(layer_copy)
+            layers[actual_id] = layer_copy
+    else:
+        raise ValueError("layers: expected non-empty mapping or sequence of auditum.layer/1 objects")
+
+    if not layers:
+        raise ValueError("Auditum bundle contains zero layers")
+
+    # Identify encounter root and verify genesis_id.
+    encounter_ids = [lid for lid, lyr in layers.items() if lyr.get("kind") == "encounter"]
+    if len(encounter_ids) != 1:
+        raise ValueError(f"Auditum bundle must contain exactly one encounter layer, found {len(encounter_ids)}")
+    genesis_id = encounter_ids[0]
+    encounter = layers[genesis_id]
+    if encounter.get("parent_ids") != []:
+        raise ValueError("Encounter layer must have empty parent_ids")
+
+    declared_genesis = snapshot.get("genesis_id")
+    if declared_genesis is not None:
+        checked_genesis = _check_sha256_ref(declared_genesis, "genesis_id")
+        if checked_genesis != genesis_id:
+            raise ValueError(
+                f"genesis_id mismatch: manifest/package declared {checked_genesis}, encounter is {genesis_id}"
+            )
+
+    # Collect forgetting/pruning declarations before topological validation.
+    pruned_layer_ids: set[str] = set()
+    pruned_media_sha256: set[str] = set()
+    for lyr in layers.values():
+        if lyr.get("kind") == "forgetting":
+            for pid in lyr.get("pruned_layer_ids") or ():
+                pruned_layer_ids.add(_check_sha256_ref(pid, "forgetting.pruned_layer_ids"))
+            for msha in lyr.get("pruned_media_sha256") or ():
+                pruned_media_sha256.add(_check_sha256_hex(msha, "forgetting.pruned_media_sha256"))
+
+    topo_order = _topological_order_layers(layers, pruned_layer_ids=pruned_layer_ids)
+
+    # Resolve head_ids (declared or DAG tips).
+    referenced_parents = {p for lyr in layers.values() for p in lyr.get("parent_ids", ())}
+    computed_heads = sorted(lid for lid in layers if lid not in referenced_parents)
+    raw_heads = snapshot.get("head_ids")
+    if snapshot.get("has_head_ids") or raw_heads is not None:
+        resolved_heads = _check_sha256_ref_list(raw_heads, "head_ids", min_items=1)
+        for hid in resolved_heads:
+            if hid not in layers:
+                raise ValueError(f"head_ids: unknown layer {hid}")
+        if sorted(resolved_heads) != computed_heads:
+            raise ValueError(
+                f"head_ids mismatch: declared {sorted(resolved_heads)}, computed DAG tips {computed_heads}"
+            )
+    else:
+        resolved_heads = computed_heads
+
+    # Sanitize profiles, logical_ids, and projection.
+    profile_set: list[str] = []
+    seen_profiles: set[str] = set()
+    raw_profiles = snapshot.get("profiles") or ()
+    if isinstance(raw_profiles, Sequence) and not isinstance(raw_profiles, (str, bytes)):
+        for prof in raw_profiles:
+            if isinstance(prof, str) and _PROFILE_ID_RE.fullmatch(prof) and prof not in seen_profiles:
+                seen_profiles.add(prof)
+                profile_set.append(prof)
+    for lid in topo_order:
+        ext_map = layers[lid].get("ext")
+        if isinstance(ext_map, Mapping):
+            for prof in sorted(ext_map.keys()):
+                if isinstance(prof, str) and _PROFILE_ID_RE.fullmatch(prof) and prof not in seen_profiles:
+                    seen_profiles.add(prof)
+                    profile_set.append(prof)
+
+    clean_logical_ids: list[str] = []
+    raw_logical_ids = snapshot.get("logical_ids") or ()
+    if isinstance(raw_logical_ids, Sequence) and not isinstance(raw_logical_ids, (str, bytes)):
+        for log_id in raw_logical_ids:
+            if isinstance(log_id, str) and log_id.strip():
+                cleaned = _sanitize_portable_text(log_id, fallback="", max_len=512)
+                if cleaned and cleaned not in clean_logical_ids:
+                    clean_logical_ids.append(cleaned)
+
+    raw_projection = snapshot.get("projection")
+    clean_projection = raw_projection if raw_projection in _VALID_PROJECTIONS else None
+
+    # Validate encounter media_bindings cross-check table if present.
+    bindings_by_id: dict[str, Mapping[str, Any]] = {}
+    raw_bindings = encounter.get("media_bindings")
+    if isinstance(raw_bindings, Sequence) and not isinstance(raw_bindings, (str, bytes)):
+        for binding in raw_bindings:
+            if isinstance(binding, Mapping) and isinstance(binding.get("media_id"), str):
+                bindings_by_id[binding["media_id"]] = binding
+
+    # Extract authorized embedded audio metadata and honest absences.
+    embedded_audio: list[dict[str, Any]] = []
+    media_absences: list[dict[str, Any]] = []
+    external_media_refs: list[dict[str, Any]] = []
+    verified_digests = snapshot.get("verified_entry_digests")
+
+    raw_media = snapshot.get("media") or ()
+    if not isinstance(raw_media, Sequence) or isinstance(raw_media, (str, bytes)):
+        raise ValueError("media: expected sequence of media entries")
+
+    for raw_entry in raw_media:
+        entry = _validate_and_sanitize_media_entry(raw_entry)
+        mid = entry["id"]
+        status = entry["status"]
+
+        if status == "embedded":
+            sha = entry["sha256"]
+            byte_len = entry["bytes"]
+            mime = entry["mime"]
+            rel_path = entry["path"]
+
+            if mid in bindings_by_id:
+                binding = bindings_by_id[mid]
+                if (
+                    binding.get("sha256") != sha
+                    or binding.get("byte_length") != byte_len
+                    or binding.get("mime_type") != mime
+                ):
+                    raise ValueError(
+                        f"media {mid}: embedded entry conflicts with encounter media_bindings"
+                    )
+
+            if sha in pruned_media_sha256:
+                media_absences.append(
+                    {
+                        "id": mid,
+                        "status": "absent",
+                        "absence_kind": "forgotten",
+                        "attributed_to": "auditum-forgetting",
+                    }
+                )
+                continue
+
+            release_ok, is_revoked, release_ids, audiences = _evaluate_media_release_status(
+                layers,
+                genesis_id=genesis_id,
+                media_sha256=sha,
+                destination_audience=destination_audience,
+                evaluation_time=evaluation_time,
+                trusted_authorities=trusted_authorities,
+                approved_receipts=approved_receipts,
+            )
+            if is_revoked:
+                media_absences.append(
+                    {
+                        "id": mid,
+                        "status": "withheld",
+                        "absence_kind": "refused",
+                        "attributed_to": "auditum-media-release-revocation",
+                    }
+                )
+                continue
+
+            if not allow_embedded_audio or (require_media_release and not release_ok):
+                continue
+
+            verified_in_container = False
+            if isinstance(verified_digests, Mapping):
+                digest_tuple = verified_digests.get(rel_path)
+                if digest_tuple != (byte_len, sha):
+                    raise ValueError(
+                        f"media {mid}: container entry digest mismatch for {rel_path}"
+                    )
+                verified_in_container = True
+
+            audio_meta: dict[str, Any] = {
+                "id": mid,
+                "sha256": sha,
+                "bytes": byte_len,
+                "mime": mime,
+                "path": rel_path,
+                "media_release_authorized": release_ok,
+                "verified_in_container": verified_in_container,
+            }
+            if release_ids:
+                audio_meta["media_release_layer_ids"] = release_ids
+            if audiences:
+                audio_meta["authorized_audiences"] = audiences
+            for opt_k in ("duration_ms", "sample_rate_hz", "channels", "seektable_present"):
+                if opt_k in entry:
+                    audio_meta[opt_k] = entry[opt_k]
+            embedded_audio.append(audio_meta)
+
+        elif status in ("withheld", "absent", "ephemeral_local"):
+            absence_item: dict[str, Any] = {
+                "id": mid,
+                "status": status,
+                "absence_kind": entry["absence_kind"],
+                "attributed_to": entry["attributed_to"],
+            }
+            if "note" in entry:
+                absence_item["note"] = entry["note"]
+            media_absences.append(absence_item)
+        elif status == "external":
+            ext_item: dict[str, Any] = {
+                "id": mid,
+                "sha256": entry["sha256"],
+                "bytes": entry["bytes"],
+                "mime": entry["mime"],
+                "resolvers": list(entry["resolvers"]),
+            }
+            for opt_k in ("duration_ms", "sample_rate_hz", "channels"):
+                if opt_k in entry:
+                    ext_item[opt_k] = entry[opt_k]
+            external_media_refs.append(ext_item)
+
+    if not media_absences and isinstance(encounter.get("media_absence"), Mapping):
+        ma = encounter["media_absence"]
+        abs_kind = ma.get("absence_kind")
+        attr_to = _sanitize_portable_text(ma.get("attributed_to"), fallback="", max_len=512)
+        if abs_kind in _VALID_ABSENCE_KINDS and attr_to:
+            item: dict[str, Any] = {
+                "status": "absent",
+                "absence_kind": abs_kind,
+                "attributed_to": attr_to,
+            }
+            clean_note = _sanitize_portable_text(ma.get("note"), fallback="", max_len=2048)
+            if clean_note:
+                item["note"] = clean_note
+            media_absences.append(item)
+
+    # Extract subject, observations, orientation_sha256, and upstream derivation lineage.
+    subject = _sanitize_portable_text(
+        encounter.get("subject"),
+        fallback=f"auditum-{genesis_id[7:19]}",
+        max_len=512,
+    )
+
+    observations: list[dict[str, Any]] = []
+    observation_layer_ids: list[str] = []
+    derivation_layer_ids: list[str] = []
+    upstream_source_genesis_ids: list[str] = []
+    upstream_prompt_sha256: list[str] = []
+    upstream_operations: list[dict[str, Any]] = []
+    latest_orientation: str | None = None
+    latest_obs_summary: str | None = None
+    has_human_observation = False
+
+    for lid in topo_order:
+        if lid in pruned_layer_ids:
+            continue
+        lyr = layers[lid]
+        kind = lyr.get("kind")
+
+        if kind == "observation":
+            observation_layer_ids.append(lid)
+            raw_listener = lyr.get("listener") if isinstance(lyr.get("listener"), Mapping) else {}
+            listener_type = str(raw_listener.get("type") or "unknown")
+            listener_clean: dict[str, Any] = {
+                "type": _safe_identifier(listener_type, "unknown", max_len=32),
+                "id": _sanitize_portable_text(raw_listener.get("id"), fallback="unknown-listener", max_len=512),
+            }
+            listener_label = _sanitize_portable_text(raw_listener.get("label"), fallback="", max_len=256)
+            if listener_label:
+                listener_clean["label"] = listener_label
+
+            obs_item: dict[str, Any] = {
+                "layer_id": lid,
+                "created_at": _format_rfc3339_utc(lyr.get("created_at"), f"layer {lid}.created_at"),
+                "listener": listener_clean,
+                "time_basis": lyr.get("time_basis") if lyr.get("time_basis") in _VALID_TIME_BASES else "unanchored",
+            }
+            if isinstance(lyr.get("listening_mode"), str) and lyr["listening_mode"].strip():
+                obs_item["listening_mode"] = _sanitize_portable_text(lyr["listening_mode"], fallback="", max_len=128)
+            raw_perms = lyr.get("claim_permissions")
+            perms_clean: dict[str, bool] | None = None
+            if isinstance(raw_perms, Mapping):
+                perms_clean = {
+                    k: bool(v)
+                    for k, v in raw_perms.items()
+                    if k
+                    in (
+                        "heard_allowed",
+                        "measured_allowed",
+                        "inferred_allowed",
+                        "interpreted_allowed",
+                        "speculative_allowed",
+                    )
+                    and isinstance(v, bool)
+                }
+                if perms_clean:
+                    obs_item["claim_permissions"] = perms_clean
+            if listener_clean["type"] == "human" and (perms_clean is None or perms_clean.get("heard_allowed") is not False):
+                has_human_observation = True
+
+            raw_orient = lyr.get("orientation_sha256")
+            if raw_orient is not None:
+                checked_orient = _check_sha256_hex(raw_orient, f"layer {lid}.orientation_sha256")
+                obs_item["orientation_sha256"] = checked_orient
+                latest_orientation = checked_orient
+
+            obs_summary = _sanitize_portable_text(lyr.get("summary"), fallback="", max_len=1024)
+            if obs_summary:
+                obs_item["summary"] = obs_summary
+                latest_obs_summary = obs_summary
+
+            tier_names: list[str] = []
+            for tier in lyr.get("tiers") or ():
+                if isinstance(tier, Mapping) and isinstance(tier.get("name"), str):
+                    tname = _sanitize_portable_text(tier["name"], fallback="", max_len=128)
+                    if tname:
+                        tier_names.append(tname)
+            if tier_names:
+                obs_item["tiers"] = tier_names
+
+            raw_limits = lyr.get("limits")
+            if isinstance(raw_limits, Sequence) and not isinstance(raw_limits, (str, bytes)):
+                clean_limits = [
+                    c for c in (_sanitize_portable_text(lim, fallback="", max_len=512) for lim in raw_limits) if c
+                ]
+                if clean_limits:
+                    obs_item["limits"] = clean_limits
+
+            observations.append(obs_item)
+
+        elif kind == "derivation":
+            derivation_layer_ids.append(lid)
+            for sgid in lyr.get("source_genesis_ids") or ():
+                checked_sgid = _check_sha256_ref(sgid, f"layer {lid}.source_genesis_ids")
+                if checked_sgid not in upstream_source_genesis_ids:
+                    upstream_source_genesis_ids.append(checked_sgid)
+            p_sha = lyr.get("prompt_sha256")
+            if p_sha is not None:
+                checked_psha = _check_sha256_hex(p_sha, f"layer {lid}.prompt_sha256")
+                if checked_psha not in upstream_prompt_sha256:
+                    upstream_prompt_sha256.append(checked_psha)
+            op_name = _sanitize_portable_text(lyr.get("operation"), fallback="", max_len=128)
+            rev = lyr.get("reversibility") if lyr.get("reversibility") in _VALID_REVERSIBILITY else "unknown"
+            if op_name:
+                upstream_operations.append({"layer_id": lid, "operation": op_name, "reversibility": rev})
+
+    listening_context: dict[str, Any] = {
+        "encounter_created_at": _format_rfc3339_utc(encounter.get("created_at"), "encounter.created_at"),
+        "observations": observations,
+        "observation_layer_ids": observation_layer_ids,
+        "derivation_layer_ids": derivation_layer_ids,
+        "upstream_source_genesis_ids": upstream_source_genesis_ids,
+        "upstream_prompt_sha256": upstream_prompt_sha256,
+        "has_human_observation": has_human_observation,
+    }
+    if encounter.get("occurred_at") is not None:
+        listening_context["occurred_at"] = _format_rfc3339_utc(encounter["occurred_at"], "encounter.occurred_at")
+    if isinstance(encounter.get("time_zone"), str) and encounter["time_zone"].strip():
+        clean_tz = _sanitize_portable_text(encounter["time_zone"], fallback="", max_len=128)
+        if clean_tz:
+            listening_context["time_zone"] = clean_tz
+    if isinstance(encounter.get("environment"), Mapping):
+        clean_env = _sanitize_nested_value(encounter["environment"])
+        if clean_env:
+            listening_context["environment"] = clean_env
+    if isinstance(encounter.get("capture_apparatus"), Mapping):
+        clean_cap = _sanitize_nested_value(encounter["capture_apparatus"])
+        if clean_cap:
+            listening_context["capture_apparatus"] = clean_cap
+    if upstream_operations:
+        listening_context["upstream_operations"] = upstream_operations
+    if external_media_refs:
+        listening_context["external_media"] = external_media_refs
+
+    if latest_obs_summary:
+        summary = latest_obs_summary
+    elif observations or derivation_layer_ids:
+        summary = _sanitize_portable_text(
+            f"{subject} ({len(observations)} observation(s), {len(derivation_layer_ids)} derivation(s))",
+            fallback=subject,
+            max_len=1024,
+        )
+    else:
+        summary = subject
+
+    suggested_layer_name = _safe_identifier(subject, f"auditum_{genesis_id[7:15]}", max_len=48)
+
+    seed: dict[str, Any] = {
+        "genesis_id": genesis_id,
+        "source_genesis_ids": [genesis_id],
+        "head_ids": resolved_heads,
+        "logical_ids": clean_logical_ids,
+        "profiles": profile_set,
+        "projection": clean_projection,
+        "subject": subject,
+        "summary": summary,
+        "suggested_layer_name": suggested_layer_name,
+        "source_type": "imported",
+        "listening_context": listening_context,
+        "orientation_sha256": latest_orientation,
+        "embedded_audio": embedded_audio,
+        "audio_authorized": bool(embedded_audio)
+        and all(item.get("media_release_authorized") is True for item in embedded_audio),
+        "media_absences": media_absences,
+    }
+    _assert_portable_safety(seed)
+    return seed
+
+
 __all__ = [
     "AUDITUM_COLLECTION_SCHEMA",
     "AUDITUM_LAYER_SCHEMA",
@@ -3648,6 +4401,7 @@ __all__ = [
     "canonicalize_jcs",
     "command_to_collection_move",
     "export_encounter_bundle",
+    "import_auditum_to_layer",
     "layer_to_encounter_layer",
     "prompt_sha256",
     "render_to_derivation_layer",

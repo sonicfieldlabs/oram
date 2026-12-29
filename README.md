@@ -247,6 +247,61 @@ audio. The ORAM Library holds separate copies of generated sounds.
 and preserves the original. See the [session format](session_format.md)
 for migration and recovery details.
 
+### Auditum Record (`org.sonicfieldlabs.oram/1`)
+
+ORAM includes a portable bridge (`oram.auditum_bridge`) for Auditum Record
+(`auditum/1`) under the `org.sonicfieldlabs.oram/1` profile. Each active layer
+maps to an encounter DAG (`encounter`, optional `derivation` for renders,
+overdubs, forks, or DSP transforms, and automated `observation` telemetry with
+`heard_allowed: false`), and multi-layer sessions export as a Tier 2
+`auditum.collection/1` `session_weave` with `missing_member_policy: "surface_absence"`.
+Portable exports hash generation prompts into `prompt_sha256` and never emit
+raw prompt prose, private command text, credentials, or local filesystem paths.
+
+Export a saved session from the CLI:
+
+```bash
+# Standalone collection + encounters JSON (works without optional auditum)
+oram export-auditum ./oram_sessions/oram_0001 -o ./oram_0001.auditum.json
+
+# Verified .auditum.d/ bundles + packed .auditum archives + collection.auditum.json
+oram export-auditum ./oram_sessions/oram_0001 --bundle -o ./auditum_out
+
+# Pack one slot into a single .auditum archive with verified embedded WAV audio
+oram export-auditum ./oram_sessions/oram_0001 --slot 1 --embed-audio -o ./slot1.auditum
+```
+
+To seed an ORAM derivation layer from an upstream `.auditum` record (for
+example from GERM or Khipu) while preserving cross-encounter lineage, use
+`import_auditum_to_layer()`:
+
+```python
+from oram import import_auditum_to_layer, render_to_derivation_layer
+
+seed = import_auditum_to_layer(upstream_bundle)  # decoded dict, or .auditum path when auditum is installed
+derivation = render_to_derivation_layer(
+    layer,
+    parent_ids=[encounter_id],
+    source_genesis_ids=seed["source_genesis_ids"],
+)
+```
+
+`import_auditum_to_layer()` extracts `source_genesis_ids`, `subject`,
+`summary`, `listening_context`, `orientation_sha256`, honest `media_absences`,
+and optional authorized embedded audio metadata while ignoring private
+`disclosures/` and refusing revoked or forgotten media fail-closed.
+
+Current boundary / what does not exist yet:
+- Standalone JSON collection export (`session_to_auditum()`, `oram export-auditum`)
+  and decoded-dict import (`import_auditum_to_layer(dict)`) require no extra
+  dependencies. Materializing, packing, and reading `.auditum` / `.auditum.d`
+  containers on disk (`--bundle`, `export_encounter_bundle()`, path-based
+  `import_auditum_to_layer(path)`) require the optional `auditum` package from
+  `sonicfieldlabs/auditum-record` (not yet published on PyPI).
+- Interactive TUI/daemon loading of `.auditum` archives directly into live
+  looper audio slots is not wired yet; `import_auditum_to_layer()` returns the
+  verified seed payload for programmatic integration.
+
 ## Command Grammar
 
 All interaction flows through structured commands — tuning gestures that resolve
@@ -415,6 +470,7 @@ oram dashboard                    # browser dashboard with real audio by default
 oram dashboard --mock-audio       # browser dashboard without audio hardware
 oram daemon --mock-audio          # local app/plugin daemon on 127.0.0.1
 oram export ./oram_sessions/oram_0001   # re-render an archive's mix and report
+oram export-auditum ./oram_sessions/oram_0001   # export Auditum Record collection JSON (add --bundle for .auditum)
 oram doctor                       # check audio, engines, local model, daemon
 ```
 
