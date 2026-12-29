@@ -664,3 +664,133 @@ def test_mlx_optional_high_fidelity_input_subtype_env(monkeypatch):
         assert samples[0, 0] == pytest.approx(1e-6, rel=1e-3)
     finally:
         _cleanup_inputs(temps)
+
+
+def test_p1_inpaint_latent_coverage_covers_all_requested_samples():
+    # [2.0, 8.0) on both an 8.0s take and a 10.0s take must cover ALL requested samples
+    # including the final 544 samples [352256, 352800) inside latent 86!
+    for duration in (8.0, 10.0):
+        t_lat = worker_mod.compute_t_lat(duration, "same-l")
+        spans = worker_mod.compute_inpaint_latent_spans([(2.0, 8.0)], seconds=duration, t_lat=t_lat)
+        assert spans == [(21, 87)]
+        mask = worker_mod.build_inpaint_mask_np(spans, t_lat)
+
+        s_idx = round(2.0 * worker_mod.SAMPLE_RATE)
+        e_idx = round(8.0 * worker_mod.SAMPLE_RATE)
+        lat_indices = np.arange(s_idx, e_idx) // worker_mod.SAMPLES_PER_LATENT
+        unmasked_samples = int(np.count_nonzero(mask[0, 0, lat_indices] != 0.0))
+        assert unmasked_samples == 0
+
+        # Sample-level restoration still keeps all samples outside [2.0, 8.0) bit-exact.
+        total_samples = round(duration * worker_mod.SAMPLE_RATE)
+        source = np.full((2, total_samples), 0.125, dtype=np.float32)
+        rendered = np.full((2, total_samples), 0.75, dtype=np.float32)
+        restored = worker_mod.restore_context_samples(rendered, source, [(2.0, 8.0)])
+        assert np.all(restored[:, :s_idx] == 0.125)
+        assert np.all(restored[:, s_idx:e_idx] == 0.75)
+        assert np.all(restored[:, e_idx:] == 0.125)
+
+
+def test_p1_resident_worker_timeout_bounds_blocking_stdin_write_and_validates_id(tmp_path):
+    from oram_sa3_server.providers.stable_audio_mlx_provider import _MLXResidentWorkerClient
+
+    mlx_dir = tmp_path / "mlx"
+    mlx_dir.mkdir()
+    settings = Settings()
+
+    # 1. Delayed reader: sleeps 400ms before reading stdin while a 256 KiB payload fills
+    #    the OS pipe buffer. A 100ms timeout must fire promptly (not block 400ms on write!).
+    delayed_stdin_worker = tmp_path / "delayed_stdin_worker.py"
+    delayed_stdin_worker.write_text(
+        "import json, sys, time\n"
+        "time.sleep(0.45)\n"
+        "line = sys.stdin.readline()\n"
+        "if line:\n"
+        "    req = json.loads(line)\n"
+        "    sys.stdout.write(json.dumps({'id': req.get('id'), 'ok': True}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    client_stdin = _MLXResidentWorkerClient(
+        python_executable=Path(sys.executable),
+        worker_script=delayed_stdin_worker,
+        mlx_dir=mlx_dir,
+        settings=settings,
+    )
+    try:
+        # Warm spawn first so Python interpreter startup isn't counted against the 100ms timeout.
+        client_stdin._ensure_proc()
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="timed out"):
+            client_stdin.request({"op": "ping", "blob": "x" * (256 * 1024)}, timeout=0.1)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25, f"stdin write was not bounded by deadline: {elapsed:.3f}s"
+        assert not client_stdin.is_alive()
+    finally:
+        client_stdin.close()
+
+    # 2. Delayed response: reads stdin immediately, sleeps 450ms before replying.
+    delayed_resp_worker = tmp_path / "delayed_resp_worker.py"
+    delayed_resp_worker.write_text(
+        "import json, sys, time\n"
+        "line = sys.stdin.readline()\n"
+        "time.sleep(0.45)\n"
+        "if line:\n"
+        "    req = json.loads(line)\n"
+        "    sys.stdout.write(json.dumps({'id': req.get('id'), 'ok': True}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    client_resp = _MLXResidentWorkerClient(
+        python_executable=Path(sys.executable),
+        worker_script=delayed_resp_worker,
+        mlx_dir=mlx_dir,
+        settings=settings,
+    )
+    try:
+        client_resp._ensure_proc()
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="timed out"):
+            client_resp.request({"op": "ping"}, timeout=0.1)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25, f"response read was not bounded by deadline: {elapsed:.3f}s"
+        assert not client_resp.is_alive()
+    finally:
+        client_resp.close()
+
+    # 3. Response ID mismatch: worker replies with wrong id -> rejected cleanly & worker killed.
+    mismatch_worker = tmp_path / "mismatch_worker.py"
+    mismatch_worker.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip():\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps({'id': 'stale-wrong-id', 'ok': True}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    client_mismatch = _MLXResidentWorkerClient(
+        python_executable=Path(sys.executable),
+        worker_script=mismatch_worker,
+        mlx_dir=mlx_dir,
+        settings=settings,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="id mismatch"):
+            client_mismatch.request({"op": "ping"}, timeout=2.0)
+        assert not client_mismatch.is_alive()
+    finally:
+        client_mismatch.close()
+
+
+def test_p2_install_local_engine_installs_soundfile_in_mlx_venv():
+    import subprocess
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "install_local_engine.sh"
+    text = script.read_text(encoding="utf-8")
+    assert "soundfile" in text
+    assert ".venv/bin/python" in text
+    check = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+    assert check.returncode == 0, check.stderr

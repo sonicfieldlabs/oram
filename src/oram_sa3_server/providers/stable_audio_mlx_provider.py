@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
+import numpy as np
 import soundfile as sf
 
 from oram_sa3_server.config import Settings
@@ -130,6 +131,12 @@ class _MLXResidentWorkerClient:
             bufsize=0,
         )
         self._proc = proc
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    os.set_blocking(stream.fileno(), False)
+                except OSError:
+                    pass
         if proc.stderr is not None:
             t = threading.Thread(
                 target=self._drain_stderr,
@@ -185,10 +192,67 @@ class _MLXResidentWorkerClient:
                 except OSError:
                     pass
 
+    def _write_with_deadline(
+        self,
+        proc: subprocess.Popen[bytes],
+        data: bytes,
+        *,
+        deadline: float,
+        timeout: float,
+        cancel_file: Path | None,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> bool:
+        if proc.stdin is None:
+            raise BrokenPipeError("MLX resident worker stdin is closed")
+        fd = proc.stdin.fileno()
+        try:
+            os.set_blocking(fd, False)
+        except OSError:
+            pass
+        view = memoryview(data)
+        written = 0
+        total = len(data)
+        cancel_sent_at: float | None = None
+
+        while written < total:
+            now = time.monotonic()
+            if is_cancelled is not None and is_cancelled():
+                if cancel_sent_at is None:
+                    self.cancel_active(cancel_file)
+                    cancel_sent_at = now
+                if written == 0 or (now - cancel_sent_at) >= self.cancel_grace_seconds:
+                    if written > 0:
+                        self._kill()
+                    return False
+
+            remaining = deadline - now
+            if remaining <= 0:
+                self._kill()
+                raise TimeoutError(f"MLX resident worker timed out after {timeout:.2f} seconds.")
+
+            wait = min(0.05, max(0.002, remaining))
+            try:
+                _, writable, _ = select.select([], [fd], [], wait)
+            except InterruptedError:
+                continue
+            except (ValueError, OSError) as exc:
+                raise BrokenPipeError("MLX resident worker stdin unavailable") from exc
+            if not writable:
+                continue
+            try:
+                n = os.write(fd, view[written:])
+            except (BlockingIOError, InterruptedError):
+                continue
+            if n <= 0:
+                raise BrokenPipeError("MLX resident worker stdin closed during write")
+            written += n
+        return True
+
     def _read_line_with_cancel(
         self,
         proc: subprocess.Popen[bytes],
         *,
+        deadline: float,
         timeout: float,
         cancel_file: Path | None,
         is_cancelled: Callable[[], bool] | None,
@@ -196,7 +260,10 @@ class _MLXResidentWorkerClient:
         if proc.stdout is None:
             return b""
         fd = proc.stdout.fileno()
-        deadline = time.monotonic() + max(0.1, float(timeout))
+        try:
+            os.set_blocking(fd, False)
+        except OSError:
+            pass
         cancel_sent_at: float | None = None
 
         while True:
@@ -216,11 +283,12 @@ class _MLXResidentWorkerClient:
                     self._kill()
                     return None
 
-            if now >= deadline:
+            remaining = deadline - now
+            if remaining <= 0:
                 self._kill()
-                raise TimeoutError(f"MLX resident worker timed out after {timeout:.0f} seconds.")
+                raise TimeoutError(f"MLX resident worker timed out after {timeout:.2f} seconds.")
 
-            wait = min(0.05, max(0.005, deadline - now))
+            wait = min(0.05, max(0.002, remaining))
             try:
                 ready, _, _ = select.select([fd], [], [], wait)
             except (InterruptedError, ValueError, OSError):
@@ -231,7 +299,7 @@ class _MLXResidentWorkerClient:
                 continue
             try:
                 chunk = os.read(fd, 65536)
-            except InterruptedError:
+            except (BlockingIOError, InterruptedError):
                 continue
             except OSError:
                 return b""
@@ -249,19 +317,29 @@ class _MLXResidentWorkerClient:
     ) -> dict[str, Any]:
         with self._io_lock:
             self._req_counter += 1
-            req_id = f"req-{self._req_counter}"
+            req_id = f"req-{self._req_counter}-{uuid4().hex[:8]}"
             body = {"id": req_id, **payload}
             encoded = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8")
+            deadline = time.monotonic() + max(0.01, float(timeout))
 
             # Retry once if the cached process had exited before accepting the write.
             proc: subprocess.Popen[bytes] | None = None
             for attempt in range(2):
                 proc = self._ensure_proc()
                 try:
-                    assert proc.stdin is not None
-                    proc.stdin.write(encoded)
-                    proc.stdin.flush()
+                    wrote = self._write_with_deadline(
+                        proc,
+                        encoded,
+                        deadline=deadline,
+                        timeout=timeout,
+                        cancel_file=cancel_file,
+                        is_cancelled=is_cancelled,
+                    )
+                    if not wrote:
+                        return {"id": req_id, "ok": False, "cancelled": True, "error": "job cancelled"}
                     break
+                except TimeoutError:
+                    raise
                 except (BrokenPipeError, OSError):
                     self._kill()
                     if attempt == 1:
@@ -272,6 +350,7 @@ class _MLXResidentWorkerClient:
             assert proc is not None
             raw_line = self._read_line_with_cancel(
                 proc,
+                deadline=deadline,
                 timeout=timeout,
                 cancel_file=cancel_file,
                 is_cancelled=is_cancelled,
@@ -299,6 +378,11 @@ class _MLXResidentWorkerClient:
             if not isinstance(resp, dict):
                 self._kill()
                 raise RuntimeError("MLX resident worker returned non-object JSON response")
+            if resp.get("id") != req_id:
+                self._kill()
+                raise RuntimeError(
+                    f"MLX resident worker response id mismatch: expected {req_id!r}, got {resp.get('id')!r}"
+                )
             return resp
 
     def close(self) -> None:
@@ -858,6 +942,17 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         self.storage.record_result(result)
         return result
 
+    def _legacy_inpaint_bounds(self, request: InpaintRequest) -> tuple[float, float, float]:
+        """Compute latent-aligned `(start, end, cli_duration)` for legacy `sa3` inpaint."""
+        start, end = request.inpaint_ranges[0]
+        step = 4096 / self.sample_rate
+        lo = max(0, math.floor(start / step))
+        hi = max(lo + 1, math.ceil(end / step))
+        aligned_start = lo * step
+        aligned_end = hi * step
+        cli_duration = max(float(request.duration), aligned_end)
+        return aligned_start, aligned_end, cli_duration
+
     def _build_command(self, request, audio_path: Path, seed: int) -> list[str]:
         if self._map_model(request.model) not in {"sm-music", "sm-sfx", "medium"}:
             raise ValueError(f"unknown MLX model: {request.model}")
@@ -865,6 +960,20 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             raise ValueError(
                 "Build one MLX inpaint command per range, then run them sequentially."
             )
+
+        cli_duration = float(request.duration)
+        inpaint_args: list[str] = []
+        if isinstance(request, InpaintRequest):
+            input_path = self._resolve_input(request.input_audio_path)
+            # Align [start, end) to covering 4096-frame latent boundaries [floor, ceil)
+            # and widen --seconds when trailing-edge alignment exceeds request.duration.
+            aligned_start, aligned_end, cli_duration = self._legacy_inpaint_bounds(request)
+            inpaint_args = [
+                "--init-audio",
+                input_path,
+                "--inpaint-range",
+                f"{aligned_start},{aligned_end}",
+            ]
 
         command = [
             str(self.sa3_binary()),
@@ -875,7 +984,7 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             "--decoder",
             self._decoder_for_model(request.model),
             "--seconds",
-            str(request.duration),
+            str(cli_duration),
             "--out",
             str(audio_path.resolve()),
             "--cfg",
@@ -891,21 +1000,8 @@ class StableAudioMLXProvider(AudioGenerationProvider):
             input_path = self._resolve_input(request.input_audio_path)
             command.extend(["--init-audio", input_path])
             command.extend(["--init-noise-level", str(request.init_noise_level)])
-        if isinstance(request, InpaintRequest):
-            input_path = self._resolve_input(request.input_audio_path)
-            start, end = request.inpaint_ranges[0]
-            # The MLX CLI rounds both edges to 4096-frame latent positions.
-            # Compute latent indices [lo, hi) directly so short selections
-            # (including in the trailing partial latent) are never dropped or
-            # shifted backward into the previous latent.
-            step = 4096 / self.sample_rate
-            if round(start / step) == round(end / step):
-                lo = math.floor(start / step)
-                hi = max(lo + 1, math.ceil(end / step))
-                start = lo * step
-                end = hi * step
-            command.extend(["--init-audio", input_path])
-            command.extend(["--inpaint-range", f"{start},{end}"])
+        if inpaint_args:
+            command.extend(inpaint_args)
         return command
 
     def _run_multi_range_inpaint(
@@ -1120,25 +1216,156 @@ class StableAudioMLXProvider(AudioGenerationProvider):
         self.storage.record_result(result)
         return result
 
-    def _run_pass(self, request, command: list[str], target: Path, *, job_id: str | None = None) -> dict:
-        process = self._run_process(command, target, request.duration, job_id=job_id)
-        if (
-            isinstance(request, InpaintRequest)
-            and not process.get("cancelled")
-            and process["error"] is None
-            and process["returncode"] == 0
+    def _pad_legacy_input(self, source: str, target_frames: int) -> Path | None:
+        """Pad a short legacy CLI input WAV with trailing silence up to `target_frames`."""
+        info = sf.info(source)
+        if info.frames >= target_frames:
+            return None
+        scratch_dir = self.settings.scratch_dir
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        padded_path = scratch_dir / f"mlx_padded_{uuid4().hex[:12]}.wav"
+        subtype = info.subtype or "PCM_16"
+        with (
+            sf.SoundFile(source, mode="r") as src_file,
+            sf.SoundFile(
+                padded_path,
+                mode="w",
+                samplerate=src_file.samplerate,
+                channels=src_file.channels,
+                subtype=subtype,
+                format="WAV",
+            ) as dst_file,
         ):
-            try:
-                source = self._resolve_input(request.input_audio_path)
-                self._restore_context(source, target, request.inpaint_ranges[0])
-            except (OSError, RuntimeError, ValueError) as exc:
-                process["error"] = f"MLX inpaint context could not be restored: {exc}"
-        return process
+            remaining = src_file.frames
+            while remaining > 0:
+                chunk = src_file.read(min(65536, remaining), dtype="float32", always_2d=True)
+                if not len(chunk):
+                    break
+                dst_file.write(chunk)
+                remaining -= len(chunk)
+            pad_frames = target_frames - src_file.frames
+            if pad_frames > 0:
+                zeros = np.zeros((min(65536, pad_frames), src_file.channels), dtype=np.float32)
+                while pad_frames > 0:
+                    take = min(len(zeros), pad_frames)
+                    dst_file.write(zeros[:take])
+                    pad_frames -= take
+        return padded_path
 
-    def _restore_context(self, source: str, target: Path, selection: tuple[float, float]) -> None:
+    def _run_pass(self, request, command: list[str], target: Path, *, job_id: str | None = None) -> dict:
+        cli_duration = float(request.duration)
+        exec_command = list(command)
+        padded_input: Path | None = None
+        if isinstance(request, InpaintRequest):
+            _, _, cli_duration = self._legacy_inpaint_bounds(request)
+            if cli_duration > float(request.duration):
+                try:
+                    source = self._resolve_input(request.input_audio_path)
+                    padded_input = self._pad_legacy_input(
+                        source,
+                        max(1, round(cli_duration * self.sample_rate)),
+                    )
+                    if padded_input is not None and "--init-audio" in exec_command:
+                        idx = exec_command.index("--init-audio") + 1
+                        exec_command[idx] = str(padded_input.resolve())
+                except (OSError, RuntimeError, ValueError) as exc:
+                    return {
+                        "command": " ".join(exec_command),
+                        "stdout": "",
+                        "stderr": "",
+                        "returncode": -1,
+                        "error": f"MLX inpaint input could not be padded: {exc}",
+                        "cancelled": False,
+                    }
+        try:
+            process = self._run_process(exec_command, target, cli_duration, job_id=job_id)
+            if (
+                isinstance(request, InpaintRequest)
+                and not process.get("cancelled")
+                and process["error"] is None
+                and process["returncode"] == 0
+            ):
+                try:
+                    source = self._resolve_input(request.input_audio_path)
+                    expected_frames = max(1, round(float(request.duration) * self.sample_rate))
+                    self._restore_context(
+                        source,
+                        target,
+                        request.inpaint_ranges[0],
+                        target_frames=expected_frames,
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    process["error"] = f"MLX inpaint context could not be restored: {exc}"
+            return process
+        finally:
+            if padded_input is not None:
+                self._cleanup_paths([padded_input])
+
+    def _restore_context(
+        self,
+        source: str,
+        target: Path,
+        selection: tuple[float, float],
+        *,
+        target_frames: int | None = None,
+    ) -> None:
         # Each MLX pass re-encodes the whole timeline. Restore all samples
-        # outside its mask before another pass can degrade earlier edits.
+        # outside its mask before another pass can degrade earlier edits,
+        # trimming back to `target_frames` when trailing-edge alignment padded CLI duration.
         start, end = (round(seconds * self.sample_rate) for seconds in selection)
+        rendered_info = sf.info(target)
+        if target_frames is not None and rendered_info.frames > target_frames:
+            tmp_target = target.with_name(f".{target.name}.{uuid4().hex[:8]}.tmp")
+            try:
+                with (
+                    sf.SoundFile(source, mode="r") as original,
+                    sf.SoundFile(target, mode="r") as rendered,
+                    sf.SoundFile(
+                        tmp_target,
+                        mode="w",
+                        samplerate=rendered.samplerate,
+                        channels=rendered.channels,
+                        subtype=rendered.subtype,
+                        format=rendered.format,
+                    ) as dst,
+                ):
+                    if original.samplerate != rendered.samplerate:
+                        raise ValueError("MLX inpaint requires input at the model sample rate")
+                    out_frames = target_frames
+                    if start == end and out_frames:
+                        start = min(int(sum(selection) * 0.5 * self.sample_rate), out_frames - 1)
+                        end = start + 1
+                    keep_len = min(len(original), out_frames)
+                    keep_segments = (
+                        (0, min(start, keep_len)),
+                        (end, keep_len),
+                    )
+                    for offset in range(0, out_frames, 65536):
+                        count = min(65536, out_frames - offset)
+                        chunk = rendered.read(count, dtype="float32", always_2d=True)
+                        if len(chunk) != count:
+                            raise ValueError("incomplete rendered audio")
+                        for seg_start, seg_end in keep_segments:
+                            ov_lo = max(offset, seg_start)
+                            ov_hi = min(offset + count, seg_end)
+                            if ov_lo >= ov_hi:
+                                continue
+                            original.seek(ov_lo)
+                            orig_block = original.read(ov_hi - ov_lo, dtype="float32", always_2d=True)
+                            if len(orig_block) != (ov_hi - ov_lo):
+                                raise ValueError("incomplete input audio")
+                            chunk[ov_lo - offset : ov_hi - offset] = (
+                                orig_block.repeat(2, axis=1)
+                                if original.channels == 1
+                                else orig_block[:, :2]
+                            )
+                        dst.write(chunk)
+                tmp_target.replace(target)
+            except Exception:
+                tmp_target.unlink(missing_ok=True)
+                raise
+            return
+
         with sf.SoundFile(source) as original, sf.SoundFile(target, mode="r+") as rendered:
             if original.samplerate != rendered.samplerate:
                 raise ValueError("MLX inpaint requires input at the model sample rate")

@@ -173,10 +173,11 @@ def compute_inpaint_latent_spans(
     sample_rate: int = SAMPLE_RATE,
     samples_per_latent: int = SAMPLES_PER_LATENT,
 ) -> list[tuple[int, int]]:
-    """Map one or more time ranges (seconds) to exact `[lo, hi)` latent spans.
+    """Map one or more time ranges (seconds) to exact covering `[lo, hi)` latent spans.
 
-    Handles short selections and trailing-edge partial latents cleanly so no
-    requested span is ever dropped or shifted backward.
+    Uses `[floor(start / step), ceil(end / step))` so 100% of requested
+    `[start, end)` samples lie inside masked latents (including short selections
+    and trailing-edge partial latents).
     """
     if not ranges:
         return []
@@ -190,13 +191,8 @@ def compute_inpaint_latent_spans(
                 f"invalid inpaint range {start_sec}..{end_sec}s "
                 f"(must satisfy 0 <= start < end <= {seconds}s)"
             )
-        lo = int(round(start_sec / step))
-        hi = int(round(end_sec / step))
-        if lo == hi:
-            lo = math.floor(start_sec / step)
-            hi = max(lo + 1, math.ceil(end_sec / step))
-        lo = max(0, min(lo, t_lat - 1))
-        hi = max(lo + 1, min(hi, t_lat))
+        lo = max(0, min(math.floor(start_sec / step), t_lat - 1))
+        hi = min(t_lat, max(lo + 1, math.ceil(end_sec / step)))
         spans.append((lo, hi))
     return spans
 
