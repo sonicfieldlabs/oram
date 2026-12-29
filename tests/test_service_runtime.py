@@ -80,8 +80,7 @@ def test_history_byte_cap_is_strict_even_for_one_large_entry(runtime):
 
     huge = SessionHistory(runtime.session, runtime.layers, max_bytes=1)
     huge.push_layer("only", layer)
-    # At least the newest entry is preserved so the latest edit remains undoable.
-    assert len(huge) == 1 and huge.undo_label == "only"
+    assert len(huge) == 0 and huge.held_bytes() == 0
 
 
 def test_history_count_limit(runtime):

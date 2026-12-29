@@ -112,13 +112,37 @@ def test_r1_lazy_package_init_for_service_and_daemon():
 
     import oram.service as svc_pkg
     import oram_daemon as daemon_pkg
+    from oram.command.result import ActionResult
 
     assert svc_pkg.OramRuntime is OramRuntime
     assert daemon_pkg.create_app is create_app
+    assert "status_for_message" in svc_pkg.__all__
+    assert "find_available_port" in daemon_pkg.__all__
+    assert svc_pkg.status_for_message(ActionResult("ok")) == "ok"
+    assert isinstance(daemon_pkg.find_available_port(), int)
     with pytest.raises(AttributeError):
         _ = svc_pkg.nonexistent_attr
     with pytest.raises(AttributeError):
         _ = daemon_pkg.nonexistent_attr
+
+    # Public compatibility exports resolve lazily without pulling scipy or fastapi
+    loaded_status = _subprocess_imports(
+        "import json, sys; from oram.service import status_for_message; "
+        "from oram.command.result import ActionResult; "
+        "assert status_for_message(ActionResult('ok')) == 'ok'; "
+        "print(json.dumps(list(sys.modules)))"
+    )
+    assert "scipy" not in loaded_status
+    assert "fastapi" not in loaded_status
+
+    loaded_port = _subprocess_imports(
+        "import json, sys; from oram_daemon import find_available_port; "
+        "p = find_available_port(); assert isinstance(p, int) and p > 0; "
+        "print(json.dumps(list(sys.modules)))"
+    )
+    assert "scipy" not in loaded_port
+    assert "fastapi" not in loaded_port
+    assert "oram_daemon.server" not in loaded_port
 
 
 def test_r1_jobs_import_skips_httpx_and_detects_timeout_lazily(tmp_path, monkeypatch):
@@ -380,6 +404,66 @@ def test_r4_grammar_remove_effect_and_generative_precedence():
     assert isinstance(fx3, ApplyEffectAction) and fx3.effect == "distortion" and fx3.parameters.character == "fuzz"
 
 
+def test_r4_grammar_add_effects_do_not_dispatch_generation():
+    parser = CommandParser()
+
+    # Effects prefixed with "add" MUST route to ApplyEffectAction, never GenerateLayerAction
+    fade_out = parser.parse("add fade out to layer 2")
+    assert isinstance(fade_out, ApplyEffectAction)
+    assert fade_out.effect == "fade_out" and fade_out.target == 2
+
+    pitch_up = parser.parse("add pitch +2")
+    assert isinstance(pitch_up, ApplyEffectAction)
+    assert pitch_up.effect == "pitch" and pitch_up.parameters.semitones == 2.0
+
+    pitch_down = parser.parse("add pitch -3 to layer 2")
+    assert isinstance(pitch_down, ApplyEffectAction)
+    assert pitch_down.effect == "pitch" and pitch_down.target == 2 and pitch_down.parameters.semitones == -3.0
+
+    low_pass = parser.parse("add a low pass filter")
+    assert isinstance(low_pass, ApplyEffectAction) and low_pass.effect == "lowpass"
+
+    low_pass_freq = parser.parse("add a low pass filter at 800 hz")
+    assert isinstance(low_pass_freq, ApplyEffectAction)
+    assert low_pass_freq.effect == "lowpass" and low_pass_freq.parameters.cutoff_hz == 800.0
+
+    high_pass = parser.parse("add high pass filter")
+    assert isinstance(high_pass, ApplyEffectAction) and high_pass.effect == "highpass"
+
+    reverb_fx = parser.parse("add reverb")
+    assert isinstance(reverb_fx, ApplyEffectAction) and reverb_fx.effect == "reverb"
+
+    chorus_fx = parser.parse("add chorus")
+    assert isinstance(chorus_fx, ApplyEffectAction) and chorus_fx.effect == "chorus"
+
+    granular_fx = parser.parse("add granular to layer 2")
+    assert isinstance(granular_fx, ApplyEffectAction)
+    assert granular_fx.effect == "granular" and granular_fx.target == 2
+
+    wide_fx = parser.parse("add stereo wide")
+    assert isinstance(wide_fx, ApplyEffectAction) and wide_fx.effect == "spatial_wide"
+
+    rem_rev = parser.parse("remove reverb")
+    assert isinstance(rem_rev, RemoveEffectAction) and rem_rev.effect == "reverb"
+
+    # Genuine generative commands still route to GenerateLayerAction
+    gen_drone = parser.parse("generate a slower dark drone")
+    assert isinstance(gen_drone, GenerateLayerAction) and "slower dark drone" in gen_drone.prompt
+
+    summon_pad = parser.parse("summon a soft bright pad")
+    assert isinstance(summon_pad, GenerateLayerAction) and "soft bright pad" in summon_pad.prompt
+
+    add_drone = parser.parse("add a dark ambient drone")
+    assert isinstance(add_drone, GenerateLayerAction) and "dark ambient drone" in add_drone.prompt
+
+    add_birds = parser.parse("add a chorus of birds")
+    assert isinstance(add_birds, GenerateLayerAction) and "chorus of birds" in add_birds.prompt
+
+    # System verb "replace" must not fall through to sound generation
+    rep = parser.parse("replace layer 2 with layer 1")
+    assert isinstance(rep, UnknownAction)
+
+
 def test_r4_grammar_system_words_overdub_bars_and_clamping(tmp_path):
     parser = CommandParser()
 
@@ -582,11 +666,13 @@ def test_r6_history_sync_and_push_edit_revision(tmp_path):
         rt.history.push_session("manual session")
         assert rt.session.edit_revision == rev0 + 2
 
-        # _trim_locked preserves at least the single newest entry when max_bytes is tiny
+        # Phase 3 strict hard memory cap: total retained bytes must NEVER exceed max_bytes
         tiny = SessionHistory(rt.session, rt.layers, max_bytes=1)
-        tiny.push_layer("keep newest", layer)
-        assert len(tiny) == 1
-        assert tiny.undo_label == "keep newest"
+        tiny.push_layer("oversized", layer)
+        assert len(tiny) == 0
+        assert tiny.held_bytes() == 0
+        assert not tiny.can_undo
+        assert tiny.undo_label == ""
     finally:
         rt.shutdown()
 
@@ -737,14 +823,17 @@ def test_r7_vectorized_waveform_matches_reference():
         assert got == expected
 
 
-def test_r7_command_log_capped_at_2000(tmp_path):
+def test_r7_command_journal_untruncated_while_ui_logs_bounded(tmp_path):
     rt = _make_runtime(tmp_path)
     try:
         from oram.command.schemas import SelectLayerAction
 
         for i in range(2050):
             rt.router.route(SelectLayerAction(target=(i % 4) + 1), raw_text=f"select {(i % 4) + 1}")
-        assert len(rt.session.commands) == 2000
+        # Authoritative session.commands journal is never truncated (Auditum provenance)
+        assert len(rt.session.commands) == 2050
+        # UI log ring stays bounded at OramRuntime.LOG_LIMIT
+        assert len(rt.logs) == OramRuntime.LOG_LIMIT
     finally:
         rt.shutdown()
 

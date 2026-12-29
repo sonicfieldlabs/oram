@@ -124,6 +124,60 @@ def test_swap_buffer_crossfade_runs_outside_buf_lock(monkeypatch):
     assert manager._swap_workspace is ws_first, "swap workspace should be reused"
 
 
+def test_swap_buffer_discards_stale_fade_when_playback_drifts_on_both_attempts(monkeypatch):
+    manager = LayerManager(SR)
+    layer = manager.layers[0]
+    # First 64 frames are -0.5, remainder is +0.5 so a stale fade from phase 0
+    # would leak wrong-phase -0.5 samples into a +0.5 signal.
+    old_buf = np.full((SR, 2), 0.5, dtype=np.float32)
+    old_buf[:64] = -0.5
+    manager.assign_buffer(layer, old_buf)
+    new_buf = np.full((SR, 2), 0.5, dtype=np.float32)
+
+    orig_render = manager._render_swap_fade
+    attempts = 0
+
+    def drift_every_attempt(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        fade = orig_render(*args, **kwargs)
+        # Advance playback 32 frames during each off-lock capture attempt
+        with layer._buf_lock:
+            layer.playhead += 32
+            layer._phase += 32.0
+        return fade
+
+    monkeypatch.setattr(manager, "_render_swap_fade", drift_every_attempt)
+    manager.swap_buffer(layer, new_buf, crossfade_ms=8.0)
+
+    assert attempts == 2
+    assert layer._swap_fade is None, "stale wrong-phase fade must be discarded after 2nd drifted attempt"
+    out = Mixer(sample_rate=SR)._pull_block(layer, 128)
+    np.testing.assert_allclose(out, 0.5, atol=1e-5)
+
+    # Contrast: drifting on attempt 1 only should retry and install a valid fade on attempt 2.
+    manager.assign_buffer(layer, old_buf)
+    attempts = 0
+
+    def drift_first_only(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        fade = orig_render(*args, **kwargs)
+        if attempts == 1:
+            with layer._buf_lock:
+                layer.playhead += 64
+                layer._phase += 64.0
+        return fade
+
+    monkeypatch.setattr(manager, "_render_swap_fade", drift_first_only)
+    manager.swap_buffer(layer, new_buf, crossfade_ms=8.0)
+    assert attempts == 2
+    assert layer._swap_fade is not None
+    # At phase 64, old signal is +0.5 and new signal is +0.5, so mixed output stays +0.5
+    out2 = Mixer(sample_rate=SR)._pull_block(layer, 128)
+    np.testing.assert_allclose(out2, 0.5, atol=1e-4)
+
+
 # ── A3: solo/mute locking & non-blocking MasterBusRecorder.write() ──────────
 
 
@@ -551,3 +605,48 @@ def test_recover_device_loss_closes_and_nulls_stream():
     assert closed == [True]
     assert engine._stream is None
     assert not engine._device_lost
+
+
+@pytest.mark.parametrize("effect", ["chorus", "flanger", "spatial_wide"])
+def test_router_chorus_flanger_spatial_wide_respect_one_shot_no_wrap(effect):
+    from oram.audio.engine import MockAudioEngine
+    from oram.command.result import Outcome
+    from oram.command.router import ActionRouter
+    from oram.command.schemas import ApplyEffectAction
+
+    session = OramSession(id="s", scene="s", sample_rate=SR)
+    manager = LayerManager(sample_rate=SR, channels=2)
+    session.layers = manager.layers
+    engine = MockAudioEngine(session=session, layer_manager=manager, sample_rate=SR)
+    router = ActionRouter(session=session, layer_manager=manager, engine=engine)
+
+    # Silent 50 ms opening, loud 100 ms ending so loop=True wraps energy into [0:50ms]
+    n = SR // 2  # 500 ms
+    head_len = int(0.010 * SR)  # check first 10 ms (well inside chorus/flanger/Haas delay)
+    buf = np.zeros((n, 2), dtype=np.float32)
+    buf[int(0.40 * SR):, :] = 0.8
+
+    one_shot_layer = manager.layers[0]
+    loop_layer = manager.layers[1]
+    manager.assign_generated_buffer(one_shot_layer, buf.copy(), prompt="hit", one_shot=True)
+    manager.assign_buffer(loop_layer, buf.copy())
+
+    try:
+        res_hit = router.route(ApplyEffectAction(target=1, effect=effect))
+        assert res_hit.outcome == Outcome.QUEUED
+        assert router._dsp_tails[0].result(timeout=5).outcome == Outcome.COMMITTED
+
+        res_loop = router.route(ApplyEffectAction(target=2, effect=effect))
+        assert res_loop.outcome == Outcome.QUEUED
+        assert router._dsp_tails[1].result(timeout=5).outcome == Outcome.COMMITTED
+
+        # One-shot opening stays completely silent (no wrap from ending)
+        hit_head_peak = float(np.max(np.abs(one_shot_layer.buffer[:head_len])))
+        assert hit_head_peak < 1e-6, f"{effect} wrapped tail into one-shot opening: peak={hit_head_peak}"
+
+        # Looping layer wraps ending into opening as intended
+        loop_head_peak = float(np.max(np.abs(loop_layer.buffer[:head_len])))
+        assert loop_head_peak > 0.05, f"{effect} did not wrap looping layer opening: peak={loop_head_peak}"
+    finally:
+        for worker in router._dsp_workers:
+            worker.shutdown(wait=False, cancel_futures=True)
