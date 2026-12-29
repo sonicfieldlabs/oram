@@ -3716,12 +3716,7 @@ def _evaluate_media_release_status(
 
     Returns ``(is_authorized, is_revoked, active_release_layer_ids, authorized_audiences)``.
     """
-    eval_key = (
-        _rfc3339_sort_key(_format_rfc3339_utc(evaluation_time, "evaluation_time"))
-        if evaluation_time is not None
-        else None
-    )
-    expiry_key = eval_key if eval_key is not None else _rfc3339_sort_key(_format_rfc3339_utc(None, "evaluation_time"))
+    eval_key = _rfc3339_sort_key(_format_rfc3339_utc(evaluation_time, "evaluation_time"))
     trusted_set = set(trusted_authorities) if trusted_authorities is not None else None
     approved_set = set(approved_receipts) if approved_receipts is not None else None
 
@@ -3733,15 +3728,14 @@ def _evaluate_media_release_status(
         if layer.get("kind") != "governance" or layer.get("subtype") != "media_release":
             continue
         created_key = _rfc3339_sort_key(layer["created_at"])
-        if eval_key is not None and created_key > eval_key:
+        if created_key > eval_key:
             continue
         releases = layer.get("media_releases")
         if not isinstance(releases, list):
             continue
-        authority = str(layer.get("authority") or "")
-        receipt_authorized = (trusted_set is None or authority in trusted_set) and (
-            approved_set is None or lid in approved_set
-        )
+        raw_authority = layer.get("authority")
+        authority = raw_authority if isinstance(raw_authority, str) and raw_authority.strip() else None
+        has_valid_layer_attr = authority is not None and ("author" not in layer or layer.get("author") == authority)
         for rel in releases:
             if not isinstance(rel, Mapping):
                 continue
@@ -3752,14 +3746,32 @@ def _evaluate_media_release_status(
                 continue
             if destination_audience is not None and audience != destination_audience:
                 continue
+            raw_authorized_by = rel.get("authorized_by")
+            authorized_by = (
+                raw_authorized_by if isinstance(raw_authorized_by, str) and raw_authorized_by.strip() else None
+            )
+            attribution_valid = (
+                has_valid_layer_attr
+                and authorized_by == authority
+                and ("author" not in rel or rel.get("author") == authority)
+            )
+            receipt_authorized = (
+                attribution_valid
+                and (trusted_set is None or authority in trusted_set)
+                and (approved_set is None or lid in approved_set)
+            )
             if rel.get("revoked") is True:
                 if not receipt_authorized:
                     untrusted_revocation = True
                 revocations[lid] = (created_key, audience)
             elif receipt_authorized:
+                not_before = rel.get("not_before")
+                if not_before is not None:
+                    if _rfc3339_sort_key(_format_rfc3339_utc(not_before, "media_release.not_before")) > eval_key:
+                        continue
                 expires_at = rel.get("expires_at")
                 if expires_at is not None:
-                    if _rfc3339_sort_key(_format_rfc3339_utc(expires_at, "media_release.expires_at")) <= expiry_key:
+                    if _rfc3339_sort_key(_format_rfc3339_utc(expires_at, "media_release.expires_at")) <= eval_key:
                         continue
                 grants[lid] = (created_key, audience)
 
@@ -3839,6 +3851,10 @@ def _normalize_auditum_input(
                 report.raise_if_invalid()
             except AuditumError as exc:
                 raise ValueError(f"Invalid Auditum container: {exc.message}") from exc
+        elif verify_signatures:
+            raise ValueError(
+                "verify_signatures=True requires optional package 'auditum' to verify raw layer and signature bytes"
+            )
         layers_from_obj: dict[str, dict[str, Any]] = {}
         for entry_path, raw_bytes in source.payloads.items():
             match = _IMPORT_LAYER_PATH_RE.fullmatch(entry_path)
@@ -3858,6 +3874,12 @@ def _normalize_auditum_input(
 
     if not isinstance(source, Mapping):
         raise ValueError("source: expected a decoded Auditum bundle dict, ContainerData, or .auditum path")
+
+    if verify_signatures:
+        raise ValueError(
+            "verify_signatures=True is not supported for decoded dictionary imports; "
+            "pass a .auditum archive, .auditum.d bundle path, or ContainerData with raw signature/layer bytes"
+        )
 
     # Shape 1: single encounter layer dict directly
     if source.get("schema") == AUDITUM_LAYER_SCHEMA and source.get("kind") == "encounter":
@@ -4015,6 +4037,10 @@ def import_auditum_to_layer(
         for hid in resolved_heads:
             if hid not in layers:
                 raise ValueError(f"head_ids: unknown layer {hid}")
+        if sorted(resolved_heads) != computed_heads:
+            raise ValueError(
+                f"head_ids mismatch: declared {sorted(resolved_heads)}, computed DAG tips {computed_heads}"
+            )
     else:
         resolved_heads = computed_heads
 
@@ -4351,7 +4377,8 @@ def import_auditum_to_layer(
         "listening_context": listening_context,
         "orientation_sha256": latest_orientation,
         "embedded_audio": embedded_audio,
-        "audio_authorized": bool(embedded_audio),
+        "audio_authorized": bool(embedded_audio)
+        and all(item.get("media_release_authorized") is True for item in embedded_audio),
         "media_absences": media_absences,
     }
     _assert_portable_safety(seed)

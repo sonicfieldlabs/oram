@@ -1853,9 +1853,10 @@ def test_import_auditum_to_layer_from_packed_archive_roundtrip(tmp_path):
         assert seed["genesis_id"] == enc1["genesis_id"]
         assert seed["source_genesis_ids"] == [enc1["genesis_id"]]
         assert seed["orientation_sha256"] == orient_sha
-        assert seed["audio_authorized"] is True
+        assert seed["audio_authorized"] is False
         assert len(seed["embedded_audio"]) == 1
         assert seed["embedded_audio"][0]["sha256"] == stem1_sha
+        assert seed["embedded_audio"][0]["media_release_authorized"] is False
         assert seed["embedded_audio"][0]["verified_in_container"] is True
 
     # Round-trip into a downstream ORAM derivation bundle and verify with auditum.verify()
@@ -2007,8 +2008,227 @@ def test_cli_export_auditum_bundle_and_single_archive_with_auditum(monkeypatch, 
     media_slice = auditum.locate_media_slice(slot1_arc, stem1_sha)
     assert media_slice is not None and media_slice.aligned_64 is True
 
-    # Round-trip imported seed from the CLI-exported archive
+    # Round-trip imported seed from the CLI-exported archive (no media_release -> audio_authorized=False)
     seed = import_auditum_to_layer(slot1_arc)
-    assert seed["audio_authorized"] is True
+    assert seed["audio_authorized"] is False
     assert seed["embedded_audio"][0]["sha256"] == stem1_sha
+    assert seed["embedded_audio"][0]["media_release_authorized"] is False
     assert seed["embedded_audio"][0]["verified_in_container"] is True
+
+    # 4. Directory --bundle --slot 2 export emits a filtered collection consistent with slot_2.auditum only
+    slot2_dir = tmp_path / "slot2_bundle_dir"
+    res_slot2_dir = CliRunner().invoke(
+        cli,
+        ["export-auditum", str(saved_folder), "--bundle", "--slot", "2", "-o", str(slot2_dir)],
+    )
+    assert res_slot2_dir.exit_code == 0, res_slot2_dir.output
+    assert (slot2_dir / "slot_2.auditum").is_file()
+    assert not (slot2_dir / "slot_1.auditum").exists()
+    assert not (slot2_dir / "slot_3.auditum").exists()
+    slot2_col = json.loads((slot2_dir / "collection.auditum.json").read_text(encoding="utf-8"))
+    _assert_valid_collection(slot2_col)
+    slot2_manifest = auditum.load_container(slot2_dir / "slot_2.auditum").manifest
+    assert [m["genesis_id"] for m in slot2_col["members"]] == [slot2_manifest["genesis_id"]]
+    assert all(m["status"] == "present" for m in slot2_col["members"])
+    assert "ties" not in slot2_col
+    assert all(
+        mv.get("genesis_id") in (None, slot2_manifest["genesis_id"])
+        for mv in slot2_col.get("moves", [])
+    )
+    for member in slot2_col["members"]:
+        if "relative_path" in member:
+            assert (slot2_dir / member["relative_path"]).exists()
+
+
+def test_import_auditum_to_layer_audit_regressions():
+    wav_sha = "3" * 64
+    orient_sha = "d" * 64
+    future_ts = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    past_ts = "2026-12-28T18:03:00Z"
+
+    # 1. Default import without an active media_release MUST return audio_authorized=False
+    unreleased = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    seed_default = import_auditum_to_layer(unreleased)
+    assert seed_default["audio_authorized"] is False
+    assert len(seed_default["embedded_audio"]) == 1
+    assert seed_default["embedded_audio"][0]["media_release_authorized"] is False
+
+    # 2a. Future-dated media_release layer created_at is rejected when evaluation_time is omitted
+    future_created = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    gid = future_created["manifest"]["genesis_id"]
+    head = future_created["manifest"]["head_ids"][0]
+    future_layer = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "governance",
+        "subtype": "media_release",
+        "parent_ids": [head],
+        "created_at": future_ts,
+        "authority": "studio-owner",
+        "content_included": False,
+        "media_releases": [
+            {
+                "media_sha256": wav_sha,
+                "genesis_id": gid,
+                "audience": "local_studio",
+                "authorized_by": "studio-owner",
+                "basis": "future_grant",
+            }
+        ],
+    }
+    future_lid = sha256_jcs(future_layer)
+    future_created["layers"][future_lid] = future_layer
+    future_created["manifest"]["head_ids"] = [future_lid]
+    seed_future_created = import_auditum_to_layer(future_created, destination_audience="local_studio")
+    assert seed_future_created["audio_authorized"] is False
+    assert seed_future_created["embedded_audio"][0]["media_release_authorized"] is False
+
+    # 2b. Future-dated media_release.not_before is rejected when evaluation_time is omitted,
+    #     and accepted once evaluation_time reaches not_before.
+    future_nb = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=False,
+    )
+    nb_gid = future_nb["manifest"]["genesis_id"]
+    nb_head = future_nb["manifest"]["head_ids"][0]
+    nb_layer = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "governance",
+        "subtype": "media_release",
+        "parent_ids": [nb_head],
+        "created_at": past_ts,
+        "authority": "studio-owner",
+        "content_included": False,
+        "media_releases": [
+            {
+                "media_sha256": wav_sha,
+                "genesis_id": nb_gid,
+                "audience": "local_studio",
+                "authorized_by": "studio-owner",
+                "basis": "embargoed_grant",
+                "not_before": future_ts,
+            }
+        ],
+    }
+    nb_lid = sha256_jcs(nb_layer)
+    future_nb["layers"][nb_lid] = nb_layer
+    future_nb["manifest"]["head_ids"] = [nb_lid]
+    seed_nb_now = import_auditum_to_layer(future_nb, destination_audience="local_studio")
+    assert seed_nb_now["audio_authorized"] is False
+    assert seed_nb_now["embedded_audio"][0]["media_release_authorized"] is False
+    seed_nb_later = import_auditum_to_layer(
+        future_nb,
+        destination_audience="local_studio",
+        evaluation_time=future_ts,
+    )
+    assert seed_nb_later["audio_authorized"] is True
+    assert seed_nb_later["embedded_audio"][0]["media_release_authorized"] is True
+
+    # 3. Inconsistent or missing author/authority/authorized_by attribution is rejected
+    for label, layer_overrides, rel_overrides in (
+        ("mismatched_authorized_by", {}, {"authorized_by": "impostor"}),
+        ("missing_authorized_by", {}, {"authorized_by": None}),
+        ("missing_authority", {"authority": ""}, {}),
+        ("mismatched_layer_author", {"author": "impostor"}, {}),
+        ("mismatched_rel_author", {}, {"author": "impostor"}),
+    ):
+        bad_attr = _build_upstream_germ_decoded_bundle(
+            wav_sha=wav_sha,
+            wav_bytes_len=1024,
+            orientation_sha=orient_sha,
+            with_media_release=False,
+        )
+        b_gid = bad_attr["manifest"]["genesis_id"]
+        b_head = bad_attr["manifest"]["head_ids"][0]
+        rel_obj: dict = {
+            "media_sha256": wav_sha,
+            "genesis_id": b_gid,
+            "audience": "local_studio",
+            "authorized_by": "studio-owner",
+            "basis": label,
+        }
+        for k, v in rel_overrides.items():
+            if v is None:
+                rel_obj.pop(k, None)
+            else:
+                rel_obj[k] = v
+        b_layer: dict = {
+            "schema": AUDITUM_LAYER_SCHEMA,
+            "kind": "governance",
+            "subtype": "media_release",
+            "parent_ids": [b_head],
+            "created_at": past_ts,
+            "authority": "studio-owner",
+            "content_included": False,
+            "media_releases": [rel_obj],
+        }
+        for k, v in layer_overrides.items():
+            b_layer[k] = v
+        b_lid = sha256_jcs(b_layer)
+        bad_attr["layers"][b_lid] = b_layer
+        bad_attr["manifest"]["head_ids"] = [b_lid]
+        seed_bad = import_auditum_to_layer(bad_attr, destination_audience="local_studio")
+        assert seed_bad["audio_authorized"] is False, f"{label} should be rejected"
+        assert seed_bad["embedded_audio"][0]["media_release_authorized"] is False, f"{label} should be rejected"
+
+    # Inconsistent revocation fails closed (audio refused)
+    bad_rev = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=True,
+    )
+    r_gid = bad_rev["manifest"]["genesis_id"]
+    r_head = bad_rev["manifest"]["head_ids"][0]
+    r_layer = {
+        "schema": AUDITUM_LAYER_SCHEMA,
+        "kind": "governance",
+        "subtype": "media_release",
+        "parent_ids": [r_head],
+        "created_at": "2026-12-28T18:04:00Z",
+        "authority": "studio-owner",
+        "content_included": False,
+        "media_releases": [
+            {
+                "media_sha256": wav_sha,
+                "genesis_id": r_gid,
+                "audience": "local_studio",
+                "authorized_by": "other-party",
+                "basis": "revoked",
+                "revoked": True,
+            }
+        ],
+    }
+    r_lid = sha256_jcs(r_layer)
+    bad_rev["layers"][r_lid] = r_layer
+    bad_rev["manifest"]["head_ids"] = [r_lid]
+    seed_bad_rev = import_auditum_to_layer(bad_rev, destination_audience="local_studio")
+    assert seed_bad_rev["audio_authorized"] is False
+    assert seed_bad_rev["embedded_audio"] == []
+    assert any(a["absence_kind"] == "refused" for a in seed_bad_rev["media_absences"])
+
+    # 4. Mismatched manifest head_ids vs computed DAG tips MUST be rejected
+    bad_heads = _build_upstream_germ_decoded_bundle(
+        wav_sha=wav_sha,
+        wav_bytes_len=1024,
+        orientation_sha=orient_sha,
+        with_media_release=True,
+    )
+    bad_heads["manifest"]["head_ids"] = [bad_heads["manifest"]["genesis_id"]]
+    with pytest.raises(ValueError, match="head_ids mismatch"):
+        import_auditum_to_layer(bad_heads)
+
+    # 5. verify_signatures=True on a decoded dict MUST fail closed with ValueError
+    with pytest.raises(ValueError, match="verify_signatures=True is not supported"):
+        import_auditum_to_layer(unreleased, verify_signatures=True)

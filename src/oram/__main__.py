@@ -393,11 +393,49 @@ def export_auditum(
             if res["archive_path"] is not None:
                 written_archives.append(res["archive_path"])
 
+        collection_doc = exported["collection"]
+        if slot is not None:
+            exported_gids = {enc["genesis_id"] for enc in encounters}
+            filtered_collection = dict(collection_doc)
+            filtered_collection["members"] = [
+                m for m in collection_doc.get("members", []) if m.get("genesis_id") in exported_gids
+            ]
+            if "ties" in collection_doc:
+                kept_ties = [
+                    t
+                    for t in collection_doc["ties"]
+                    if t.get("from_genesis_id") in exported_gids and t.get("to_genesis_id") in exported_gids
+                ]
+                if kept_ties:
+                    filtered_collection["ties"] = kept_ties
+                else:
+                    filtered_collection.pop("ties", None)
+            if "moves" in collection_doc:
+                kept_moves = [
+                    mv
+                    for mv in collection_doc["moves"]
+                    if mv.get("genesis_id") is None or mv.get("genesis_id") in exported_gids
+                ]
+                filtered_collection["moves"] = kept_moves
+            if isinstance(collection_doc.get("ext"), dict):
+                filtered_ext = json.loads(json.dumps(collection_doc["ext"]))
+                oram_ext = filtered_ext.get(exported["profile_id"])
+                if isinstance(oram_ext, dict) and "unresolved_parents" in oram_ext:
+                    kept_unresolved = [
+                        up for up in oram_ext["unresolved_parents"] if up.get("slot") == slot
+                    ]
+                    if kept_unresolved:
+                        oram_ext["unresolved_parents"] = kept_unresolved
+                    else:
+                        oram_ext.pop("unresolved_parents", None)
+                filtered_collection["ext"] = filtered_ext
+            collection_doc = filtered_collection
+
         collection_file = target_dir / "collection.auditum.json"
         if collection_file.exists() and not overwrite:
             raise FileExistsError(f"target already exists ({collection_file}); pass --overwrite to replace")
         collection_file.write_text(
-            json.dumps(exported["collection"], indent=2, ensure_ascii=False) + "\n",
+            json.dumps(collection_doc, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
     except typer.Exit:
