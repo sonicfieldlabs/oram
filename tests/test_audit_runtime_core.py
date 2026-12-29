@@ -890,3 +890,25 @@ def test_r7_pure_asgi_middleware_idempotent_shutdown_fal_redaction_and_daemon_th
         cmds.close()
     finally:
         rt2.shutdown()
+
+
+def test_astra_reaudit_grammar_hyphens_units_and_reverse_prompt():
+    from oram.command.parser import CommandParser
+    from oram.command.schemas import ApplyEffectAction, GenerateLayerAction
+
+    parser = CommandParser()
+
+    a1 = parser.parse("add pitch +2 semitones")
+    assert isinstance(a1, ApplyEffectAction) and a1.effect == "pitch" and a1.parameters.semitones == 2.0
+
+    a2 = parser.parse("add a low-pass filter")
+    assert isinstance(a2, ApplyEffectAction) and a2.effect == "lowpass"
+
+    a3 = parser.parse("add a fade-out to layer 2")
+    assert isinstance(a3, ApplyEffectAction) and a3.effect == "fade_out" and a3.target == 2
+
+    a4 = parser.parse("add a reverse guitar riff")
+    assert isinstance(a4, GenerateLayerAction) and "reverse guitar riff" in a4.prompt
+
+    a5 = parser.parse("reverse layer 2")
+    assert isinstance(a5, ApplyEffectAction) and a5.effect == "reverse" and a5.target == 2

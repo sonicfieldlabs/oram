@@ -132,11 +132,14 @@ class _MLXResidentWorkerClient:
         )
         self._proc = proc
         for stream in (proc.stdin, proc.stdout):
-            if stream is not None:
-                try:
-                    os.set_blocking(stream.fileno(), False)
-                except OSError:
-                    pass
+            if stream is None:
+                self._kill_locked()
+                raise RuntimeError("MLX resident worker pipe missing")
+            try:
+                os.set_blocking(stream.fileno(), False)
+            except OSError as exc:
+                self._kill_locked()
+                raise RuntimeError("failed to configure non-blocking MLX worker pipe") from exc
         if proc.stderr is not None:
             t = threading.Thread(
                 target=self._drain_stderr,
@@ -207,8 +210,9 @@ class _MLXResidentWorkerClient:
         fd = proc.stdin.fileno()
         try:
             os.set_blocking(fd, False)
-        except OSError:
-            pass
+        except OSError as exc:
+            self._kill()
+            raise RuntimeError("failed to configure non-blocking MLX worker stdin") from exc
         view = memoryview(data)
         written = 0
         total = len(data)
@@ -262,8 +266,9 @@ class _MLXResidentWorkerClient:
         fd = proc.stdout.fileno()
         try:
             os.set_blocking(fd, False)
-        except OSError:
-            pass
+        except OSError as exc:
+            self._kill()
+            raise RuntimeError("failed to configure non-blocking MLX worker stdout") from exc
         cancel_sent_at: float | None = None
 
         while True:

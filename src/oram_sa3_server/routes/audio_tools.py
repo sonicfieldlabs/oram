@@ -860,6 +860,7 @@ def operate_audio(request: AudioToolRequest) -> GenerationResult:
             provider="local",
             model="wav-tools",
             mode="audio-metadata",
+            ephemeral=False,
         )
         storage.record_result(result)
         return result

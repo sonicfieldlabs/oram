@@ -457,6 +457,8 @@ final class DaemonManager: @unchecked Sendable {
             "run",
             "--locked",
             "--no-editable",
+            "--reinstall-package",
+            "oram",
             "--project",
             root.path,
             "oram",

@@ -67,35 +67,18 @@ class JobRunner:
         with self._lock:
             future = self._futures.get(job_id)
         if future is None:
-            job = self.storage.get_job(job_id)
-            if job is None:
-                return {"cancelled": False, "status": "missing"}
-            if job.status in {"queued", "running"}:
-                self.storage.trigger_job_cancel(job_id)
-                self.storage.update_job(
-                    job_id,
-                    status="cancelled",
-                    error="job cancelled",
-                )
-                return {"cancelled": True, "status": "cancelled"}
-            return {"cancelled": False, "status": job.status}
+            cancelled, status = self.storage.cancel_job(job_id, error="job cancelled")
+            return {"cancelled": cancelled, "status": status}
         if future.cancel():
-            self.storage.trigger_job_cancel(job_id)
-            self.storage.update_job(
+            cancelled, status = self.storage.cancel_job(
                 job_id,
-                status="cancelled",
                 error="job cancelled before execution",
             )
             self._forget(job_id)
-            return {"cancelled": True, "status": "cancelled"}
-        # Running job: signal cancel event + invoke cancel hooks (e.g. terminate subprocess).
-        self.storage.trigger_job_cancel(job_id)
-        self.storage.update_job(
-            job_id,
-            status="cancelled",
-            error="job cancelled",
-        )
-        return {"cancelled": True, "status": "cancelled"}
+            return {"cancelled": cancelled, "status": status}
+        # Running job: atomically mark cancelled + signal cancel event & hooks.
+        cancelled, status = self.storage.cancel_job(job_id, error="job cancelled")
+        return {"cancelled": cancelled, "status": status}
 
     def _forget(self, job_id: str) -> None:
         with self._lock:

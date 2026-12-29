@@ -389,20 +389,34 @@ _BITCRUSH_FX_RE = re.compile(
 )
 
 
+_PITCH_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:a\s+|an\s+|some\s+|more\s+|)?pitch"
+    rf"(?:\s+(?:up|down|shift))?"
+    rf"(?:\s+(?:on|to)\s+layer\s+\w+)?"
+    rf"(?:\s+(?:by\s+)?[+-]?\d+(?:\.\d+)?\s*(?:semitones?|st)?)?"
+    rf"{_FX_SUFFIX}$"
+)
+_REVERSE_FX_RE = re.compile(
+    rf"^{_FX_PREFIX}(?:reverse|reversed){_FX_SUFFIX}$"
+)
+
+
 def _is_explicit_fx(text: str) -> bool:
-    """True if text is an anchored imperative FX command (e.g. 'add reverb', 'add delay')."""
+    """True if text is an anchored imperative FX command (e.g. 'add reverb', 'add pitch +2 semitones')."""
     return bool(
         _fx_command(
             text,
-            "ping\\s*pong\\s+delay", "delay", "echo", "chorus", "flanger?", "phaser?",
+            r"ping[\s-]*pong\s+delay", "delay", "echo", "chorus", "flanger?", "phaser?",
             "stutter", "glitch", "reverb",
-            "low\\s*pass(?:\\s+filter)?", "high\\s*pass(?:\\s+filter)?", "band\\s*pass(?:\\s+filter)?",
-            "fade\\s+in", "fade\\s+out", "trim\\s+(?:the\\s+)?(?:start|beginning|end)",
-            "spatial\\s+(?:near|far|wide)", "stereo\\s+wide", "stretch\\s+breathe",
-            "granular", "reverse", "normalize", "normalise",
+            r"low[\s-]*pass(?:\s+filter)?", r"high[\s-]*pass(?:\s+filter)?", r"band[\s-]*pass(?:\s+filter)?",
+            r"fade[\s-]+in", r"fade[\s-]+out", r"trim\s+(?:the\s+)?(?:start|beginning|end)",
+            r"spatial\s+(?:near|far|wide)", r"stereo\s+wide", r"stretch\s+breathe",
+            "granular", "normalize", "normalise",
         )
         or _DISTORT_FX_RE.match(text)
         or _BITCRUSH_FX_RE.match(text)
+        or _PITCH_FX_RE.match(text)
+        or _REVERSE_FX_RE.match(text)
     )
 
 
@@ -410,7 +424,7 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
     """match transform / DSP commands."""
     target = _target(entities)
 
-    if re.search(r"\breverse\b", text):
+    if _REVERSE_FX_RE.match(text) or re.match(r"^(?:play\s+it\s+)?backwards?(?:\s+layer\s+\w+)?$", text):
         return ApplyEffectAction(target=target, effect="reverse")
 
     if re.search(r"\bslower\b", text):
@@ -455,13 +469,13 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
 
     # --- filters with explicit frequency / resonance ---
     filter_match = re.search(
-        rf"\b(?:filter(?:\s+layer\s+\w+)?\s+)?(low\s*pass|high\s*pass|band\s*pass)(?:\s+filter)?\b"
+        rf"\b(?:filter(?:\s+layer\s+\w+)?\s+)?(low[\s-]*pass|high[\s-]*pass|band[\s-]*pass)(?:\s+filter)?\b"
         rf"(?:\s+(?:on|to)\s+layer\s+\w+)?"
         rf"(?:\s+(?:at\s+)?{_NUM}(?:\s*(?:hz|hertz))?)?(?:\s+q\s+{_NUM})?",
         text,
     )
     if filter_match:
-        kind = filter_match.group(1).replace(" ", "")
+        kind = re.sub(r"[\s-]+", "", filter_match.group(1))
         cutoff = float(filter_match.group(2)) if filter_match.group(2) else None
         q = float(filter_match.group(3)) if filter_match.group(3) else None
         if cutoff is not None:
@@ -534,10 +548,10 @@ def _match_transform(text: str, entities: ExtractedEntities) -> OramAction | Non
     ):
         return ApplyEffectAction(target=target, effect="spatial_wide")
 
-    if re.search(r"\bfade\s+(the\s+)?end\b|fade\s+out\b", text):
+    if re.search(r"\bfade\s+(the\s+)?end\b|\bfade[\s-]+out\b", text):
         return ApplyEffectAction(target=target, effect="fade_out")
 
-    if re.search(r"\bfade\s+in\b|fade\s+(the\s+)?start\b|fade\s+(the\s+)?beginning\b", text):
+    if re.search(r"\bfade[\s-]+in\b|\bfade\s+(the\s+)?start\b|\bfade\s+(the\s+)?beginning\b", text):
         return ApplyEffectAction(target=target, effect="fade_in")
 
     if re.search(r"\btrim\s+(the\s+)?(beginning|start)\b", text):
@@ -632,19 +646,10 @@ def _match_generative(text: str, entities: ExtractedEntities) -> OramAction | No
     if text.startswith("add "):
         if _is_explicit_fx(text):
             return None
+        # Only defer anchored effect/spatial commands, not descriptive prompts like
+        # "add a reverse guitar riff" or "add a dark ambient drone".
         stripped = re.sub(r"^add\s+(?:(?:a|an|some|more)\s+)?", "", text).strip()
-        has_sound_word = any(w in stripped for w in _GEN_SOUND_WORDS)
-        if not has_sound_word and (
-            _match_transform(text, entities) is not None
-            or _match_spatial(text, entities) is not None
-            or (
-                stripped != text
-                and (
-                    _match_transform(stripped, entities) is not None
-                    or _match_spatial(stripped, entities) is not None
-                )
-            )
-        ):
+        if stripped != text and _is_explicit_fx(stripped):
             return None
 
     gen_patterns = [

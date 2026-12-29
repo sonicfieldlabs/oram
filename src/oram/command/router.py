@@ -616,6 +616,7 @@ class ActionRouter:
                 tone_hz=params.tone_hz,
                 wet=params.wet if params.wet is not None else 1.0,
                 sample_rate=sr,
+                loop=not one_shot,
             )
         elif action.effect == "bitcrush":
             buf = bitcrush(

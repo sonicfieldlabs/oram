@@ -794,3 +794,30 @@ def test_p2_install_local_engine_installs_soundfile_in_mlx_venv():
     assert ".venv/bin/python" in text
     check = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
     assert check.returncode == 0, check.stderr
+
+
+def test_p1_nonblocking_pipe_setup_failure_kills_worker_and_raises(tmp_path, monkeypatch):
+    import os as _os
+
+    from oram_sa3_server.config import Settings
+    from oram_sa3_server.providers.stable_audio_mlx_provider import _MLXResidentWorkerClient
+
+    mlx_dir = tmp_path / "mlx"
+    mlx_dir.mkdir()
+    dummy_worker = tmp_path / "dummy_worker.py"
+    dummy_worker.write_text("import time; time.sleep(10)\n", encoding="utf-8")
+    settings = Settings()
+
+    client = _MLXResidentWorkerClient(
+        python_executable=Path(sys.executable),
+        worker_script=dummy_worker,
+        mlx_dir=mlx_dir,
+        settings=settings,
+    )
+    monkeypatch.setattr(_os, "set_blocking", lambda _fd, _flag: (_ for _ in ()).throw(OSError("unsupported")))
+    try:
+        with pytest.raises(RuntimeError, match="non-blocking"):
+            client.request({"op": "ping"}, timeout=0.1)
+        assert not client.is_alive()
+    finally:
+        client.close()

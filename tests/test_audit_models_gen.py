@@ -721,12 +721,18 @@ def test_m9_storage_retention_eviction_and_active_job_protection(sa3_store):
     active_wav = sa3_store.audio_dir / f"active_{short}.wav"
     active_meta = sa3_store.metadata_dir / f"active_{short}.json"
     active_wav.write_bytes(b"a" * 2048)
-    active_meta.write_text(json.dumps({"ephemeral": True}), encoding="utf-8")
+    active_meta.write_text(
+        json.dumps({"ephemeral": True, "output_audio_path": sa3_store.relative_path(active_wav)}),
+        encoding="utf-8",
+    )
 
     old_wav = sa3_store.audio_dir / "old_item.wav"
     old_meta = sa3_store.metadata_dir / "old_item.json"
     old_wav.write_bytes(b"b" * 2048)
-    old_meta.write_text(json.dumps({"ephemeral": True}), encoding="utf-8")
+    old_meta.write_text(
+        json.dumps({"ephemeral": True, "output_audio_path": sa3_store.relative_path(old_wav)}),
+        encoding="utf-8",
+    )
     old_time = time.time() - 7200
     os.utime(old_wav, (old_time, old_time))
     os.utime(old_meta, (old_time, old_time))
@@ -734,8 +740,11 @@ def test_m9_storage_retention_eviction_and_active_job_protection(sa3_store):
     mid_wav = sa3_store.audio_dir / "mid_item.wav"
     mid_meta = sa3_store.metadata_dir / "mid_item.json"
     mid_wav.write_bytes(b"c" * 2048)
-    mid_meta.write_text(json.dumps({"ephemeral": True}), encoding="utf-8")
-    mid_time = time.time() - 60
+    mid_meta.write_text(
+        json.dumps({"ephemeral": True, "output_audio_path": sa3_store.relative_path(mid_wav)}),
+        encoding="utf-8",
+    )
+    mid_time = time.time() - 600
     os.utime(mid_wav, (mid_time, mid_time))
     os.utime(mid_meta, (mid_time, mid_time))
 
@@ -903,9 +912,11 @@ def test_p0_storage_retention_protects_imports_durable_symlinks_and_recent_resul
         assert ext_link.is_symlink() and external_target.exists()
         assert internal_link.is_symlink() and durable_wav.exists()
 
-        # Once the newly completed ephemeral job ages past grace, byte-cap eviction removes it cleanly,
-        # while imports, durable renders, and symlinks remain intact.
+        # Once the newly completed ephemeral job ages past grace (both in-memory and on disk),
+        # byte-cap eviction removes it cleanly, while imports, durable renders, and symlinks remain intact.
         sa3_store.jobs[fresh_job]["completed_at"] = ancient
+        os.utime(fresh_wav, (ancient, ancient))
+        os.utime(fresh_meta, (ancient, ancient))
         deleted = sa3_store.evict_outputs(max_bytes=512, ttl_seconds=60.0)
         assert deleted == 2
         assert not fresh_wav.exists() and not fresh_meta.exists()
@@ -938,7 +949,16 @@ def test_m9_ephemeral_error_metadata_and_artifacts_cleanup_route(sa3_store, monk
     wav = sa3_store.audio_dir / "ephem.wav"
     meta = sa3_store.metadata_dir / "ephem.json"
     wav.write_bytes(b"RIFF")
-    meta.write_text("{}", encoding="utf-8")
+    meta.write_text(
+        json.dumps(
+            {
+                "ephemeral": True,
+                "job_id": done_id,
+                "output_audio_path": sa3_store.relative_path(wav),
+            }
+        ),
+        encoding="utf-8",
+    )
     sa3_store.update_job(
         done_id,
         audio_files=[sa3_store.relative_path(wav)],
@@ -1622,3 +1642,117 @@ def test_m11_vectorized_sa3_dsp_control_pitch_guard_and_lazy_httpx(tmp_path, mon
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_astra_reaudit_storage_ownership_cleanup_grace_cancel_and_malformed_meta(sa3_store):
+    """Regression suite for Astra re-audit P0/P1 storage findings."""
+    from oram_sa3_server.schemas import GenerationResult as Sa3GenerationResult
+    from oram_sa3_server.storage import StorageManager
+
+    storage = sa3_store
+    storage.settings.max_output_bytes = 1
+    storage.settings.retention_ttl_seconds = 60.0
+    storage.ensure_dirs()
+
+    # 1. [P0] Unrelated .flac sharing basename with ephemeral .wav sidecar must NOT be deleted.
+    unrelated_flac = storage.audio_dir / "shared_stem.flac"
+    unrelated_flac.write_bytes(b"durable-flac" * 100)
+    eph_wav = storage.audio_dir / "shared_stem.wav"
+    eph_wav.write_bytes(b"ephemeral-wav" * 100)
+    eph_meta = storage.metadata_dir / "shared_stem.json"
+    old_ts = time.time() - 3600.0
+    eph_meta.write_text(
+        json.dumps(
+            {
+                "ephemeral": True,
+                "mode": "text-to-audio",
+                "output_audio_path": storage.relative_path(eph_wav),
+                "completed_at": old_ts,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(unrelated_flac, (old_ts - 600, old_ts - 600))
+    os.utime(eph_wav, (old_ts, old_ts))
+    os.utime(eph_meta, (old_ts, old_ts))
+
+    storage.evict_outputs(max_bytes=1, ttl_seconds=60.0, recent_grace_seconds=0.0)
+    assert unrelated_flac.exists(), "unrelated same-stem FLAC must never be evicted"
+    assert not eph_wav.exists()
+    assert not eph_meta.exists()
+
+    # 2. [P0] Explicit cleanup_job_artifacts on metadata-edit job must NOT delete durable import.
+    imp_wav = storage.audio_dir / "imported_clip.wav"
+    imp_wav.write_bytes(b"imported-audio" * 50)
+    imp_meta = storage.metadata_dir / "imported_clip.json"
+    imp_meta.write_text(
+        json.dumps(
+            {
+                "ephemeral": False,
+                "imported": True,
+                "mode": "import",
+                "output_audio_path": storage.relative_path(imp_wav),
+            }
+        ),
+        encoding="utf-8",
+    )
+    storage.record_result(
+        Sa3GenerationResult(
+            job_id="metadata-edit",
+            status="done",
+            audio_files=[storage.relative_path(imp_wav)],
+            metadata_files=[storage.relative_path(imp_meta)],
+            provider="local",
+            model="wav-tools",
+            mode="audio-metadata",
+            ephemeral=False,
+        )
+    )
+    assert storage.cleanup_job_artifacts("metadata-edit") == 0
+    assert imp_wav.exists() and imp_meta.exists()
+
+    # 3. [P1] Persisted completed_at grace survives storage restart & >500-job turnover.
+    fresh_wav = storage.audio_dir / "fresh_ephemeral.wav"
+    fresh_wav.write_bytes(b"fresh" * 100)
+    fresh_meta = storage.metadata_dir / "fresh_ephemeral.json"
+    storage.write_metadata(
+        metadata_path=fresh_meta,
+        request=GenerateRequest(prompt="fresh", ephemeral=True),
+        mode="text-to-audio",
+        provider="mock",
+        model="mock-v1",
+        seed=1,
+        output_audio_path=fresh_wav,
+        sample_rate=44100,
+        status="done",
+    )
+    restarted = StorageManager(storage.settings)
+    restarted.evict_outputs(max_bytes=1, ttl_seconds=0.0, recent_grace_seconds=300.0)
+    assert fresh_wav.exists() and fresh_meta.exists(), "persisted grace must survive restart"
+
+    # 4. [P1] Malformed UTF-8 sidecar must never break record_result or evict_outputs.
+    bad_meta = storage.metadata_dir / "corrupt_sidecar.json"
+    bad_meta.write_bytes(b"\xff\xfe\xfdnot-utf8")
+    storage.evict_outputs(max_bytes=1, ttl_seconds=1.0, recent_grace_seconds=0.0)
+    assert bad_meta.exists()
+
+    # 5. [P1] Atomic cancel_job prevents late record_result from publishing done or evicting.
+    job_id = storage.new_job("text-to-audio", {"prompt": "race", "ephemeral": True})
+    cancelled, status = storage.cancel_job(job_id, error="cancelled")
+    assert cancelled is True and status == "cancelled"
+    evict_spy = Mock()
+    storage.evict_outputs = evict_spy  # type: ignore[method-assign]
+    storage.record_result(
+        Sa3GenerationResult(
+            job_id=job_id,
+            status="done",
+            audio_files=[],
+            metadata_files=[],
+            provider="mock",
+            model="mock-v1",
+            mode="text-to-audio",
+            ephemeral=True,
+        )
+    )
+    assert storage.get_job(job_id).status == "cancelled"
+    evict_spy.assert_not_called()

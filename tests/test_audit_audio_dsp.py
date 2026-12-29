@@ -650,3 +650,24 @@ def test_router_chorus_flanger_spatial_wide_respect_one_shot_no_wrap(effect):
     finally:
         for worker in router._dsp_workers:
             worker.shutdown(wait=False, cancel_futures=True)
+
+
+def test_one_shot_distortion_and_spatial_far_do_not_wrap_ending_into_silent_opening():
+    from oram.dsp.distortion import distortion
+    from oram.dsp.reverb import spatial_far
+
+    n = SR // 2  # 500 ms
+    head_len = int(0.010 * SR)  # first 10 ms
+    buf = np.zeros((n, 2), dtype=np.float32)
+    t = np.arange(int(0.10 * SR), dtype=np.float32) / SR
+    buf[int(0.40 * SR):, 0] = 0.8 * np.sin(2.0 * np.pi * 220.0 * t)
+    buf[int(0.40 * SR):, 1] = 0.8 * np.sin(2.0 * np.pi * 220.0 * t)
+
+    warm = distortion(buf, drive=6.0, character="warm", sample_rate=SR, loop=False)
+    assert float(np.max(np.abs(warm[:head_len]))) < 1e-6
+
+    soft_tone = distortion(buf, drive=6.0, character="soft", tone_hz=1200.0, sample_rate=SR, loop=False)
+    assert float(np.max(np.abs(soft_tone[:head_len]))) < 1e-6
+
+    far = spatial_far(buf, sample_rate=SR, tail="extend")
+    assert float(np.max(np.abs(far[:head_len]))) < 1e-5

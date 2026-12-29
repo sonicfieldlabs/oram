@@ -162,4 +162,4 @@ def spatial_far(
     # add reverb
     reverbed = reverb(quiet, wet=0.6, decay="long", sample_rate=sample_rate, tail=tail)
     # slight lowpass (distance absorbs highs)
-    return lowpass(reverbed, cutoff_hz=3000, sample_rate=sample_rate)
+    return lowpass(reverbed, cutoff_hz=3000, sample_rate=sample_rate, loop=(tail == "wrap"))
